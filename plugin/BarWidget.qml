@@ -1,0 +1,372 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Ui
+import qs.Commons
+import qs.Commons as Commons
+import "lib/Model.js" as Model
+import "theme" as SwampTheme
+import "ui" as UI
+
+// Swampbox Omarchy bar widget.
+// Left-click: toggle Mini-Player · Middle-click: play/pause · Right-click: next track
+// Scroll: volume ±5% · Shift+Scroll: seek ±10s · Hover: crisp preview card
+BarWidget {
+  id: root
+  moduleName: "ogremagi.swampbox"
+
+  readonly property var svc: bar && bar.shell ? bar.shell.serviceFor("ogremagi.swampbox") : null
+
+  property var savedSettings: null
+  readonly property var effectiveSettings: savedSettings === null ? root.settings : savedSettings
+
+  function displaySetting(name, fallback) {
+    const value = effectiveSettings ? effectiveSettings[name] : undefined
+    return (value === undefined || value === null) ? fallback : value
+  }
+
+  FileView {
+    path: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      root.savedSettings = Model.extractPluginSettings(text(), root.moduleName)
+    }
+  }
+
+  function pushSettings() {
+    if (!svc || !bar) return
+    svc.shell = bar.shell
+    if (effectiveSettings && Object.keys(effectiveSettings).length > 0) {
+      svc.adoptSettings(effectiveSettings)
+    }
+  }
+
+  onSvcChanged: pushSettings()
+  onEffectiveSettingsChanged: pushSettings()
+  onBarChanged: pushSettings()
+  Component.onCompleted: pushSettings()
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  // Popup state: "none" | "mini" | "library"
+  property string openSurface: "none"
+  property string requestedTab: "library"
+
+  function openMini() { openSurface = "mini" }
+  function openLibrary(tab) {
+    if (tab) requestedTab = tab
+    openSurface = "library"
+  }
+  function close() { openSurface = "none" }
+  function toggle() {
+    if (openSurface === "none") openSurface = "mini"
+    else openSurface = "none"
+  }
+
+  // CLI IPC target: `omarchy-shell ogremagi.swampbox toggle|open|close|library`
+  IpcHandler {
+    target: "ogremagi.swampbox"
+    function toggle() { root.toggle() }
+    function open() { root.openMini() }
+    function close() { root.close() }
+    function library() { root.openLibrary("library") }
+  }
+
+  // Bind SwampTheme.Palette.accent to the extracted album colour when enabled
+  Binding {
+    target: SwampTheme.Palette
+    property: "accent"
+    value: (root.svc && root.svc.albumColorsEnabled && root.svc.albumColor.valid)
+      ? root.svc.albumColor.vivid
+      : Commons.Color.accent
+  }
+
+  // Observe live position whenever playing & visible on bar
+  readonly property bool _watchingPos: visible && !!svc && svc.hasTrack
+  on_WatchingPosChanged: {
+    if (!svc) return
+    svc.positionObservers += _watchingPos ? 1 : -1
+  }
+  Component.onDestruction: {
+    if (svc && _watchingPos) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
+  }
+
+  readonly property bool showWhenIdle: String(displaySetting("showWhenIdle", true)) !== "false"
+  readonly property bool textMode: String(displaySetting("barStyle", "cover")) === "text"
+  readonly property real maxTextWidth: Math.max(60, Number(displaySetting("barMaxWidth", 160)) || 160)
+  readonly property bool hasTrack: !!svc && svc.hasTrack
+  readonly property bool playing: !!svc && svc.playing
+  readonly property bool loading: !!svc && (svc.engineStarting || svc.buffering)
+  readonly property real progress: (svc && svc.duration > 0) ? Math.min(1, svc.livePosition / svc.duration) : 0
+  readonly property real coverSize: Math.max(18, Math.min(24, barSize - 6))
+
+  visible: hasTrack || showWhenIdle
+  implicitWidth: visible ? Math.max(barSize, pillRow.implicitWidth + 12) : 0
+  implicitHeight: barSize
+
+  readonly property color barFg: root.bar ? root.bar.barForeground : Commons.Color.foreground
+
+  Rectangle {
+    anchors.centerIn: parent
+    width: parent.width - 2
+    height: Math.max(20, root.barSize - 4)
+    radius: Math.max(6, Style.cornerRadius)
+    color: (barMouse.containsMouse || root.openSurface !== "none")
+      ? SwampTheme.Palette.fillHover
+      : "transparent"
+    Behavior on color { ColorAnimation { duration: Style.duration(110) } }
+  }
+
+  // Base click/wheel surface for opening the player, adjusting volume, and seeking.
+  MouseArea {
+    id: barMouse
+    anchors.fill: parent
+    hoverEnabled: true
+    acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+    cursorShape: Qt.PointingHandCursor
+
+    onClicked: function(mouse) {
+      if (mouse.button === Qt.LeftButton) {
+        root.toggle()
+      } else if (mouse.button === Qt.MiddleButton && root.svc) {
+        root.svc.transport("toggle")
+      } else if (mouse.button === Qt.RightButton && root.svc) {
+        root.svc.transport("next")
+      }
+    }
+
+    onWheel: function(wheel) {
+      if (!root.svc) return
+      const dir = wheel.angleDelta.y > 0 ? 1 : -1
+      if (wheel.modifiers & Qt.ShiftModifier) {
+        root.svc.seek(root.svc.livePosition + dir * 10)
+      } else {
+        root.svc.setVolume(Model.volumeAfter(root.svc.volume, dir))
+      }
+    }
+  }
+
+  Row {
+    id: pillRow
+    anchors.centerIn: parent
+    spacing: 5
+
+    Item {
+      width: root.coverSize
+      height: root.coverSize
+      anchors.verticalCenter: parent.verticalCenter
+
+      UI.RoundArt {
+        anchors.centerIn: parent
+        width: root.coverSize - 4
+        height: root.coverSize - 4
+        source: root.svc ? root.svc.trackThumb : ""
+        glyph: "note"
+        fill: SwampTheme.Palette.bubble
+        foreground: root.barFg
+        dim: root.hasTrack && !root.playing
+      }
+
+      UI.ProgressRing {
+        anchors.fill: parent
+        visible: root.hasTrack && !root.loading
+        progress: root.progress
+        thickness: 2
+        color: SwampTheme.Palette.accent
+        trackColor: SwampTheme.Palette.barTrack
+      }
+
+      UI.LoadingRing {
+        anchors.fill: parent
+        visible: root.loading
+        thickness: 2
+        color: SwampTheme.Palette.accent
+      }
+    }
+
+    UI.CrispText {
+      visible: root.textMode && root.hasTrack && !root.vertical
+      anchors.verticalCenter: parent.verticalCenter
+      width: Math.min(implicitWidth, root.maxTextWidth)
+      text: root.svc ? root.svc.trackTitle : ""
+      role: "caption"
+      font.weight: Font.Bold
+      color: root.barFg
+    }
+
+    // Inline bar transport controls: previous, play/pause, next
+    Row {
+      visible: root.hasTrack && !root.vertical
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: 1
+
+      Repeater {
+        model: [
+          { action: "previous", glyph: "previous", size: 12 },
+          { action: "toggle", glyph: root.playing ? "pause" : "play", size: 13 },
+          { action: "next", glyph: "next", size: 12 }
+        ]
+        delegate: Item {
+          required property var modelData
+          width: 20
+          height: 20
+          anchors.verticalCenter: parent.verticalCenter
+
+          Rectangle {
+            anchors.fill: parent
+            radius: 10
+            color: ctrlMouse.pressed
+              ? SwampTheme.Palette.fillPressed
+              : (ctrlMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
+            Behavior on color { ColorAnimation { duration: Style.duration(90) } }
+          }
+
+          UI.Glyph {
+            anchors.centerIn: parent
+            name: modelData.glyph
+            size: modelData.size
+            color: ctrlMouse.containsMouse ? SwampTheme.Palette.accent : root.barFg
+          }
+
+          MouseArea {
+            id: ctrlMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: function(mouse) {
+              mouse.accepted = true
+              if (root.svc) root.svc.transport(modelData.action)
+            }
+            onWheel: function(wheel) {
+              if (!root.svc) return
+              const dir = wheel.angleDelta.y > 0 ? 1 : -1
+              if (wheel.modifiers & Qt.ShiftModifier) {
+                root.svc.seek(root.svc.livePosition + dir * 10)
+              } else {
+                root.svc.setVolume(Model.volumeAfter(root.svc.volume, dir))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Hover preview card (shown only when no popup is open)
+  Timer {
+    id: hoverDelay
+    interval: 420
+    running: barMouse.containsMouse && root.openSurface === "none" && root.hasTrack
+    onTriggered: hoverCard.open = true
+  }
+
+  onOpenSurfaceChanged: if (openSurface !== "none") hoverCard.open = false
+  Connections {
+    target: barMouse
+    function onContainsMouseChanged() {
+      if (!barMouse.containsMouse) hoverCard.open = false
+    }
+  }
+
+  PopupCard {
+    id: hoverCard
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    triggerMode: "hover"
+    open: false
+    contentWidth: hoverCard.fittedContentWidth(Style.space(264))
+    contentHeight: hoverCard.fittedContentHeight(hoverCol.implicitHeight)
+
+    Column {
+      id: hoverCol
+      width: parent.width
+      spacing: Style.space(8)
+
+      Row {
+        width: parent.width
+        spacing: Style.space(10)
+
+        UI.RoundedArt {
+          width: 44
+          height: 44
+          source: root.svc ? root.svc.trackThumb : ""
+        }
+
+        Column {
+          width: Math.max(80, parent.width - 54)
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: 2
+
+          UI.CrispText {
+            width: parent.width
+            text: root.svc ? root.svc.trackTitle : ""
+            role: "title"
+          }
+          UI.CrispText {
+            width: parent.width
+            text: root.svc ? root.svc.trackArtist : ""
+            role: "meta"
+          }
+          UI.CrispText {
+            width: parent.width
+            visible: text !== ""
+            text: (root.svc && root.svc.player && root.svc.player.album) ? root.svc.player.album.name : ""
+            role: "caption"
+          }
+        }
+      }
+
+      Rectangle {
+        width: parent.width
+        height: 3
+        radius: 1.5
+        color: SwampTheme.Palette.barTrack
+        Rectangle {
+          width: parent.width * root.progress
+          height: parent.height
+          radius: parent.radius
+          color: SwampTheme.Palette.accent
+        }
+      }
+    }
+  }
+
+  // Lazy-loaded Mini-Player surface (Slice 4)
+  Loader {
+    id: miniLoader
+    active: root.openSurface === "mini" || item !== null
+    source: Qt.resolvedUrl("player/MiniPlayer.qml")
+    onLoaded: {
+      if (!item) return
+      item.anchorItem = root
+      item.bar = Qt.binding(function() { return root.bar })
+      item.svc = Qt.binding(function() { return root.svc })
+      item.owner = root
+      item.open = Qt.binding(function() { return root.openSurface === "mini" })
+      item.openLibraryRequested.connect(function(tab) { root.openLibrary(tab) })
+    }
+  }
+
+  // Lazy-loaded Library Panel surface (Slice 5)
+  Loader {
+    id: libraryLoader
+    active: root.openSurface === "library" || item !== null
+    source: Qt.resolvedUrl("panel/LibraryPanel.qml")
+    onLoaded: {
+      if (!item) return
+      item.anchorItem = root
+      item.bar = Qt.binding(function() { return root.bar })
+      item.svc = Qt.binding(function() { return root.svc })
+      item.owner = root
+      item.open = Qt.binding(function() { return root.openSurface === "library" })
+      item.initialTab = Qt.binding(function() { return root.requestedTab })
+      item.backToMiniRequested.connect(function() { root.openMini() })
+    }
+  }
+}

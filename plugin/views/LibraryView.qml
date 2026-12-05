@@ -1,0 +1,155 @@
+import QtQuick
+import "../lib/Model.js" as Model
+import "../ui" as UI
+
+// Full Library view: Playlists, Liked Songs, Albums, and Artists with Grid/List toggle.
+Item {
+  id: root
+
+  property var svc: null
+  property bool active: false
+
+  signal activateItem(var row)
+  signal playNextItem(var item)
+  signal addToQueueItem(var item)
+  signal saveToPlaylistItem(var item)
+  signal radioItem(var item)
+
+  property string section: "playlists"
+  property bool gridMode: true
+  property bool loading: false
+  property var cache: ({})
+  property var currentData: null
+
+  function moveCursor(delta) { rowList.moveCursor(delta) }
+  function activateCurrent() { rowList.activateCurrent() }
+
+  readonly property var computedRows: {
+    if (!currentData) return []
+    if (section === "songs") return Model.trackRows(currentData.tracks || [])
+    const secs = currentData.sections || []
+    return gridMode ? Model.gridRows(secs) : Model.sectionRows(secs)
+  }
+
+  function loadSection(sec, force) {
+    section = sec
+    if (!svc || !svc.engineReady || !svc.signedIn) return
+    if (!force && cache[sec]) {
+      currentData = cache[sec]
+      return
+    }
+    loading = true
+    svc.fetchLibrary(sec, function(ok, data) {
+      root.loading = false
+      if (ok && data) {
+        const nextCache = Object.assign({}, root.cache)
+        nextCache[sec] = data
+        root.cache = nextCache
+        if (root.section === sec) root.currentData = data
+      }
+    })
+  }
+
+  onActiveChanged: {
+    if (active && !currentData) loadSection(section, false)
+  }
+
+  Connections {
+    target: root.svc
+    function onSignedInChanged() {
+      root.cache = ({})
+      root.currentData = null
+      if (root.active && root.svc && root.svc.signedIn) root.loadSection(root.section, true)
+    }
+  }
+
+  // Signed-out prompt
+  Column {
+    visible: !root.svc || !root.svc.signedIn
+    anchors.centerIn: parent
+    spacing: 10
+
+    UI.CrispText {
+      anchors.horizontalCenter: parent.horizontalCenter
+      text: "Sign in to view your YouTube Music library"
+      role: "title"
+    }
+
+    UI.HitButton {
+      anchors.horizontalCenter: parent.horizontalCenter
+      label: "Sign in to YouTube Music"
+      solid: true
+      onClicked: if (root.svc) root.svc.beginSignIn()
+    }
+  }
+
+  Column {
+    visible: !!root.svc && root.svc.signedIn
+    anchors.fill: parent
+    spacing: 8
+
+    Item {
+      width: parent.width
+      height: 30
+
+      Row {
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 6
+
+        Repeater {
+          model: [
+            { key: "playlists", label: "Playlists" },
+            { key: "songs", label: "Liked Songs" },
+            { key: "albums", label: "Albums" },
+            { key: "artists", label: "Artists" }
+          ]
+          delegate: UI.HitButton {
+            required property var modelData
+            label: modelData.label
+            active: root.section === modelData.key
+            solid: root.section === modelData.key
+            onClicked: root.loadSection(modelData.key, false)
+          }
+        }
+      }
+
+      Row {
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 4
+
+        UI.HitButton {
+          visible: root.section !== "songs"
+          glyph: root.gridMode ? "list" : "grid"
+          glyphSize: 14
+          circular: true
+          tooltip: root.gridMode ? "List view" : "Grid view"
+          onClicked: root.gridMode = !root.gridMode
+        }
+
+        UI.HitButton {
+          glyph: "forward"
+          glyphSize: 14
+          circular: true
+          tooltip: "Refresh library"
+          onClicked: root.loadSection(root.section, true)
+        }
+      }
+    }
+
+    RowList {
+      id: rowList
+      width: parent.width
+      height: Math.max(120, parent.height - 38)
+      rows: root.computedRows
+      loading: root.loading
+      emptyText: "Nothing saved in " + root.section
+      onActivateItem: function(r) { root.activateItem(r) }
+      onPlayNextItem: function(it) { root.playNextItem(it) }
+      onAddToQueueItem: function(it) { root.addToQueueItem(it) }
+      onSaveToPlaylistItem: function(it) { root.saveToPlaylistItem(it) }
+      onRadioItem: function(it) { root.radioItem(it) }
+    }
+  }
+}

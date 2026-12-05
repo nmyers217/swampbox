@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "id": "ogremagi.swampbox",
+  "name": "Swampbox",
+  "version": "2.0.0",
+  "author": "ogremagi",
+  "description": "YouTube Music in the Omarchy bar — native Rust daemon, HiDPI mini-player, CD wheel, Cover Flow, EQ, and keyboard library panel",
+  "kinds": ["bar-widget", "service"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml",
+    "service": "Service.qml"
+  },
+  "barWidget": {
+    "displayName": "Swampbox",
+    "description": "YouTube Music player in the bar",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "centerEnd",
+    "settings": [
+      {
+        "key": "barStyle",
+        "type": "string",
+        "label": "Bar appearance",
+        "defaultValue": "cover",
+        "description": "cover (album art with progress ring) or text (cover plus song title)."
+      },
+      {
+        "key": "barMaxWidth",
+        "type": "number",
+        "label": "Bar text max width (px)",
+        "defaultValue": 160
+      },
+      {
+        "key": "showWhenIdle",
+        "type": "bool",
+        "label": "Show in the bar when nothing is loaded",
+        "defaultValue": true
+      },
+      {
+        "key": "notify",
+        "type": "bool",
+        "label": "Notify when the song changes",
+        "defaultValue": true
+      },
+      {
+        "key": "globalKeys",
+        "type": "bool",
+        "label": "Global shortcuts (Super+Alt+M/P/N/B/L)",
+        "defaultValue": true
+      },
+      {
+        "key": "autostart",
+        "type": "bool",
+        "label": "Start YouTube Music with the shell",
+        "defaultValue": true
+      },
+      {
+        "key": "browser",
+        "type": "string",
+        "label": "Browser for the engine",
+        "defaultValue": ""
+      },
+      {
+        "key": "braveAdBlock",
+        "type": "bool",
+        "label": "Allow Brave ad-blocker filter updates",
+        "defaultValue": false
+      },
+      {
+        "key": "eqEnabled",
+        "type": "bool",
+        "label": "Equalizer",
+        "defaultValue": false
+      },
+      {
+        "key": "eqPreset",
+        "type": "string",
+        "label": "Equalizer preset",
+        "defaultValue": "flat"
+      },
+      {
+        "key": "eqBands",
+        "type": "string",
+        "label": "Equalizer bands (JSON array)",
+        "defaultValue": "[0,0,0,0,0,0,0,0,0,0]"
+      },
+      {
+        "key": "eqPreamp",
+        "type": "number",
+        "label": "Equalizer preamp (dB)",
+        "defaultValue": 0
+      },
+      {
+        "key": "eqLoudness",
+        "type": "bool",
+        "label": "Even out loudness",
+        "defaultValue": false
+      },
+      {
+        "key": "startPaused",
+        "type": "bool",
+        "label": "Resume paused on startup",
+        "defaultValue": false
+      },
+      {
+        "key": "startVolume",
+        "type": "string",
+        "label": "Startup volume",
+        "defaultValue": "last"
+      },
+      {
+        "key": "recycleHeapMb",
+        "type": "number",
+        "label": "Recycle page past JS heap (MB)",
+        "defaultValue": 400
+      },
+      {
+        "key": "recycleHours",
+        "type": "number",
+        "label": "Recycle page every (hours)",
+        "defaultValue": 12
+      },
+      {
+        "key": "artwork",
+        "type": "string",
+        "label": "Artwork style",
+        "defaultValue": "dial"
+      },
+      {
+        "key": "albumColors",
+        "type": "bool",
+        "label": "Colour from album artwork",
+        "defaultValue": true
+      },
+      {
+        "key": "playerSize",
+        "type": "string",
+        "label": "Player size",
+        "defaultValue": "full"
+      },
+      {
+        "key": "compactKind",
+        "type": "string",
+        "label": "Smaller player size",
+        "defaultValue": "small"
+      },
+      {
+        "key": "compactWheel",
+        "type": "bool",
+        "label": "CD wheel in Compact and Small sizes",
+        "defaultValue": false
+      },
+      {
+        "key": "motion",
+        "type": "string",
+        "label": "Motion",
+        "defaultValue": "full"
+      },
+      {
+        "key": "desktopBlur",
+        "type": "bool",
+        "label": "Use desktop blur for frosted glass",
+        "defaultValue": true
+      }
+    ]
+  }
+}

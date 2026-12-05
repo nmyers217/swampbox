@@ -1,0 +1,85 @@
+import QtQuick
+import qs.Commons
+import qs.Ui as Ui
+import "../theme" as SwampTheme
+
+// Clean interactive icon/pill button with zero property collisions with qs.Ui.Button.
+Item {
+  id: root
+
+  property string glyph: ""
+  property string label: ""
+  property string tooltip: ""
+  property real glyphSize: 16
+  property bool active: false
+  property bool circular: false
+  property bool solid: false
+  property color foreground: active ? SwampTheme.Palette.accent : SwampTheme.Palette.text
+  property color fillColor: "transparent"
+  property real cornerRadius: circular ? Math.min(width, height) / 2 : Math.max(6, Style.cornerRadius)
+
+  signal clicked()
+  signal rightClicked()
+
+  readonly property bool hovered: area.containsMouse
+  readonly property bool pressed: area.pressed
+
+  implicitWidth: Math.max(28, contentRow.implicitWidth + (label ? 16 : 12))
+  implicitHeight: Math.max(28, Math.max(glyphSize, contentRow.implicitHeight) + 10)
+
+  Rectangle {
+    anchors.fill: parent
+    radius: root.cornerRadius
+    color: {
+      if (root.solid) return root.pressed ? Qt.darker(SwampTheme.Palette.accent, 1.15) : SwampTheme.Palette.accent
+      if (root.fillColor.a > 0) return root.pressed ? Qt.darker(root.fillColor, 1.15) : root.fillColor
+      if (root.pressed) return SwampTheme.Palette.fillPressed
+      if (root.hovered || root.active) return SwampTheme.Palette.fillHover
+      return "transparent"
+    }
+    scale: root.pressed ? 0.95 : 1.0
+    Behavior on scale { NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic } }
+    Behavior on color { ColorAnimation { duration: Style.duration(110) } }
+  }
+
+  Row {
+    id: contentRow
+    anchors.centerIn: parent
+    spacing: root.glyph && root.label ? 6 : 0
+
+    Glyph {
+      visible: root.glyph !== ""
+      anchors.verticalCenter: parent.verticalCenter
+      name: root.glyph
+      size: root.glyphSize
+      color: root.solid ? SwampTheme.Palette.accentText : root.foreground
+    }
+
+    CrispText {
+      visible: root.label !== ""
+      anchors.verticalCenter: parent.verticalCenter
+      text: root.label
+      role: "body"
+      font.weight: root.active || root.solid ? Font.Bold : Font.Normal
+      color: root.solid ? SwampTheme.Palette.accentText : root.foreground
+    }
+  }
+
+  MouseArea {
+    id: area
+    anchors.fill: parent
+    hoverEnabled: true
+    acceptedButtons: Qt.LeftButton | Qt.RightButton
+    cursorShape: Qt.PointingHandCursor
+    onClicked: function(mouse) {
+      if (mouse.button === Qt.RightButton) root.rightClicked()
+      else root.clicked()
+    }
+  }
+
+  Ui.PanelToolTip {
+    visible: root.tooltip !== "" && area.containsMouse
+    text: root.tooltip
+    delay: 450
+  }
+}

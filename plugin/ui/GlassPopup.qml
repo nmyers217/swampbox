@@ -1,0 +1,162 @@
+import QtQuick
+import Quickshell
+import Quickshell.Wayland
+import qs.Commons
+
+// Unified bar-anchored Wayland layer-shell popup used by both Mini-Player and Library Panel.
+// Wraps PanelWindow inside an Item so QtQuick Loader instantiates it cleanly and qmllint stays happy.
+Item {
+  id: root
+
+  property Item anchorItem: null
+  property QtObject bar: null
+  property var owner: null
+  property bool open: false
+  property int cardWidth: 340
+  property int cardHeight: 420
+  property int margin: Style.gapsOut
+  property bool acceptsKeyboardFocus: true
+  property bool calmMotion: false
+  property Item focusTarget: null
+  property bool dismissOnEscape: true
+
+  default property alias body: bodyHost.children
+
+  readonly property var coordinatorKey: owner || root
+  readonly property var anchorWindow: anchorItem ? anchorItem.QsWindow.window : null
+  readonly property real screenW: win.screen ? win.screen.width : 1920
+  readonly property real screenH: win.screen ? win.screen.height : 1080
+  readonly property real barThickness: {
+    if (!bar) return 0
+    if (typeof bar.barSizeFor === "function" && win.screen) return bar.barSizeFor(win.screen.name)
+    return bar.barSize || 0
+  }
+
+  function close() {
+    if (owner && typeof owner.close === "function") owner.close()
+    else root.open = false
+  }
+
+  onOpenChanged: {
+    if (!bar) return
+    if (open) {
+      if (typeof bar.requestPopout === "function") bar.requestPopout(coordinatorKey)
+      if (focusTarget) Qt.callLater(function() { if (root.open && root.focusTarget) root.focusTarget.forceActiveFocus() })
+    } else {
+      if (typeof bar.releasePopout === "function" && bar.activePopout === coordinatorKey) {
+        bar.releasePopout(coordinatorKey)
+      }
+    }
+  }
+
+  readonly property point anchorCenter: {
+    if (!anchorItem) return Qt.point(screenW / 2, barThickness + margin)
+    return anchorItem.mapToGlobal(anchorItem.width / 2, anchorItem.height / 2)
+  }
+
+  readonly property real resolvedW: Math.min(cardWidth, Math.max(240, screenW - margin * 2))
+  readonly property real resolvedH: Math.min(cardHeight, Math.max(180, screenH - barThickness - margin * 2))
+
+  readonly property real cardX: {
+    const pos = bar ? bar.position : "top"
+    if (pos === "left") return barThickness + margin
+    if (pos === "right") return screenW - barThickness - margin - resolvedW
+    const ideal = anchorCenter.x - resolvedW / 2
+    return Math.round(Math.max(margin, Math.min(screenW - resolvedW - margin, ideal)))
+  }
+
+  readonly property real cardY: {
+    const pos = bar ? bar.position : "top"
+    if (pos === "bottom") return Math.round(screenH - barThickness - margin - resolvedH)
+    if (pos === "left" || pos === "right") {
+      const ideal = anchorCenter.y - resolvedH / 2
+      return Math.round(Math.max(margin, Math.min(screenH - resolvedH - margin, ideal)))
+    }
+    return Math.round(barThickness + margin)
+  }
+
+  PanelWindow {
+    id: win
+    screen: root.anchorWindow ? root.anchorWindow.screen : null
+    visible: root.open || cardWrap.opacity > 0.01
+    color: "transparent"
+
+    WlrLayershell.namespace: "swampbox-glass"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.keyboardFocus: (root.open && root.acceptsKeyboardFocus) ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+
+    anchors {
+      top: true
+      bottom: true
+      left: true
+      right: true
+    }
+
+    // Click anywhere outside the card to dismiss.
+    MouseArea {
+      anchors.fill: parent
+      enabled: root.open
+      onPressed: root.close()
+    }
+
+    Item {
+      id: cardWrap
+      x: root.cardX
+      y: root.cardY
+      width: root.resolvedW
+      height: root.resolvedH
+
+      opacity: root.open ? 1.0 : 0.0
+      scale: root.open ? 1.0 : (root.calmMotion ? 1.0 : 0.96)
+      transformOrigin: Item.Top
+
+      Behavior on opacity {
+        NumberAnimation {
+          duration: root.open ? Style.duration(180) : Style.duration(120)
+          easing.type: Easing.OutCubic
+        }
+      }
+      Behavior on scale {
+        NumberAnimation {
+          duration: root.open ? Style.duration(180) : Style.duration(120)
+          easing.type: Easing.Bezier
+          easing.bezierCurve: Style.easeOut
+        }
+      }
+      Behavior on width {
+        enabled: root.open && !root.calmMotion
+        NumberAnimation {
+          duration: Style.duration(180)
+          easing.type: Easing.OutCubic
+        }
+      }
+      Behavior on height {
+        enabled: root.open && !root.calmMotion
+        NumberAnimation {
+          duration: Style.duration(180)
+          easing.type: Easing.OutCubic
+        }
+      }
+
+      // Absorb clicks inside the card so they don't hit the backdrop dismissal MouseArea.
+      MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.AllButtons
+        onPressed: function(mouse) { mouse.accepted = true }
+      }
+
+      Item {
+        id: bodyHost
+        anchors.fill: parent
+        focus: root.open && root.acceptsKeyboardFocus
+        Keys.onEscapePressed: function(event) {
+          if (root.dismissOnEscape) {
+            event.accepted = true
+            root.close()
+          }
+        }
+      }
+    }
+  }
+}
