@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Swampbox launcher — ensures the native Rust binary is built for the current
+# plugin revision (outside the git checkout so `omarchy plugin update` stays clean)
+# and execs it directly.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ogremagi.swampbox"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ogremagi.swampbox"
+BIN_DIR="$DATA_DIR/bin"
+BIN="$BIN_DIR/swampbox"
+STAMP="$BIN_DIR/.rev"
+LOCK="$CACHE_DIR/build.lock"
+
+source_rev() {
+  if [ -d "$ROOT/.git" ] && command -v git >/dev/null 2>&1; then
+    local head
+    head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
+    if [ -n "$head" ]; then
+      if git -C "$ROOT" diff --quiet -- Cargo.toml Cargo.lock crates agent 2>/dev/null; then
+        printf '%s' "$head"
+        return
+      fi
+    fi
+  fi
+  find "$ROOT/crates" "$ROOT/agent" "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" -type f 2>/dev/null \
+    | sort | xargs sha256sum 2>/dev/null | sha256sum | awk '{print $1}'
+}
+
+WANT_REV="$(source_rev)"
+if [ -x "$BIN" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null || true)" = "$WANT_REV" ]; then
+  exec "$BIN" "$@"
+fi
+
+mkdir -p "$BIN_DIR" "$CACHE_DIR"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+exec 9>"$LOCK"
+flock 9
+
+# Re-check inside lock in case another process just finished building.
+if [ -x "$BIN" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null || true)" = "$WANT_REV" ]; then
+  exec 9>&-
+  exec "$BIN" "$@"
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "swampbox: Rust toolchain (cargo) is required to build the daemon on first run." >&2
+  echo "swampbox: Install via 'mise use -g rust@stable', 'rustup', or 'pacman -S rust'." >&2
+  exit 1
+fi
+
+TARGET_DIR="$CACHE_DIR/target"
+cargo build --release --manifest-path "$ROOT/Cargo.toml" --target-dir "$TARGET_DIR" --bin swampbox >&2
+install -Dm755 "$TARGET_DIR/release/swampbox" "$BIN.tmp"
+mv -f "$BIN.tmp" "$BIN"
+printf '%s' "$WANT_REV" > "$STAMP"
+
+exec 9>&-
+exec "$BIN" "$@"

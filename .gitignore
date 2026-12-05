@@ -1,4 +1,3 @@
 /target
 **/*.rs.bk
-plugin/bin/swampbox
 .DS_Store
