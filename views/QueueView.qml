@@ -22,6 +22,13 @@ Item {
     if (active && svc && svc.engineReady) svc.refreshQueue()
   }
 
+  Connections {
+    target: root.svc
+    function onEngineReadyChanged() {
+      if (root.active && root.svc && root.svc.engineReady) root.svc.refreshQueue()
+    }
+  }
+
   Column {
     anchors.fill: parent
     spacing: 8

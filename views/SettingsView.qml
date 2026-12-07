@@ -487,7 +487,7 @@ Item {
 
           Repeater {
             model: [
-              { key: "autostart", label: "Start YouTube Music with shell", def: true },
+              { key: "autostart", label: "Start YouTube Music with shell", def: false },
               { key: "globalKeys", label: "Global shortcuts (Super+Alt+M/P/N/B/L)", def: true },
               { key: "braveAdBlock", label: "Allow Brave ad-blocker list updates", def: false }
             ]

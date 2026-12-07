@@ -24,7 +24,7 @@ function installHiddenWorkspaceRafShim() {
   if (location.hostname !== MUSIC_HOST || window.__swampboxRafInstalled) return;
   window.__swampboxRafInstalled = true;
 
-  const FRAME_MS = 50;
+  const FRAME_MS = 250;
   const nativeRaf = window.requestAnimationFrame.bind(window);
   const nativeCaf = window.cancelAnimationFrame.bind(window);
   const pending = new Map();

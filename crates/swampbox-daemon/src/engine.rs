@@ -17,7 +17,7 @@ use swampbox_core::{
 };
 use tokio::net::unix::pipe::{Receiver as PipeReceiver, Sender as PipeSender};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast};
 use tracing::{debug, info, warn};
 
 use crate::art::ArtCache;
@@ -38,7 +38,17 @@ const ENGINE_BASE_ARGS: &[&str] = &[
     "--disable-background-networking",
     "--disable-component-update",
     "--disable-default-apps",
-    "--disable-features=MediaRouter,Translate",
+    "--disable-gpu",
+    "--disable-gpu-compositing",
+    "--disable-notifications",
+    "--disable-speech-api",
+    "--disable-print-preview",
+    "--renderer-process-limit=1",
+    "--process-per-site",
+    "--disk-cache-size=16777216",
+    "--media-cache-size=16777216",
+    "--js-flags=--max-old-space-size=96",
+    "--disable-features=MediaRouter,Translate,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,CertificateTransparencyComponentUpdater,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,ProcessPerSiteUpToMainFrameThreshold",
     "--autoplay-policy=no-user-gesture-required",
 ];
 
@@ -120,6 +130,7 @@ struct EngineRuntime {
     visible: bool,
     launched_at: Option<Instant>,
     page_since: Option<Instant>,
+    last_activity: Instant,
     heap_mb: f64,
     renderer_mb: f64,
     browser_version: String,
@@ -146,6 +157,7 @@ impl Default for EngineRuntime {
             visible: false,
             launched_at: None,
             page_since: None,
+            last_activity: Instant::now(),
             heap_mb: 0.0,
             renderer_mb: 0.0,
             browser_version: String::new(),
@@ -168,6 +180,7 @@ pub struct EngineController {
     art: ArtCache,
     events_tx: broadcast::Sender<BroadcastMsg>,
     rt: Arc<Mutex<EngineRuntime>>,
+    ready_notify: Arc<Notify>,
     agent_bundle: Arc<String>,
 }
 
@@ -186,6 +199,7 @@ impl EngineController {
             art,
             events_tx,
             rt: Arc::new(Mutex::new(EngineRuntime::default())),
+            ready_notify: Arc::new(Notify::new()),
             agent_bundle: Arc::new(build_agent_bundle()),
         }
     }
@@ -318,8 +332,10 @@ impl EngineController {
             rt.status = EngineStatus::Starting;
             rt.error.clear();
             rt.visible = false;
-            rt.launched_at = Some(Instant::now());
-            rt.page_since = Some(Instant::now());
+            let now = Instant::now();
+            rt.launched_at = Some(now);
+            rt.page_since = Some(now);
+            rt.last_activity = now;
             rt.agent_ready = false;
             rt.brave_ad_block = enable_brave_adblock;
         }
@@ -343,8 +359,22 @@ impl EngineController {
             rt.error.clear();
             rt.visible = false;
             rt.agent_ready = false;
+            rt.heap_mb = 0.0;
+            rt.renderer_mb = 0.0;
+            if let Some(obj) = rt.player_state.as_object_mut() {
+                obj.insert("playing".into(), json!(false));
+                obj.insert("buffering".into(), json!(false));
+                if obj
+                    .get("videoId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.is_empty())
+                {
+                    obj.insert("state".into(), json!("paused"));
+                }
+            }
             rt.child.take()
         };
+        self.ready_notify.notify_waiters();
 
         if let Some(ref mut child) = child_opt {
             if let Some(pid) = child.id() {
@@ -487,6 +517,59 @@ impl EngineController {
         Ok(())
     }
 
+    /// Ensure the Chromium engine is running and the page agent is ready, waking it from
+    /// idle sleep automatically when needed.
+    async fn ensure_ready(&self) -> Result<()> {
+        let needs_start = {
+            let mut rt = self.rt.lock().await;
+            rt.last_activity = Instant::now();
+            if rt.agent_ready && rt.status == EngineStatus::Ready {
+                return Ok(());
+            }
+            rt.child.is_none() || matches!(rt.status, EngineStatus::Stopped | EngineStatus::Error)
+        };
+
+        if needs_start {
+            info!("auto-waking sleeping Chromium engine on user request");
+            self.start(None, None).await?;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let notified = self.ready_notify.notified();
+            {
+                let rt = self.rt.lock().await;
+                if rt.agent_ready && rt.status == EngineStatus::Ready {
+                    return Ok(());
+                }
+                if matches!(
+                    rt.status,
+                    EngineStatus::Stopped
+                        | EngineStatus::Error
+                        | EngineStatus::Signin
+                        | EngineStatus::Consent
+                ) {
+                    return Err(SwampboxError::new(
+                        ErrorCode::EngineNotReady,
+                        "engine did not become ready",
+                    ));
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(SwampboxError::new(
+                    ErrorCode::Timeout,
+                    "timed out waiting for Chromium engine to wake",
+                ));
+            };
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return Err(SwampboxError::new(
+                    ErrorCode::Timeout,
+                    "timed out waiting for Chromium engine to wake",
+                ));
+            }
+        }
+    }
+
     /// Invoke an operation on the embedded page agent inside YouTube Music.
     pub async fn page_call(
         &self,
@@ -499,6 +582,17 @@ impl EngineController {
             self.rt.lock().await.eq_config = eq;
         }
 
+        // Background metadata/EQ syncs should not wake a sleeping engine.
+        if matches!(op, "eq.set" | "account.info") {
+            let ready = self.rt.lock().await.agent_ready;
+            if !ready {
+                return Ok(json!({ "deferred": true }));
+            }
+        } else {
+            self.ensure_ready().await?;
+        }
+
+        self.rt.lock().await.last_activity = Instant::now();
         let (cdp, sid) = self.require_session().await?;
         let op_json = serde_json::to_string(op)?;
         let args_json = serde_json::to_string(args)?;
@@ -583,9 +677,41 @@ impl EngineController {
                     continue;
                 }
 
-                // Update JS heap stats if ready.
+                // Update JS heap stats if ready, and sleep Chromium when idle+paused.
                 let session_opt = {
-                    let rt = ctrl.rt.lock().await;
+                    let mut rt = ctrl.rt.lock().await;
+                    let is_playing = rt
+                        .player_state
+                        .get("playing")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || rt
+                            .player_state
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s == "playing");
+                    if is_playing || rt.visible {
+                        rt.last_activity = Instant::now();
+                    }
+
+                    let idle_mins = rt
+                        .start_config
+                        .idle_stop_minutes
+                        .unwrap_or(ctrl.tuning.idle_stop_minutes);
+                    let idle_exceeded = idle_mins > 0
+                        && rt.status == EngineStatus::Ready
+                        && !rt.visible
+                        && !is_playing
+                        && rt.last_activity.elapsed() >= Duration::from_secs(idle_mins * 60);
+                    if idle_exceeded {
+                        info!(
+                            "Chromium engine idle for {idle_mins}m while paused — sleeping to free RAM"
+                        );
+                        drop(rt);
+                        let _ = ctrl.stop().await;
+                        continue;
+                    }
+
                     if rt.status == EngineStatus::Ready {
                         rt.cdp.clone().zip(rt.session_id.clone())
                     } else {
@@ -695,6 +821,27 @@ impl EngineController {
         let _ = cdp
             .send("Page.enable", json!({}), Some(&session_id), 5)
             .await;
+        // Block redundant YouTube Music album-art & thumbnail downloads inside the hidden
+        // renderer (Swampbox's Rust art cache fetches artwork directly for QML) while leaving
+        // Google sign-in images/CAPTCHAs untouched.
+        let _ = cdp
+            .send("Network.enable", json!({}), Some(&session_id), 5)
+            .await;
+        let _ = cdp
+            .send(
+                "Network.setBlockedURLs",
+                json!({
+                    "urls": [
+                        "*://lh3.googleusercontent.com/*",
+                        "*://yt3.ggpht.com/*",
+                        "*://yt3.googleusercontent.com/*",
+                        "*://i.ytimg.com/*"
+                    ]
+                }),
+                Some(&session_id),
+                5,
+            )
+            .await;
         let _ = cdp
             .send("Runtime.enable", json!({}), Some(&session_id), 5)
             .await;
@@ -777,6 +924,7 @@ impl EngineController {
                     let prev = rt.status;
                     rt.agent_ready = true;
                     rt.status = EngineStatus::Ready;
+                    rt.last_activity = Instant::now();
                     rt.error.clear();
                     if let Some(acc_val) = data.get("account")
                         && let Ok(acc) = serde_json::from_value::<AccountSnapshot>(acc_val.clone())
@@ -785,6 +933,7 @@ impl EngineController {
                     }
                     prev == EngineStatus::Signin
                 };
+                self.ready_notify.notify_waiters();
                 if was_signin {
                     let _ = self.hide_window().await;
                 } else {
@@ -813,7 +962,17 @@ impl EngineController {
                 }
             }
             "player" => {
-                self.rt.lock().await.player_state = data.clone();
+                {
+                    let mut rt = self.rt.lock().await;
+                    if data
+                        .get("playing")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        rt.last_activity = Instant::now();
+                    }
+                    rt.player_state = data.clone();
+                }
                 let _ = self.events_tx.send(BroadcastMsg {
                     event: "player".into(),
                     data,
@@ -882,6 +1041,19 @@ impl EngineController {
     }
 }
 
+/// Resolve `/usr/bin/chromium` directly to `/usr/lib/chromium/chromium` when available so
+/// Omarchy/Arch desktop wrapper flags (video-accel features and desktop extensions) do not
+/// leak into Swampbox's audio-only engine.
+fn resolve_direct_browser(browser: &Path) -> (PathBuf, bool) {
+    if browser == Path::new("/usr/bin/chromium") {
+        let direct = Path::new("/usr/lib/chromium/chromium");
+        if direct.is_file() {
+            return (direct.to_path_buf(), true);
+        }
+    }
+    (browser.to_path_buf(), false)
+}
+
 /// Spawn Chromium with `--remote-debugging-pipe` wired to fds 3 (read by browser) & 4 (written by browser).
 fn spawn_chromium_with_cdp(
     browser: &Path,
@@ -898,7 +1070,15 @@ fn spawn_chromium_with_cdp(
     set_nonblocking(to_browser_w.as_raw_fd())?;
     set_nonblocking(from_browser_r.as_raw_fd())?;
 
-    let mut cmd = Command::new(browser);
+    let (exec_bin, bypassed_wrapper) = resolve_direct_browser(browser);
+    let mut cmd = Command::new(&exec_bin);
+    if bypassed_wrapper {
+        // Keep the same secret store & Wayland backend as desktop Chromium so existing Google
+        // cookies decrypt cleanly and Hyprland's silent-workspace rule matches normally.
+        cmd.arg("--password-store=gnome-libsecret")
+            .arg("--ozone-platform=wayland")
+            .arg("--ozone-platform-hint=wayland");
+    }
     cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--profile-directory={PROFILE_DIR_NAME}"));
 

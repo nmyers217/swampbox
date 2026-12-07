@@ -181,6 +181,8 @@ pub struct StartConfig {
     pub recycle_heap_mb: Option<u64>,
     #[serde(default)]
     pub recycle_hours: Option<u64>,
+    #[serde(default)]
+    pub idle_stop_minutes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

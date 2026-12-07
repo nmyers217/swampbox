@@ -43,7 +43,7 @@ Item {
     source: root.source
     fillMode: Image.PreserveAspectCrop
     asynchronous: true
-    cache: true
+    cache: false
     smooth: true
     mipmap: true
     retainWhileLoading: true

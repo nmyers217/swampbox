@@ -59,7 +59,12 @@ Item {
     function onSignedInChanged() {
       root.cache = ({})
       root.currentData = null
-      if (root.active && root.svc && root.svc.signedIn) root.loadSection(root.section, true)
+      if (root.active && root.svc && root.svc.signedIn && root.svc.engineReady) root.loadSection(root.section, true)
+    }
+    function onEngineReadyChanged() {
+      if (root.active && root.svc && root.svc.engineReady && root.svc.signedIn && !root.currentData) {
+        root.loadSection(root.section, false)
+      }
     }
   }
 

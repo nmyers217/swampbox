@@ -40,7 +40,7 @@ Item {
     radius: root.radius
     visible: false
     color: "white"
-    layer.enabled: root.albumColors && root.artworkSource !== ""
+    layer.enabled: root.visible && root.albumColors && root.artworkSource !== ""
     layer.samples: 4
     layer.textureSize: Qt.size(
       Math.max(1, Math.ceil(width * root.dpr)),
@@ -52,7 +52,7 @@ Item {
   Item {
     id: bloomContainer
     anchors.fill: parent
-    visible: root.albumColors && root.artworkSource !== ""
+    visible: root.visible && root.albumColors && root.artworkSource !== ""
     layer.enabled: visible
     layer.textureSize: Qt.size(
       Math.max(1, Math.ceil(width * root.dpr)),
@@ -94,7 +94,7 @@ Item {
         source: index === 0 ? bloomContainer.slot0Url : bloomContainer.slot1Url
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
-        cache: true
+        cache: false
         sourceSize: Qt.size(160, 160)
         opacity: bloomContainer.activeSlot === index
           ? (SwampTheme.Palette.light ? 0.22 : (root.compositorBlur ? 0.30 : 0.36))
@@ -105,7 +105,7 @@ Item {
             easing.type: Easing.OutCubic
           }
         }
-        layer.enabled: true
+        layer.enabled: bloomContainer.visible && opacity > 0.001
         layer.effect: MultiEffect {
           blurEnabled: true
           blur: 0.85

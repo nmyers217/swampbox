@@ -96,6 +96,7 @@ impl Paths {
 pub struct DaemonTuning {
     pub recycle_heap_mb: u64,
     pub recycle_hours: u64,
+    pub idle_stop_minutes: u64,
     pub orphan_seconds: u64,
     pub signin_max_seconds: u64,
     pub art_cache_max_bytes: u64,
@@ -105,8 +106,9 @@ pub struct DaemonTuning {
 impl DaemonTuning {
     pub fn from_env() -> Self {
         Self {
-            recycle_heap_mb: env_u64("SWAMPBOX_RECYCLE_HEAP_MB", 400, 100, 4000),
+            recycle_heap_mb: env_u64("SWAMPBOX_RECYCLE_HEAP_MB", 180, 100, 4000),
             recycle_hours: env_u64("SWAMPBOX_RECYCLE_HOURS", 12, 1, 168),
+            idle_stop_minutes: env_u64("SWAMPBOX_IDLE_STOP_MIN", 10, 0, 1440),
             orphan_seconds: env_u64("SWAMPBOX_ORPHAN_SECONDS", 0, 0, 3600),
             signin_max_seconds: env_u64("SWAMPBOX_SIGNIN_MAX", 600, 10, 3600),
             art_cache_max_bytes: env_u64("SWAMPBOX_ART_CACHE_MB", 150, 10, 2000) * 1024 * 1024,

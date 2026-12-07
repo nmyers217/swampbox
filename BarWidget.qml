@@ -265,7 +265,6 @@ BarWidget {
     onTriggered: hoverCard.open = true
   }
 
-  onOpenSurfaceChanged: if (openSurface !== "none") hoverCard.open = false
   Connections {
     target: barMouse
     function onContainsMouseChanged() {
@@ -337,10 +336,46 @@ BarWidget {
     }
   }
 
+  // Keep popups warm briefly for instant re-open, then unload their fullscreen
+  // Wayland PanelWindows and MultiEffect FBOs so quickshell stays lean while idle.
+  property bool _miniWarm: false
+  property bool _libraryWarm: false
+
+  onOpenSurfaceChanged: {
+    if (openSurface !== "none") {
+      hoverCard.open = false
+      if (root.svc) root.svc.wakeIfStopped()
+    }
+    if (openSurface === "mini") {
+      miniUnloadTimer.stop()
+      _miniWarm = true
+    } else if (_miniWarm) {
+      miniUnloadTimer.restart()
+    }
+    if (openSurface === "library") {
+      libraryUnloadTimer.stop()
+      _libraryWarm = true
+    } else if (_libraryWarm) {
+      libraryUnloadTimer.restart()
+    }
+  }
+
+  Timer {
+    id: miniUnloadTimer
+    interval: 15000
+    onTriggered: if (root.openSurface !== "mini") root._miniWarm = false
+  }
+
+  Timer {
+    id: libraryUnloadTimer
+    interval: 15000
+    onTriggered: if (root.openSurface !== "library") root._libraryWarm = false
+  }
+
   // Lazy-loaded Mini-Player surface (Slice 4)
   Loader {
     id: miniLoader
-    active: root.openSurface === "mini" || item !== null
+    active: root.openSurface === "mini" || root._miniWarm
     source: Qt.resolvedUrl("player/MiniPlayer.qml")
     onLoaded: {
       if (!item) return
@@ -356,7 +391,7 @@ BarWidget {
   // Lazy-loaded Library Panel surface (Slice 5)
   Loader {
     id: libraryLoader
-    active: root.openSurface === "library" || item !== null
+    active: root.openSurface === "library" || root._libraryWarm
     source: Qt.resolvedUrl("panel/LibraryPanel.qml")
     onLoaded: {
       if (!item) return

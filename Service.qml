@@ -400,9 +400,9 @@ Item {
       if (data.queue) root.queue = data.queue
       root.syncDaemonConfig()
 
-      if (root.engine.status === "stopped" && String(root.setting("autostart", true)) !== "false") {
+      if (root.engine.status === "stopped" && String(root.setting("autostart", false)) === "true") {
         root.startEngine()
-      } else if (root.signedIn && !root.accountDetails.name) {
+      } else if (root.engineReady && root.signedIn && !root.accountDetails.name) {
         root.refreshAccountDetails()
       }
     })
@@ -410,13 +410,16 @@ Item {
 
   function syncDaemonConfig() {
     if (!connected) return
+    const idleRaw = setting("idleStopMinutes", 10)
+    const idleParsed = Number(idleRaw)
     rpc("start.set", {
       startPaused: String(setting("startPaused", false)) === "true",
       startVolume: String(setting("startVolume", "last")),
       browser: String(setting("browser", "")),
       braveAdBlock: String(setting("braveAdBlock", false)) === "true",
-      recycleHeapMb: Number(setting("recycleHeapMb", 400)) || 400,
-      recycleHours: Number(setting("recycleHours", 12)) || 12
+      recycleHeapMb: Number(setting("recycleHeapMb", 180)) || 180,
+      recycleHours: Number(setting("recycleHours", 12)) || 12,
+      idleStopMinutes: isNaN(idleParsed) ? 10 : Math.max(0, Math.round(idleParsed))
     })
     applySavedEq()
   }
@@ -474,6 +477,10 @@ Item {
   }
 
   // ---- High-level playback & engine actions ------------------------------
+  function wakeIfStopped() {
+    if (connected && engine.status === "stopped") startEngine()
+  }
+
   function startEngine(cb) {
     rpc("engine.start", {
       browser: String(setting("browser", "")),

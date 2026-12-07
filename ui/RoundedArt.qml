@@ -72,7 +72,7 @@ Item {
       Math.max(1, Math.ceil(root.height * root.dpr))
     )
     asynchronous: true
-    cache: true
+    cache: false
     smooth: true
     mipmap: true
     retainWhileLoading: true

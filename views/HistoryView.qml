@@ -36,6 +36,15 @@ Item {
 
   onActiveChanged: if (active && !loaded) loadHistory()
 
+  Connections {
+    target: root.svc
+    function onEngineReadyChanged() {
+      if (root.active && !root.loaded && root.svc && root.svc.engineReady && root.svc.signedIn) {
+        root.loadHistory()
+      }
+    }
+  }
+
   Column {
     visible: !root.svc || !root.svc.signedIn
     anchors.centerIn: parent

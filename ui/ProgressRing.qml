@@ -42,7 +42,8 @@ Item {
         radiusX: root.r
         radiusY: root.r
         startAngle: -90
-        sweepAngle: Math.max(0.01, Math.min(1, root.progress)) * 360
+        // Quantize to 60 steps (~1px on the bar ring) to cut CurveRenderer re-tessellation ~4-5x.
+        sweepAngle: Math.max(0.01, Math.round(Math.max(0, Math.min(1, root.progress)) * 60) / 60) * 360
       }
     }
   }
