@@ -101,6 +101,16 @@ pub struct AccountSnapshot {
     pub delegated_session_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountChannel {
+    pub name: String,
+    pub handle: String,
+    pub avatar: String,
+    pub page_id: String,
+    pub selected: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistRef {

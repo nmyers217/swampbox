@@ -1,115 +1,32 @@
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+#![allow(clippy::cast_possible_wrap)]
+
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use swampbox_core::config::{
-    DaemonTuning, Paths, installed_browsers, is_brave_browser, pick_browser,
-};
+use swampbox_core::config::{DaemonTuning, Paths, installed_browsers, pick_browser};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::{
-    AccountSnapshot, ConsentDecision, EngineSnapshot, EngineStatus, EqConfig, StartConfig,
+    AccountChannel, AccountSnapshot, ConsentDecision, EngineSnapshot, EngineStatus, EqConfig,
+    LibrarySection, LikeStatus, QueueAddMode, RepeatMode, SearchFilter, StartConfig,
+    TransportAction,
 };
-use swampbox_core::{
-    ACCOUNT_CHOOSER_URL, APP_URL, LOGOUT_URL, PROFILE_DIR_NAME, SIGNIN_URL, VERSION,
-};
-use tokio::net::unix::pipe::{Receiver as PipeReceiver, Sender as PipeSender};
-use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, Notify, broadcast};
-use tracing::{debug, info, warn};
+use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
 
 use crate::art::ArtCache;
-use crate::cdp::{CdpClient, CdpEvent};
+use crate::auth::{self, AuthStore};
 use crate::hypr::Hypr;
+use crate::innertube::InnerTube;
+use crate::mpris::{MprisCommand, MprisHandle, MprisState};
+use crate::mpv::{MpvCmd, MpvEvent, MpvPlayer};
+use crate::parse;
+use crate::stream::StreamResolver;
 
-const AGENT_PARSE_JS: &str = include_str!("../../../agent/parse.js");
-const AGENT_INNERTUBE_JS: &str = include_str!("../../../agent/innertube.js");
-const AGENT_EQ_JS: &str = include_str!("../../../agent/eq.js");
-const AGENT_PLAYER_JS: &str = include_str!("../../../agent/player.js");
-const AGENT_BOOTSTRAP_JS: &str = include_str!("../../../agent/bootstrap.js");
-
-const ENGINE_BASE_ARGS: &[&str] = &[
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-extensions",
-    "--disable-sync",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-default-apps",
-    "--disable-gpu",
-    "--disable-gpu-compositing",
-    "--disable-notifications",
-    "--disable-speech-api",
-    "--disable-print-preview",
-    "--renderer-process-limit=1",
-    "--process-per-site",
-    "--disk-cache-size=16777216",
-    "--media-cache-size=16777216",
-    "--js-flags=--max-old-space-size=96",
-    "--disable-features=MediaRouter,Translate,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,CertificateTransparencyComponentUpdater,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,ProcessPerSiteUpToMainFrameThreshold",
-    "--autoplay-policy=no-user-gesture-required",
-];
-
-/// Build the single injected page agent bundle from the modular ES2022+ sources.
-pub fn build_agent_bundle() -> String {
-    let mut bundle = String::with_capacity(
-        AGENT_PARSE_JS.len()
-            + AGENT_INNERTUBE_JS.len()
-            + AGENT_EQ_JS.len()
-            + AGENT_PLAYER_JS.len()
-            + AGENT_BOOTSTRAP_JS.len()
-            + 512,
-    );
-    bundle.push_str("(function() {\n\"use strict\";\n");
-    for part in [
-        AGENT_PARSE_JS,
-        AGENT_INNERTUBE_JS,
-        AGENT_EQ_JS,
-        AGENT_PLAYER_JS,
-        AGENT_BOOTSTRAP_JS,
-    ] {
-        bundle.push_str(&strip_esm_syntax(part));
-        bundle.push('\n');
-    }
-    bundle.push_str("})();\n");
-    bundle.replace("%%SWAMPBOX_VERSION%%", VERSION)
-}
-
-/// Strip top-level ES module `import ...` (including multi-line imports) and `export ` keywords
-/// so the exact same files run natively in `node --test` as ESM AND inside Chromium's IIFE.
-fn strip_esm_syntax(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut in_import = false;
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if in_import {
-            if trimmed.contains("from ") && trimmed.ends_with(';') {
-                in_import = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("import ") {
-            if !trimmed.ends_with(';') {
-                in_import = true;
-            }
-            continue;
-        }
-        if trimmed.starts_with("export {") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("export default ") {
-            out.push_str(rest);
-        } else if let Some(rest) = trimmed.strip_prefix("export ") {
-            out.push_str(rest);
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    out
-}
+const ENGINE_VERSION: &str = "3.0.0-native";
+const LIBRARY_PAGING_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct BroadcastMsg {
@@ -117,137 +34,80 @@ pub struct BroadcastMsg {
     pub data: Value,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct ResumeTrack {
-    video_id: String,
-    playlist_id: Option<String>,
-    params: Option<String>,
-    position: f64,
+#[derive(Debug, Clone)]
+struct QueueState {
+    items: Vec<Value>,
+    index: i64,
+    continuation: String,
+    version: u64,
+    playlist_id: String,
 }
 
-impl ResumeTrack {
-    fn to_json(&self) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("videoId".into(), json!(self.video_id));
-        if let Some(ref pid) = self.playlist_id
-            && !pid.is_empty()
-        {
-            obj.insert("playlistId".into(), json!(pid));
-        }
-        if let Some(ref params) = self.params
-            && !params.is_empty()
-        {
-            obj.insert("params".into(), json!(params));
-        }
-        if self.position.is_finite() && self.position > 0.0 {
-            obj.insert("position".into(), json!(self.position));
-        }
-        Value::Object(obj)
-    }
-}
-
-fn extract_resume_track(player_state: &Value, queue_state: &Value) -> Option<ResumeTrack> {
-    let video_id = player_state
-        .get("videoId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let position = player_state
-        .get("position")
-        .and_then(Value::as_f64)
-        .filter(|p| p.is_finite() && *p >= 0.0)
-        .unwrap_or(0.0);
-
-    let mut playlist_id = None;
-    let mut params = None;
-    if let Some(items) = queue_state.get("items").and_then(Value::as_array) {
-        let idx_item = queue_state
-            .get("index")
-            .and_then(Value::as_i64)
-            .and_then(|i| usize::try_from(i).ok())
-            .and_then(|i| items.get(i))
-            .filter(|it| it.get("videoId").and_then(Value::as_str) == Some(video_id.as_str()));
-        let matched = idx_item.or_else(|| {
-            items
-                .iter()
-                .find(|it| it.get("videoId").and_then(Value::as_str) == Some(video_id.as_str()))
-        });
-        if let Some(item) = matched {
-            playlist_id = item
-                .get("playlistId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            params = item
-                .get("params")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-        }
-    }
-
-    Some(ResumeTrack {
-        video_id,
-        playlist_id,
-        params,
-        position,
-    })
-}
-
-#[derive(Debug)]
-struct EngineRuntime {
-    child: Option<Child>,
-    pid: u32,
-    browser_path: Option<PathBuf>,
-    cdp: Option<CdpClient>,
-    session_id: Option<String>,
-    target_id: Option<String>,
-    status: EngineStatus,
-    error: String,
-    visible: bool,
-    launched_at: Option<Instant>,
-    page_since: Option<Instant>,
-    last_activity: Instant,
-    heap_mb: f64,
-    renderer_mb: f64,
-    browser_version: String,
-    player_state: Value,
-    account_state: AccountSnapshot,
-    queue_state: Value,
-    resume_track: Option<ResumeTrack>,
-    eq_config: EqConfig,
-    start_config: StartConfig,
-    agent_ready: bool,
-    brave_ad_block: bool,
-}
-
-impl Default for EngineRuntime {
+impl Default for QueueState {
     fn default() -> Self {
         Self {
-            child: None,
-            pid: 0,
-            browser_path: None,
-            cdp: None,
-            session_id: None,
-            target_id: None,
-            status: EngineStatus::Stopped,
-            error: String::new(),
-            visible: false,
-            launched_at: None,
-            page_since: None,
-            last_activity: Instant::now(),
-            heap_mb: 0.0,
-            renderer_mb: 0.0,
-            browser_version: String::new(),
-            player_state: Value::Null,
-            account_state: AccountSnapshot::default(),
-            queue_state: Value::Null,
-            resume_track: None,
-            eq_config: EqConfig::default(),
-            start_config: StartConfig::default(),
-            agent_ready: false,
-            brave_ad_block: false,
+            items: Vec::new(),
+            index: -1,
+            continuation: String::new(),
+            version: 0,
+            playlist_id: String::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlaybackState {
+    playing: bool,
+    buffering: bool,
+    ended: bool,
+    position: f64,
+    duration: f64,
+    at_ms: u64,
+    volume: u8,
+    muted: bool,
+    repeat: RepeatMode,
+    shuffled: bool,
+    audio_itag: String,
+    like_cache: HashMap<String, String>,
+    eq: EqConfig,
+}
+
+impl Default for PlaybackState {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            buffering: false,
+            ended: false,
+            position: 0.0,
+            duration: 0.0,
+            at_ms: now_ms(),
+            volume: 100,
+            muted: false,
+            repeat: RepeatMode::None,
+            shuffled: false,
+            audio_itag: String::new(),
+            like_cache: HashMap::new(),
+            eq: EqConfig::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RuntimeHandles {
+    mpv: Option<MpvPlayer>,
+    mpris: Option<MprisHandle>,
+    tasks: Vec<JoinHandle<()>>,
+    signin_cancel: Option<oneshot::Sender<()>>,
+}
+
+impl std::fmt::Debug for RuntimeHandles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeHandles")
+            .field("mpv_active", &self.mpv.is_some())
+            .field("mpris_active", &self.mpris.is_some())
+            .field("tasks", &self.tasks.len())
+            .field("signin_active", &self.signin_cancel.is_some())
+            .finish()
     }
 }
 
@@ -258,9 +118,16 @@ pub struct EngineController {
     hypr: Hypr,
     art: ArtCache,
     events_tx: broadcast::Sender<BroadcastMsg>,
-    rt: Arc<Mutex<EngineRuntime>>,
-    ready_notify: Arc<Notify>,
-    agent_bundle: Arc<String>,
+    auth: AuthStore,
+    innertube: InnerTube,
+    streams: StreamResolver,
+    engine_snap: Arc<RwLock<EngineSnapshot>>,
+    account_snap: Arc<RwLock<AccountSnapshot>>,
+    channels: Arc<RwLock<Vec<AccountChannel>>>,
+    start_cfg: Arc<RwLock<StartConfig>>,
+    queue: Arc<RwLock<QueueState>>,
+    playback: Arc<RwLock<PlaybackState>>,
+    runtime: Arc<Mutex<RuntimeHandles>>,
 }
 
 impl EngineController {
@@ -271,15 +138,43 @@ impl EngineController {
         art: ArtCache,
         events_tx: broadcast::Sender<BroadcastMsg>,
     ) -> Self {
+        let http = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let auth = AuthStore::load(paths.data_dir.join("session.json"));
+        let innertube = InnerTube::new(http.clone(), auth.clone());
+        let streams = StreamResolver::new(http);
+
+        let engine_snap = EngineSnapshot {
+            status: EngineStatus::Stopped,
+            error: String::new(),
+            pid: std::process::id(),
+            browser: "native-libmpv".to_string(),
+            version: ENGINE_VERSION.to_string(),
+            heap_mb: 0.0,
+            renderer_mb: 0.0,
+            visible: false,
+            art_base_url: art.base_url().to_string(),
+            browsers: installed_browsers(),
+        };
+
         Self {
             paths,
             tuning,
             hypr,
             art,
             events_tx,
-            rt: Arc::new(Mutex::new(EngineRuntime::default())),
-            ready_notify: Arc::new(Notify::new()),
-            agent_bundle: Arc::new(build_agent_bundle()),
+            auth,
+            innertube,
+            streams,
+            engine_snap: Arc::new(RwLock::new(engine_snap)),
+            account_snap: Arc::new(RwLock::new(AccountSnapshot::default())),
+            channels: Arc::new(RwLock::new(Vec::new())),
+            start_cfg: Arc::new(RwLock::new(StartConfig::default())),
+            queue: Arc::new(RwLock::new(QueueState::default())),
+            playback: Arc::new(RwLock::new(PlaybackState::default())),
+            runtime: Arc::new(Mutex::new(RuntimeHandles::default())),
         }
     }
 
@@ -291,408 +186,354 @@ impl EngineController {
         &self.hypr
     }
 
-    pub fn paths(&self) -> &Paths {
-        &self.paths
+    pub fn current_pid(&self) -> u32 {
+        std::process::id()
     }
 
-    pub async fn describe_engine(&self) -> EngineSnapshot {
-        let rt = self.rt.lock().await;
-        EngineSnapshot {
-            status: rt.status,
-            error: rt.error.clone(),
-            pid: rt.pid,
-            browser: rt
-                .browser_path
-                .as_ref()
-                .map_or_default(|p| p.display().to_string()),
-            version: rt.browser_version.clone(),
-            heap_mb: rt.heap_mb,
-            renderer_mb: rt.renderer_mb,
-            visible: rt.visible,
-            art_base_url: self.art.base_url().to_string(),
-            browsers: installed_browsers(),
+    pub async fn set_start_config(&self, config: StartConfig) {
+        if let Some(vol) = config.start_volume.as_percent() {
+            let mut pb = self.playback.write().await;
+            pb.volume = vol;
+            drop(pb);
+            let _ = self.send_mpv(MpvCmd::SetVolume(vol)).await;
         }
+        *self.start_cfg.write().await = config;
     }
 
     pub async fn hello_payload(&self) -> Value {
-        let engine = self.describe_engine().await;
-        let rt = self.rt.lock().await;
-        let mut account = serde_json::to_value(&rt.account_state).unwrap_or(Value::Null);
-        self.art.rewrite_json(&mut account);
-        let mut player = rt.player_state.clone();
-        self.art.rewrite_json(&mut player);
-        let mut queue = rt.queue_state.clone();
-        self.art.rewrite_json(&mut queue);
-
+        let engine = self.engine_snap.read().await.clone();
+        let account = self.account_snap.read().await.clone();
+        let channels = self.channels.read().await.clone();
+        let player = self.build_player_json().await;
+        let queue = self.build_queue_json().await;
         json!({
-            "version": VERSION,
-            "pluginId": swampbox_core::PLUGIN_ID,
             "artBaseUrl": self.art.base_url(),
             "engine": engine,
             "account": account,
+            "channels": channels,
             "player": player,
             "queue": queue,
-            "eq": rt.eq_config,
         })
     }
 
-    pub async fn current_pid(&self) -> u32 {
-        self.rt.lock().await.pid
+    pub fn engine_version(&self) -> Value {
+        json!({
+            "version": ENGINE_VERSION,
+            "backend": "native-rust-libmpv",
+            "chromium": false,
+        })
     }
 
-    pub async fn set_start_config(&self, cfg: StartConfig) {
-        let mut rt = self.rt.lock().await;
-        rt.start_config = cfg;
+    /// Background watchdog: periodically rotates Google cookies (every 15 min) and updates
+    /// lightweight RSS stats without ever spawning a browser.
+    pub fn spawn_watchdog(&self) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_mins(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await; // skip immediate first tick
+            loop {
+                interval.tick().await;
+                if this.auth.is_signed_in().await
+                    && let Err(e) = this.auth.rotate_cookies(this.innertube.http()).await
+                {
+                    warn!("periodic RotateCookies failed: {e}");
+                }
+            }
+        })
     }
 
     pub async fn start(
         &self,
-        browser_override: Option<String>,
-        brave_ad_block: Option<bool>,
+        _browser: Option<String>,
+        _brave_ad_block: Option<bool>,
     ) -> Result<EngineSnapshot> {
         {
-            let mut rt = self.rt.lock().await;
-            if matches!(
-                rt.status,
-                EngineStatus::Starting
-                    | EngineStatus::Ready
-                    | EngineStatus::Signin
-                    | EngineStatus::Consent
-            ) {
-                return Ok(self.describe_engine_locked(&rt));
+            let rt = self.runtime.lock().await;
+            if rt.mpv.is_some() {
+                return Ok(self.engine_snap.read().await.clone());
             }
-            // Reserve Starting before dropping the lock so concurrent wake callers
-            // (e.g. wakeIfStopped + transport) never spawn duplicate Chromium instances.
-            rt.status = EngineStatus::Starting;
-            rt.error.clear();
-            rt.agent_ready = false;
         }
-        self.broadcast_engine().await;
 
-        match self.start_inner(browser_override, brave_ad_block).await {
-            Ok(snap) => Ok(snap),
-            Err(err) => {
-                let mut child_opt = {
-                    let mut rt = self.rt.lock().await;
-                    rt.status = EngineStatus::Error;
-                    rt.error = err.message();
-                    rt.pid = 0;
-                    rt.cdp = None;
-                    rt.session_id = None;
-                    rt.target_id = None;
-                    rt.agent_ready = false;
-                    rt.child.take()
-                };
-                if let Some(ref mut child) = child_opt {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+        self.set_engine_status(EngineStatus::Starting, "").await;
+
+        let (mpv, mut mpv_rx) = MpvPlayer::spawn()?;
+        let initial_vol = self.playback.read().await.volume;
+        let initial_muted = self.playback.read().await.muted;
+        let initial_eq = self.playback.read().await.eq.clone();
+        let _ = mpv.send(MpvCmd::SetVolume(initial_vol));
+        let _ = mpv.send(MpvCmd::SetMuted(initial_muted));
+        let _ = mpv.send(MpvCmd::SetEq(initial_eq));
+
+        let mpris_pair = MprisHandle::start().await;
+        let mut tasks = Vec::new();
+
+        // Spawn libmpv event handler
+        let this_mpv = self.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Some(ev) = mpv_rx.recv().await {
+                this_mpv.handle_mpv_event(ev).await;
+            }
+        }));
+
+        // Spawn MPRIS command handler if session bus registration succeeded
+        let mpris_handle = if let Some((handle, mut mpris_rx)) = mpris_pair {
+            let this_mpris = self.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Some(cmd) = mpris_rx.recv().await {
+                    this_mpris.handle_mpris_command(cmd).await;
                 }
-                self.ready_notify.notify_waiters();
-                self.broadcast_engine().await;
-                Err(err)
-            }
-        }
-    }
-
-    async fn start_inner(
-        &self,
-        browser_override: Option<String>,
-        brave_ad_block: Option<bool>,
-    ) -> Result<EngineSnapshot> {
-        self.paths.ensure_dirs()?;
-        if let Err(e) = self.paths.maybe_migrate_legacy_profile() {
-            warn!("legacy profile migration skipped: {e}");
-        }
-
-        let configured_browser = {
-            let rt = self.rt.lock().await;
-            browser_override.or_else(|| {
-                (!rt.start_config.browser.is_empty()).then(|| rt.start_config.browser.clone())
-            })
+            }));
+            Some(handle)
+        } else {
+            None
         };
-
-        let browser = pick_browser(configured_browser.as_deref()).ok_or_else(|| {
-            SwampboxError::new(
-                ErrorCode::BrowserMissing,
-                "no Chromium-family browser found",
-            )
-        })?;
-
-        let enable_brave_adblock = {
-            let rt = self.rt.lock().await;
-            brave_ad_block.unwrap_or(rt.start_config.brave_ad_block)
-        };
-
-        // Ensure Hyprland silent-workspace rules exist BEFORE spawning Chromium.
-        self.hypr.register_rules().await;
-
-        let (child, cdp, cdp_events) =
-            spawn_chromium_with_cdp(&browser, &self.paths.profile_dir, enable_brave_adblock)?;
-        let pid = child.id().unwrap_or(0);
-        info!(
-            "launched Chromium engine pid={pid} browser={}",
-            browser.display()
-        );
 
         {
-            let mut rt = self.rt.lock().await;
-            rt.child = Some(child);
-            rt.pid = pid;
-            rt.browser_path = Some(browser);
-            rt.cdp = Some(cdp.clone());
-            rt.session_id = None;
-            rt.target_id = None;
-            rt.status = EngineStatus::Starting;
-            rt.error.clear();
-            rt.visible = false;
-            let now = Instant::now();
-            rt.launched_at = Some(now);
-            rt.page_since = Some(now);
-            rt.last_activity = now;
-            rt.agent_ready = false;
-            rt.brave_ad_block = enable_brave_adblock;
+            let mut rt = self.runtime.lock().await;
+            rt.mpv = Some(mpv);
+            rt.mpris = mpris_handle;
+            rt.tasks = tasks;
         }
-        self.broadcast_engine().await;
 
-        // Spawn CDP event pump + attach to the YouTube Music page.
-        self.spawn_cdp_event_loop(cdp_events);
-        self.attach_and_inject(cdp).await?;
+        self.refresh_account_from_store().await;
+        self.set_engine_status(EngineStatus::Ready, "").await;
+        self.broadcast_player().await;
+        self.broadcast_queue().await;
 
-        Ok(self.describe_engine().await)
+        info!("native Swampbox engine ready (zero Chromium, in-process libmpv + MPRIS2)");
+        Ok(self.engine_snap.read().await.clone())
     }
 
     pub async fn stop(&self) -> Result<()> {
-        let mut child_opt = {
-            let mut rt = self.rt.lock().await;
-            if let Some(track) = extract_resume_track(&rt.player_state, &rt.queue_state) {
-                rt.resume_track = Some(track);
-            }
-            rt.cdp = None;
-            rt.session_id = None;
-            rt.target_id = None;
-            rt.pid = 0;
-            rt.status = EngineStatus::Stopped;
-            rt.error.clear();
-            rt.visible = false;
-            rt.agent_ready = false;
-            rt.heap_mb = 0.0;
-            rt.renderer_mb = 0.0;
-            if let Some(obj) = rt.player_state.as_object_mut() {
-                obj.insert("playing".into(), json!(false));
-                obj.insert("buffering".into(), json!(false));
-                if obj
-                    .get("videoId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|v| !v.is_empty())
-                {
-                    obj.insert("state".into(), json!("paused"));
-                }
-            }
-            rt.child.take()
+        let (mpv, tasks, cancel) = {
+            let mut rt = self.runtime.lock().await;
+            (
+                rt.mpv.take(),
+                std::mem::take(&mut rt.tasks),
+                rt.signin_cancel.take(),
+            )
         };
-        self.ready_notify.notify_waiters();
-
-        if let Some(ref mut child) = child_opt {
-            if let Some(pid) = child.id() {
-                #[allow(unsafe_code)]
-                // SAFETY: sending SIGTERM to our own spawned child process.
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                }
-            }
-            if tokio::time::timeout(Duration::from_secs(3), child.wait())
-                .await
-                .is_err()
-            {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
+        if let Some(tx) = cancel {
+            let _ = tx.send(());
         }
-
-        self.broadcast_engine().await;
+        if let Some(player) = mpv {
+            let _ = player.send(MpvCmd::Shutdown);
+        }
+        for t in tasks {
+            t.abort();
+        }
+        {
+            let mut pb = self.playback.write().await;
+            pb.playing = false;
+            pb.buffering = false;
+        }
+        self.set_engine_status(EngineStatus::Stopped, "").await;
         Ok(())
     }
 
     pub async fn restart(
         &self,
-        browser_override: Option<String>,
+        browser: Option<String>,
         brave_ad_block: Option<bool>,
     ) -> Result<EngineSnapshot> {
         self.stop().await?;
-        self.start(browser_override, brave_ad_block).await
+        self.start(browser, brave_ad_block).await
     }
 
-    pub async fn erase_profile(&self) -> Result<()> {
-        self.stop().await?;
-        {
-            let mut rt = self.rt.lock().await;
-            rt.resume_track = None;
-            rt.player_state = Value::Null;
-            rt.queue_state = Value::Null;
-        }
-        if self.paths.profile_dir.exists() {
-            tokio::fs::remove_dir_all(&self.paths.profile_dir).await?;
-        }
-        Ok(())
-    }
+    pub fn answer_consent(&self, _decision: ConsentDecision) {}
 
-    pub async fn engine_version(&self) -> Result<Value> {
-        let cdp = {
-            let rt = self.rt.lock().await;
-            rt.cdp.clone()
-        }
-        .ok_or_else(|| SwampboxError::new(ErrorCode::EngineStopped, "engine stopped"))?;
+    pub fn show_window(&self) {}
 
-        let info = cdp.send("Browser.getVersion", json!({}), None, 5).await?;
-        if let Some(prod) = info.get("product").and_then(Value::as_str) {
-            self.rt.lock().await.browser_version = prod.to_string();
-        }
-        Ok(info)
-    }
+    pub fn hide_window(&self) {}
 
-    pub async fn show_window(&self) -> Result<()> {
-        let pid = self.current_pid().await;
-        if pid == 0 {
-            return Err(SwampboxError::new(
-                ErrorCode::EngineStopped,
-                "engine stopped",
-            ));
-        }
-        self.rt.lock().await.visible = true;
-        self.hypr.show_window(pid).await;
-        self.broadcast_engine().await;
-        Ok(())
-    }
-
-    pub async fn hide_window(&self) -> Result<()> {
-        let pid = self.current_pid().await;
-        self.rt.lock().await.visible = false;
-        self.hypr.hide_window(pid).await;
-        self.broadcast_engine().await;
-        Ok(())
-    }
-
-    pub async fn navigate_and_show(&self, url: &str, status: EngineStatus) -> Result<()> {
-        if self.current_pid().await == 0 {
-            self.start(None, None).await?;
-        }
-        let (cdp, sid) = self.require_session().await?;
-        cdp.send("Page.navigate", json!({ "url": url }), Some(&sid), 10)
-            .await?;
-        {
-            let mut rt = self.rt.lock().await;
-            rt.status = status;
-        }
-        self.show_window().await
-    }
-
+    /// Launch OAuth-like auto-closing login popup, capture isolated cookies, and refresh channels.
     pub async fn begin_signin(&self) -> Result<()> {
-        self.navigate_and_show(SIGNIN_URL, EngineStatus::Signin)
-            .await
+        let configured = self.start_cfg.read().await.browser.clone();
+        let browser = pick_browser(if configured.is_empty() {
+            None
+        } else {
+            Some(configured.as_str())
+        })
+        .ok_or_else(|| {
+            SwampboxError::new(
+                ErrorCode::BrowserMissing,
+                "no Chromium-family browser found for one-shot login popup",
+            )
+        })?;
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        {
+            let mut rt = self.runtime.lock().await;
+            if let Some(prev) = rt.signin_cancel.take() {
+                let _ = prev.send(());
+            }
+            rt.signin_cancel = Some(cancel_tx);
+        }
+
+        self.set_engine_status(EngineStatus::Signin, "").await;
+
+        let this = self.clone();
+        let temp_dir = self.paths.runtime_dir.join("login-tmp");
+        let max_wait = Duration::from_secs(self.tuning.signin_max_seconds);
+
+        tokio::spawn(async move {
+            let res = auth::run_oauth_like_login(&browser, &temp_dir, cancel_rx, max_wait).await;
+            {
+                let mut rt = this.runtime.lock().await;
+                rt.signin_cancel = None;
+            }
+            match res {
+                Ok(session) => {
+                    if let Err(e) = this.auth.replace_session(session).await {
+                        warn!("failed to save login session: {e}");
+                    } else {
+                        let _ = this.auth.rotate_cookies(this.innertube.http()).await;
+                        this.refresh_account_from_store().await;
+                    }
+                }
+                Err(e) => {
+                    warn!("sign-in did not complete: {e}");
+                }
+            }
+            let next_status = if this.runtime.lock().await.mpv.is_some() {
+                EngineStatus::Ready
+            } else {
+                EngineStatus::Stopped
+            };
+            this.set_engine_status(next_status, "").await;
+        });
+
+        Ok(())
     }
 
-    pub async fn switch_brand_account(&self) -> Result<()> {
-        self.navigate_and_show(ACCOUNT_CHOOSER_URL, EngineStatus::Signin)
-            .await
+    pub async fn cancel_signin(&self) -> Result<()> {
+        let tx = self.runtime.lock().await.signin_cancel.take();
+        if let Some(cancel) = tx {
+            let _ = cancel.send(());
+        }
+        Ok(())
+    }
+
+    pub async fn switch_brand_account(&self) -> Result<Value> {
+        let channels = self.list_accounts().await?;
+        Ok(json!({ "accounts": channels }))
+    }
+
+    pub async fn list_accounts(&self) -> Result<Vec<AccountChannel>> {
+        if !self.auth.is_signed_in().await {
+            return Ok(Vec::new());
+        }
+        let data = self.innertube.get_account_switcher(10).await?;
+        let mut list = parse::parse_account_channels(&data);
+        let active_page = self.auth.page_id().await.unwrap_or_default();
+        for ch in &mut list {
+            if !active_page.is_empty() {
+                ch.selected = ch.page_id == active_page;
+            }
+            if !ch.avatar.is_empty()
+                && let Some(proxied) = self.art.proxy_url(&ch.avatar)
+            {
+                ch.avatar = proxied;
+            }
+        }
+        *self.channels.write().await = list.clone();
+        self.emit("channels", serde_json::to_value(&list).unwrap_or(json!([])));
+        Ok(list)
+    }
+
+    pub async fn select_account(&self, page_id: Option<String>) -> Result<AccountSnapshot> {
+        self.auth.set_page_id(page_id).await?;
+        self.playback.write().await.like_cache.clear();
+        self.refresh_account_from_store().await;
+        Ok(self.account_snap.read().await.clone())
     }
 
     pub async fn signout(&self) -> Result<()> {
-        if self.current_pid().await == 0 {
-            return Ok(());
-        }
-        let (cdp, sid) = self.require_session().await?;
-        cdp.send(
-            "Page.navigate",
-            json!({ "url": LOGOUT_URL }),
-            Some(&sid),
-            10,
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn answer_consent(&self, decision: ConsentDecision) -> Result<()> {
-        let (cdp, sid) = self.require_session().await?;
-        let accept = matches!(decision, ConsentDecision::Accept);
-        let expr = format!(
-            "(() => {{ \
-               const btns = Array.from(document.querySelectorAll('button, [role=button]')); \
-               const pat = {}; \
-               const hit = btns.find(b => pat.test((b.innerText || b.getAttribute('aria-label') || '').toLowerCase())); \
-               if (hit) {{ hit.click(); return true; }} \
-               return false; \
-             }})()",
-            if accept {
-                "/accept|agree|allow|got it/"
-            } else {
-                "/reject|decline|essential/"
-            }
+        self.auth.clear().await?;
+        self.streams.clear_cache().await;
+        let _ = self.send_mpv(MpvCmd::Stop).await;
+        *self.account_snap.write().await = AccountSnapshot::default();
+        *self.channels.write().await = Vec::new();
+        self.emit(
+            "account",
+            serde_json::to_value(AccountSnapshot::default()).unwrap_or(json!({})),
         );
-        let _ = cdp
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": expr, "returnByValue": true }),
-                Some(&sid),
-                8,
-            )
-            .await?;
+        self.emit("channels", json!([]));
         Ok(())
     }
 
-    /// Ensure the Chromium engine is running and the page agent is ready, waking it from
-    /// idle sleep automatically when needed.
-    async fn ensure_ready(&self) -> Result<()> {
-        let needs_start = {
-            let mut rt = self.rt.lock().await;
-            rt.last_activity = Instant::now();
-            if rt.agent_ready && rt.status == EngineStatus::Ready {
-                return Ok(());
-            }
-            matches!(rt.status, EngineStatus::Stopped | EngineStatus::Error)
+    pub async fn erase_profile(&self) -> Result<()> {
+        self.signout().await
+    }
+
+    async fn refresh_account_from_store(&self) {
+        if !self.auth.is_signed_in().await {
+            let empty = AccountSnapshot::default();
+            *self.account_snap.write().await = empty.clone();
+            *self.channels.write().await = Vec::new();
+            self.emit("account", serde_json::to_value(&empty).unwrap_or(json!({})));
+            self.emit("channels", json!([]));
+            return;
+        }
+
+        let page_id = self.auth.page_id().await.unwrap_or_default();
+        let mut snap = AccountSnapshot {
+            signed_in: true,
+            premium: false,
+            name: String::new(),
+            email: String::new(),
+            avatar: String::new(),
+            delegated_session_id: page_id.clone(),
         };
 
-        if needs_start {
-            info!("auto-waking sleeping Chromium engine on user request");
-            self.start(None, None).await?;
+        if let Ok(menu) = self
+            .innertube
+            .call("account/account_menu", json!({}), 10)
+            .await
+        {
+            let info = parse::parse_account_info(&menu);
+            snap.name = info
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            snap.email = info
+                .get("email")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let raw_avatar = info.get("avatar").and_then(Value::as_str).unwrap_or("");
+            snap.avatar = if raw_avatar.is_empty() {
+                String::new()
+            } else {
+                self.art
+                    .proxy_url(raw_avatar)
+                    .unwrap_or_else(|| raw_avatar.to_string())
+            };
+
+            if let Ok(switcher) = self.innertube.get_account_switcher(10).await {
+                let mut list = parse::parse_account_channels(&switcher);
+                for ch in &mut list {
+                    if !page_id.is_empty() {
+                        ch.selected = ch.page_id == page_id;
+                    }
+                    if !ch.avatar.is_empty()
+                        && let Some(proxied) = self.art.proxy_url(&ch.avatar)
+                    {
+                        ch.avatar = proxied;
+                    }
+                }
+                *self.channels.write().await = list.clone();
+                self.emit("channels", serde_json::to_value(&list).unwrap_or(json!([])));
+            }
         }
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let notified = self.ready_notify.notified();
-            {
-                let rt = self.rt.lock().await;
-                if rt.agent_ready && rt.status == EngineStatus::Ready {
-                    return Ok(());
-                }
-                if matches!(
-                    rt.status,
-                    EngineStatus::Stopped
-                        | EngineStatus::Error
-                        | EngineStatus::Signin
-                        | EngineStatus::Consent
-                ) {
-                    return Err(SwampboxError::new(
-                        ErrorCode::EngineNotReady,
-                        "engine did not become ready",
-                    ));
-                }
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(SwampboxError::new(
-                    ErrorCode::Timeout,
-                    "timed out waiting for Chromium engine to wake",
-                ));
-            };
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                return Err(SwampboxError::new(
-                    ErrorCode::Timeout,
-                    "timed out waiting for Chromium engine to wake",
-                ));
-            }
-        }
+        *self.account_snap.write().await = snap.clone();
+        self.emit("account", serde_json::to_value(&snap).unwrap_or(json!({})));
     }
 
-    /// Invoke an operation on the embedded page agent inside YouTube Music.
+    /// Dispatch all "page" operations natively in pure Rust (zero Chromium/CDP).
     pub async fn page_call(
         &self,
         op: &str,
@@ -701,748 +542,1120 @@ impl EngineController {
         eq_update: Option<EqConfig>,
     ) -> Result<Value> {
         if let Some(eq) = eq_update {
-            self.rt.lock().await.eq_config = eq;
+            self.playback.write().await.eq = eq.clone();
+            let _ = self.send_mpv(MpvCmd::SetEq(eq)).await;
+            return Ok(json!({ "applied": true, "built": true }));
         }
 
-        let was_not_ready = {
-            let rt = self.rt.lock().await;
-            !(rt.agent_ready && rt.status == EngineStatus::Ready)
-        };
-
-        // Background metadata/EQ syncs and pause requests should not wake a sleeping engine.
-        if matches!(op, "eq.set" | "account.info") {
-            if was_not_ready {
-                return Ok(json!({ "deferred": true }));
+        let result = match op {
+            "state" => Ok(self.build_player_json().await),
+            "transport" => {
+                let action: TransportAction =
+                    serde_json::from_value(args.get("action").cloned().unwrap_or(Value::Null))
+                        .map_err(|_| SwampboxError::bad_args("action"))?;
+                self.handle_transport(action).await?;
+                Ok(json!({ "ok": true }))
             }
-        } else if op == "transport"
-            && args.get("action").and_then(Value::as_str) == Some("pause")
-            && was_not_ready
-        {
-            return Ok(json!({ "done": true }));
-        } else {
-            self.ensure_ready().await?;
-        }
-
-        let effective_args = {
-            let mut rt = self.rt.lock().await;
-            rt.last_activity = Instant::now();
-            if op == "transport" {
-                let mut patched = args.clone();
-                if let Some(obj) = patched.as_object_mut() {
-                    // Nothing can be playing while Chromium is stopped or still booting,
-                    // so a wake-time toggle always intends to resume playback (and stays
-                    // idempotent if clicked twice while waking).
-                    if was_not_ready && obj.get("action").and_then(Value::as_str) == Some("toggle")
-                    {
-                        obj.insert("action".into(), json!("play"));
-                    }
-                    let recently_launched = rt
-                        .launched_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(12));
-                    if was_not_ready || recently_launched {
-                        obj.insert("coldWake".into(), json!(true));
-                    }
-                    if let Some(ref track) = rt.resume_track {
-                        obj.insert("resume".into(), track.to_json());
-                    }
-                }
-                patched
-            } else {
-                args.clone()
+            "seek" => {
+                let secs = args.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
+                self.send_mpv(MpvCmd::Seek(secs)).await?;
+                Ok(json!({ "seconds": secs }))
             }
-        };
+            "volume" => {
+                let level = args
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100)
+                    .min(100) as u8;
+                self.playback.write().await.volume = level;
+                self.send_mpv(MpvCmd::SetVolume(level)).await?;
+                self.broadcast_player().await;
+                Ok(json!({ "volume": level }))
+            }
+            "mute" => {
+                let muted = args.get("muted").and_then(Value::as_bool).unwrap_or(false);
+                self.playback.write().await.muted = muted;
+                self.send_mpv(MpvCmd::SetMuted(muted)).await?;
+                self.broadcast_player().await;
+                Ok(json!({ "muted": muted }))
+            }
+            "repeat" => {
+                let mode: RepeatMode =
+                    serde_json::from_value(args.get("mode").cloned().unwrap_or(Value::Null))
+                        .map_err(|_| SwampboxError::bad_args("mode"))?;
+                self.playback.write().await.repeat = mode;
+                self.broadcast_player().await;
+                Ok(json!({ "repeat": mode }))
+            }
+            "shuffle" => {
+                self.handle_shuffle().await?;
+                Ok(json!({ "shuffled": true }))
+            }
+            "ad.skip" => Ok(json!({ "skipped": false })),
+            "play" => self.handle_play(args, false).await,
+            "radio" => self.handle_play(args, true).await,
+            "search" => self.handle_search(args, timeout_secs).await,
+            "suggest" => self.handle_suggest(args, timeout_secs).await,
+            "browse" => self.handle_browse(args, timeout_secs).await,
+            "home" => self.handle_home(timeout_secs).await,
+            "library" => self.handle_library(args, timeout_secs).await,
+            "queue" => Ok(self.build_queue_json().await),
+            "queue.add" => self.handle_queue_add(args, timeout_secs).await,
+            "queue.move" => self.handle_queue_move(args).await,
+            "queue.remove" => self.handle_queue_remove(args).await,
+            "queue.jump" => self.handle_queue_jump(args).await,
+            "queue.more" => self.handle_queue_more(timeout_secs).await,
+            "like" => self.handle_like(args, timeout_secs).await,
+            "lyrics" => self.handle_lyrics(args, timeout_secs).await,
+            "playlist.create" => self.handle_playlist_create(args, timeout_secs).await,
+            "playlist.options" => self.handle_playlist_options(args, timeout_secs).await,
+            "playlist.add" => self.handle_playlist_add(args, timeout_secs).await,
+            "account.info" => self.handle_account_info(timeout_secs).await,
+            _ => Err(SwampboxError::new(
+                ErrorCode::UnknownOp,
+                format!("unknown op: {op}"),
+            )),
+        }?;
 
-        let (cdp, sid) = self.require_session().await?;
-        let op_json = serde_json::to_string(op)?;
-        let args_json = serde_json::to_string(&effective_args)?;
-        let expr = format!(
-            "(async () => {{ \
-               if (!window.__swampboxAgent || typeof window.__swampboxAgent.call !== 'function') {{ \
-                 return {{ __swampboxErr: 'engine-not-ready', message: 'page agent not initialized' }}; \
-               }} \
-               try {{ \
-                 const data = await window.__swampboxAgent.call({op_json}, {args_json}); \
-                 return {{ __swampboxOk: true, data }}; \
-               }} catch (err) {{ \
-                 return {{ __swampboxErr: (err && err.code) || 'page-error', message: String((err && err.message) || err || 'page error') }}; \
-               }} \
-             }})()"
-        );
-
-        let reply = cdp
-            .send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expr,
-                    "awaitPromise": true,
-                    "returnByValue": true,
-                }),
-                Some(&sid),
-                timeout_secs,
-            )
-            .await?;
-
-        if let Some(exc) = reply.get("exceptionDetails") {
-            let msg = exc
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("JS exception");
-            return Err(SwampboxError::new(ErrorCode::PageError, msg));
-        }
-
-        let val = reply
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .cloned()
-            .unwrap_or(Value::Null);
-
-        if let Some(err_code) = val.get("__swampboxErr").and_then(Value::as_str) {
-            let msg = val
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or(err_code);
-            let mapped = match err_code {
-                "not-signed-in" => ErrorCode::NotSignedIn,
-                "engine-not-ready" => ErrorCode::EngineNotReady,
-                "bad-args" => ErrorCode::BadArgs,
-                _ => ErrorCode::PageError,
-            };
-            return Err(SwampboxError::new(mapped, msg));
-        }
-
-        let mut data = val.get("data").cloned().unwrap_or(Value::Null);
-        self.art.rewrite_json(&mut data);
-        Ok(data)
+        let mut out = result;
+        self.art.rewrite_json(&mut out);
+        Ok(out)
     }
 
-    /// Spawn a background supervisor that checks child health and heap/age recycling.
-    pub fn spawn_watchdog(&self) -> tokio::task::JoinHandle<()> {
-        let ctrl = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(15));
-            loop {
-                interval.tick().await;
-                let exited = {
-                    let mut rt = ctrl.rt.lock().await;
-                    if let Some(ref mut child) = rt.child {
-                        matches!(child.try_wait(), Ok(Some(_)))
-                    } else {
-                        false
-                    }
-                };
-                if exited {
-                    warn!("Chromium engine exited unexpectedly; marking stopped");
-                    let _ = ctrl.stop().await;
-                    continue;
-                }
-
-                // Update JS heap stats if ready, and sleep Chromium when idle+paused.
-                let session_opt = {
-                    let mut rt = ctrl.rt.lock().await;
-                    let is_playing = rt
-                        .player_state
-                        .get("playing")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || rt
-                            .player_state
-                            .get("state")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| s == "playing");
-                    if is_playing || rt.visible {
-                        rt.last_activity = Instant::now();
-                    }
-
-                    let idle_mins = rt
-                        .start_config
-                        .idle_stop_minutes
-                        .unwrap_or(ctrl.tuning.idle_stop_minutes);
-                    let idle_exceeded = idle_mins > 0
-                        && rt.status == EngineStatus::Ready
-                        && !rt.visible
-                        && !is_playing
-                        && rt.last_activity.elapsed() >= Duration::from_secs(idle_mins * 60);
-                    if idle_exceeded {
-                        info!(
-                            "Chromium engine idle for {idle_mins}m while paused — sleeping to free RAM"
-                        );
-                        drop(rt);
-                        let _ = ctrl.stop().await;
-                        continue;
-                    }
-
-                    if rt.status == EngineStatus::Ready {
-                        rt.cdp.clone().zip(rt.session_id.clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some((cdp, sid)) = session_opt
-                    && let Ok(val) = cdp
-                        .send("Runtime.getHeapUsage", json!({}), Some(&sid), 5)
-                        .await
-                    && let Some(used) = val.get("usedSize").and_then(Value::as_f64)
-                {
-                    let heap_mb = (used / (1024.0 * 1024.0) * 10.0).round() / 10.0;
-                    let mut rt = ctrl.rt.lock().await;
-                    rt.heap_mb = heap_mb;
-                    let max_heap =
-                        rt.start_config
-                            .recycle_heap_mb
-                            .unwrap_or(ctrl.tuning.recycle_heap_mb) as f64;
-                    let max_hours = rt
-                        .start_config
-                        .recycle_hours
-                        .unwrap_or(ctrl.tuning.recycle_hours);
-                    let age_exceeded = rt
-                        .page_since
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(max_hours * 3600));
-                    let is_paused = rt
-                        .player_state
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s != "playing");
-                    if is_paused && (heap_mb > max_heap || age_exceeded) {
-                        info!("recycling idle YouTube Music page (heap={heap_mb}MB)");
-                        rt.page_since = Some(Instant::now());
-                        drop(rt);
-                        let _ = cdp.send("Page.reload", json!({}), Some(&sid), 10).await;
-                    }
+    async fn handle_transport(&self, action: TransportAction) -> Result<()> {
+        match action {
+            TransportAction::Play => {
+                self.send_mpv(MpvCmd::SetPaused(false)).await?;
+            }
+            TransportAction::Pause => {
+                self.send_mpv(MpvCmd::SetPaused(true)).await?;
+            }
+            TransportAction::Toggle => {
+                let currently_playing = self.playback.read().await.playing;
+                self.send_mpv(MpvCmd::SetPaused(currently_playing)).await?;
+            }
+            TransportAction::Next => {
+                self.advance_queue(1).await?;
+            }
+            TransportAction::Previous => {
+                let pos = self.playback.read().await.position;
+                if pos > 3.0 {
+                    self.send_mpv(MpvCmd::Seek(0.0)).await?;
+                } else {
+                    self.advance_queue(-1).await?;
                 }
             }
-        })
-    }
-
-    async fn require_session(&self) -> Result<(CdpClient, String)> {
-        let rt = self.rt.lock().await;
-        let cdp = rt
-            .cdp
-            .clone()
-            .ok_or_else(|| SwampboxError::new(ErrorCode::EngineStopped, "engine stopped"))?;
-        let sid = rt.session_id.clone().ok_or_else(|| {
-            SwampboxError::new(ErrorCode::EngineNotReady, "CDP page session not attached")
-        })?;
-        Ok((cdp, sid))
-    }
-
-    async fn attach_and_inject(&self, cdp: CdpClient) -> Result<()> {
-        if let Ok(ver) = cdp.send("Browser.getVersion", json!({}), None, 5).await
-            && let Some(prod) = ver.get("product").and_then(Value::as_str)
-        {
-            self.rt.lock().await.browser_version = prod.to_string();
         }
-
-        // Wait briefly for the page target to appear.
-        let mut target_id = None;
-        for _ in 0..40 {
-            let res = cdp.send("Target.getTargets", json!({}), None, 5).await?;
-            if let Some(infos) = res.get("targetInfos").and_then(Value::as_array) {
-                for info in infos {
-                    if info.get("type").and_then(Value::as_str) == Some("page")
-                        && let Some(tid) = info.get("targetId").and_then(Value::as_str)
-                    {
-                        target_id = Some(tid.to_string());
-                        break;
-                    }
-                }
-            }
-            if target_id.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-
-        let target_id = target_id.ok_or_else(|| {
-            SwampboxError::new(ErrorCode::CdpError, "Chromium opened with no page target")
-        })?;
-
-        let attached = cdp
-            .send(
-                "Target.attachToTarget",
-                json!({ "targetId": target_id, "flatten": true }),
-                None,
-                5,
-            )
-            .await?;
-
-        let session_id = attached
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| SwampboxError::new(ErrorCode::CdpError, "missing sessionId"))?
-            .to_string();
-
-        {
-            let mut rt = self.rt.lock().await;
-            rt.target_id = Some(target_id);
-            rt.session_id = Some(session_id.clone());
-        }
-
-        let _ = cdp
-            .send("Page.enable", json!({}), Some(&session_id), 5)
-            .await;
-        // Block redundant YouTube Music album-art & thumbnail downloads inside the hidden
-        // renderer (Swampbox's Rust art cache fetches artwork directly for QML) while leaving
-        // Google sign-in images/CAPTCHAs untouched.
-        let _ = cdp
-            .send("Network.enable", json!({}), Some(&session_id), 5)
-            .await;
-        let _ = cdp
-            .send(
-                "Network.setBlockedURLs",
-                json!({
-                    "urls": [
-                        "*://lh3.googleusercontent.com/*",
-                        "*://yt3.ggpht.com/*",
-                        "*://yt3.googleusercontent.com/*",
-                        "*://i.ytimg.com/*"
-                    ]
-                }),
-                Some(&session_id),
-                5,
-            )
-            .await;
-        let _ = cdp
-            .send("Runtime.enable", json!({}), Some(&session_id), 5)
-            .await;
-        let _ = cdp
-            .send(
-                "Runtime.addBinding",
-                json!({ "name": "swampboxPush" }),
-                Some(&session_id),
-                5,
-            )
-            .await;
-
-        let bundle = self.agent_bundle.as_str();
-        let _ = cdp
-            .send(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": bundle }),
-                Some(&session_id),
-                5,
-            )
-            .await;
-
-        // Also inject into the already-loading document.
-        let _ = cdp
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": bundle }),
-                Some(&session_id),
-                8,
-            )
-            .await;
-
         Ok(())
     }
 
-    fn spawn_cdp_event_loop(&self, mut rx: tokio::sync::mpsc::UnboundedReceiver<CdpEvent>) {
-        let ctrl = self.clone();
-        tokio::spawn(async move {
-            while let Some(evt) = rx.recv().await {
-                if evt.method == "Runtime.bindingCalled"
-                    && evt.params.get("name").and_then(Value::as_str) == Some("swampboxPush")
-                    && let Some(raw_payload) = evt.params.get("payload").and_then(Value::as_str)
-                {
-                    ctrl.handle_agent_push(raw_payload).await;
-                } else if evt.method == "Page.frameNavigated"
-                    && let Some(url) = evt
-                        .params
-                        .get("frame")
-                        .and_then(|f| f.get("url"))
-                        .and_then(Value::as_str)
-                {
-                    let is_top = evt
-                        .params
-                        .get("frame")
-                        .and_then(|f| f.get("parentId"))
-                        .is_none();
-                    if is_top && url.starts_with(APP_URL) {
-                        debug!("top frame navigated to YouTube Music");
-                    }
-                }
+    async fn handle_shuffle(&self) -> Result<()> {
+        let mut q = self.queue.write().await;
+        if q.items.len() <= 2 {
+            return Ok(());
+        }
+        let cur_idx = q.index.max(0) as usize;
+        if cur_idx + 1 < q.items.len() {
+            let tail = &mut q.items[cur_idx + 1..];
+            // Deterministic-free simple Fisher-Yates using system clock nanoseconds.
+            let mut seed = now_ms()
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            for i in (1..tail.len()).rev() {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let j = (seed as usize) % (i + 1);
+                tail.swap(i, j);
             }
-        });
+            q.version += 1;
+        }
+        drop(q);
+        self.playback.write().await.shuffled = true;
+        self.broadcast_queue().await;
+        self.broadcast_player().await;
+        Ok(())
     }
 
-    async fn handle_agent_push(&self, raw: &str) {
-        let Ok(mut msg) = serde_json::from_str::<Value>(raw) else {
-            warn!("invalid swampboxPush payload");
-            return;
-        };
-        let Some(kind) = msg.get("type").and_then(Value::as_str).map(String::from) else {
-            return;
-        };
-        let mut data = msg.get_mut("data").map_or(Value::Null, Value::take);
-        self.art.rewrite_json(&mut data);
+    async fn handle_play(&self, args: &Value, is_radio: bool) -> Result<Value> {
+        let video_id = args.get("videoId").and_then(Value::as_str).unwrap_or("");
+        let mut playlist_id = args
+            .get("playlistId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let params = args.get("params").and_then(Value::as_str).unwrap_or("");
+        let shuffle = args
+            .get("shuffle")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
-        match kind.as_str() {
-            "hello" | "ready" => {
-                let was_signin = {
-                    let mut rt = self.rt.lock().await;
-                    let prev = rt.status;
-                    rt.agent_ready = true;
-                    rt.status = EngineStatus::Ready;
-                    rt.last_activity = Instant::now();
-                    rt.error.clear();
-                    if let Some(acc_val) = data.get("account")
-                        && let Ok(acc) = serde_json::from_value::<AccountSnapshot>(acc_val.clone())
-                    {
-                        rt.account_state = acc;
-                    }
-                    prev == EngineStatus::Signin
-                };
-                self.ready_notify.notify_waiters();
-                if was_signin {
-                    let _ = self.hide_window().await;
-                } else {
-                    self.broadcast_engine().await;
-                }
-                if let Some(acc_val) = data.get("account") {
-                    let _ = self.events_tx.send(BroadcastMsg {
-                        event: "account".into(),
-                        data: acc_val.clone(),
-                    });
-                }
-                // Re-apply EQ & startup settings after page agent boots without blocking
-                // the CDP event pump.
-                let (eq, start_cfg) = {
-                    let rt = self.rt.lock().await;
-                    (rt.eq_config.clone(), rt.start_config.clone())
-                };
-                if eq.enabled || eq.loudness || start_cfg.start_volume.as_percent().is_some() {
-                    let ctrl = self.clone();
-                    tokio::spawn(async move {
-                        if (eq.enabled || eq.loudness)
-                            && let Ok(args) = serde_json::to_value(&eq)
-                        {
-                            let _ = ctrl.page_call("eq.set", &args, 5, None).await;
-                        }
-                        if let Some(vol) = start_cfg.start_volume.as_percent() {
-                            let _ = ctrl
-                                .page_call("volume", &json!({ "level": vol }), 5, None)
-                                .await;
-                        }
-                    });
-                }
-            }
-            "player" => {
-                let suppressed = {
-                    let mut rt = self.rt.lock().await;
-                    let vid = data.get("videoId").and_then(Value::as_str).unwrap_or("");
-                    let playing = data
-                        .get("playing")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let boot_grace = rt
-                        .launched_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+        if is_radio && playlist_id.is_empty() && !video_id.is_empty() {
+            playlist_id = format!("RDAMVM{video_id}");
+        }
 
-                    // During the first few seconds after waking Chromium, YouTube Music
-                    // emits an empty idle snapshot before hydrating its persistent queue.
-                    // Keep the preserved pre-sleep track visible until hydration completes.
-                    if vid.is_empty() && boot_grace && rt.resume_track.is_some() {
-                        true
-                    } else {
-                        if playing {
-                            rt.last_activity = Instant::now();
-                            rt.resume_track = None;
-                        } else if !boot_grace
-                            || (!vid.is_empty()
-                                && rt.resume_track.as_ref().is_some_and(|t| t.video_id != vid))
-                        {
-                            rt.resume_track = None;
-                        }
-                        rt.player_state = data.clone();
-                        false
-                    }
-                };
-                if !suppressed {
-                    let _ = self.events_tx.send(BroadcastMsg {
-                        event: "player".into(),
-                        data,
-                    });
-                }
+        let mut next_body = serde_json::Map::new();
+        next_body.insert("isAudioOnly".to_string(), Value::Bool(true));
+        if !video_id.is_empty() {
+            next_body.insert("videoId".to_string(), Value::String(video_id.to_string()));
+        }
+        if !playlist_id.is_empty() {
+            next_body.insert("playlistId".to_string(), Value::String(playlist_id.clone()));
+        }
+        if !params.is_empty() {
+            next_body.insert("params".to_string(), Value::String(params.to_string()));
+        }
+
+        let mut watch = match self
+            .innertube
+            .call("next", Value::Object(next_body), 12)
+            .await
+        {
+            Ok(data) => parse::parse_watch_info(&data),
+            Err(e) => {
+                warn!("InnerTube next failed ({e}); falling back to direct single-track play");
+                parse::WatchInfo::default()
             }
-            "account" => {
-                if let Ok(acc) = serde_json::from_value::<AccountSnapshot>(data.clone()) {
-                    self.rt.lock().await.account_state = acc;
-                }
-                let _ = self.events_tx.send(BroadcastMsg {
-                    event: "account".into(),
-                    data,
-                });
-            }
-            "queue" => {
-                let suppressed = {
-                    let mut rt = self.rt.lock().await;
-                    let incoming_empty = data
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .is_some_and(Vec::is_empty);
-                    let had_items = rt
-                        .queue_state
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty());
-                    let boot_grace = rt
-                        .launched_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
-                    if incoming_empty && had_items && boot_grace && rt.resume_track.is_some() {
-                        true
-                    } else {
-                        rt.queue_state = data.clone();
-                        false
-                    }
-                };
-                if !suppressed {
-                    let _ = self.events_tx.send(BroadcastMsg {
-                        event: "queue".into(),
-                        data,
-                    });
-                }
-            }
-            "consent" => {
-                self.rt.lock().await.status = EngineStatus::Consent;
-                self.broadcast_engine().await;
-            }
-            "signin" => {
-                self.rt.lock().await.status = EngineStatus::Signin;
-                self.broadcast_engine().await;
-            }
-            other => {
-                debug!("forwarding custom agent event: {other}");
-                let _ = self.events_tx.send(BroadcastMsg {
-                    event: other.into(),
-                    data,
-                });
+        };
+
+        if watch.queue.is_empty() && !video_id.is_empty() {
+            watch.queue.push(json!({
+                "kind": "song",
+                "videoId": video_id,
+                "title": "",
+                "artists": [],
+                "album": null,
+                "duration": 0,
+                "thumb": "",
+                "playlistId": playlist_id,
+                "params": params,
+            }));
+        }
+
+        if watch.queue.is_empty() {
+            return Err(SwampboxError::new(
+                ErrorCode::PageError,
+                "no playable tracks returned for request",
+            ));
+        }
+
+        if shuffle && watch.queue.len() > 1 {
+            let start = usize::from(!video_id.is_empty());
+            let tail = &mut watch.queue[start..];
+            let mut seed = now_ms()
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            for i in (1..tail.len()).rev() {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let j = (seed as usize) % (i + 1);
+                tail.swap(i, j);
             }
         }
+
+        let start_idx = if video_id.is_empty() {
+            0
+        } else {
+            watch
+                .queue
+                .iter()
+                .position(|t| t.get("videoId").and_then(Value::as_str) == Some(video_id))
+                .unwrap_or(0)
+        };
+
+        if !watch.like_status.is_empty()
+            && let Some(vid) = watch.queue[start_idx]
+                .get("videoId")
+                .and_then(Value::as_str)
+        {
+            self.playback
+                .write()
+                .await
+                .like_cache
+                .insert(vid.to_string(), watch.like_status.clone());
+        }
+
+        {
+            let mut q = self.queue.write().await;
+            q.items = watch.queue;
+            q.index = start_idx as i64;
+            q.continuation = watch.continuation;
+            q.playlist_id = playlist_id;
+            q.version += 1;
+        }
+        self.playback.write().await.shuffled = shuffle;
+
+        self.play_index(start_idx).await?;
+        Ok(self.build_player_json().await)
     }
 
-    async fn broadcast_engine(&self) {
-        let snap = self.describe_engine().await;
-        if let Ok(data) = serde_json::to_value(snap) {
-            let _ = self.events_tx.send(BroadcastMsg {
-                event: "engine".into(),
-                data,
+    async fn play_index(&self, index: usize) -> Result<()> {
+        let (track, next_vid) = {
+            let mut q = self.queue.write().await;
+            if index >= q.items.len() {
+                return Err(SwampboxError::bad_args("queue index out of range"));
+            }
+            q.index = index as i64;
+            let track = q.items[index].clone();
+            let next_vid = q
+                .items
+                .get(index + 1)
+                .and_then(|t| t.get("videoId"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            (track, next_vid)
+        };
+
+        let video_id = track
+            .get("videoId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if video_id.is_empty() {
+            return Err(SwampboxError::bad_args("track missing videoId"));
+        }
+
+        {
+            let mut pb = self.playback.write().await;
+            pb.buffering = true;
+            pb.ended = false;
+            pb.position = 0.0;
+            pb.at_ms = now_ms();
+        }
+        self.broadcast_queue().await;
+        self.broadcast_player().await;
+
+        let resolved = self.streams.resolve(&video_id).await?;
+
+        // Fill in missing metadata from `/player` if track was played by raw videoId.
+        {
+            let mut q = self.queue.write().await;
+            if let Some(slot) = q.items.get_mut(index) {
+                if slot
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                    && !resolved.title.is_empty()
+                {
+                    slot["title"] = Value::String(resolved.title.clone());
+                }
+                if slot
+                    .get("artists")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                    && !resolved.author.is_empty()
+                {
+                    slot["artists"] = json!([{ "name": resolved.author, "id": "" }]);
+                }
+                if slot.get("duration").and_then(Value::as_f64).unwrap_or(0.0) <= 0.0
+                    && resolved.duration_secs > 0.0
+                {
+                    slot["duration"] = json!(resolved.duration_secs);
+                }
+            }
+        }
+
+        {
+            let mut pb = self.playback.write().await;
+            pb.audio_itag = resolved.itag.to_string();
+            if resolved.duration_secs > 0.0 {
+                pb.duration = resolved.duration_secs;
+            }
+        }
+
+        self.send_mpv(MpvCmd::LoadUrl {
+            url: resolved.url,
+            user_agent: resolved.user_agent,
+            start_paused: false,
+            seek_secs: 0.0,
+        })
+        .await?;
+
+        // Pre-warm next track's stream URL in background for instant track transitions.
+        if let Some(nvid) = next_vid {
+            let streams = self.streams.clone();
+            tokio::spawn(async move {
+                let _ = streams.resolve(&nvid).await;
             });
         }
+
+        self.broadcast_player().await;
+        Ok(())
     }
 
-    fn describe_engine_locked(&self, rt: &EngineRuntime) -> EngineSnapshot {
-        EngineSnapshot {
-            status: rt.status,
-            error: rt.error.clone(),
-            pid: rt.pid,
-            browser: rt
-                .browser_path
-                .as_ref()
-                .map_or_default(|p| p.display().to_string()),
-            version: rt.browser_version.clone(),
-            heap_mb: rt.heap_mb,
-            renderer_mb: rt.renderer_mb,
-            visible: rt.visible,
-            art_base_url: self.art.base_url().to_string(),
-            browsers: installed_browsers(),
+    async fn advance_queue(&self, delta: i64) -> Result<()> {
+        let (target_idx, need_more) = {
+            let q = self.queue.read().await;
+            let len = q.items.len() as i64;
+            if len == 0 {
+                return Ok(());
+            }
+            let repeat = self.playback.read().await.repeat;
+            let next = q.index + delta;
+            let resolved = if next >= 0 && next < len {
+                Some(next as usize)
+            } else if repeat == RepeatMode::All {
+                Some(((next % len) + len) as usize % (len as usize))
+            } else {
+                None
+            };
+            let near_end = next >= len - 2 && !q.continuation.is_empty();
+            (resolved, near_end)
+        };
+
+        if let Some(idx) = target_idx {
+            self.play_index(idx).await?;
+            if need_more {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let _ = this.handle_queue_more(12).await;
+                });
+            }
+        } else if delta > 0 {
+            self.playback.write().await.ended = true;
+            self.playback.write().await.playing = false;
+            self.broadcast_player().await;
         }
-    }
-}
-
-/// Resolve `/usr/bin/chromium` directly to `/usr/lib/chromium/chromium` when available so
-/// Omarchy/Arch desktop wrapper flags (video-accel features and desktop extensions) do not
-/// leak into Swampbox's audio-only engine.
-fn resolve_direct_browser(browser: &Path) -> (PathBuf, bool) {
-    if browser == Path::new("/usr/bin/chromium") {
-        let direct = Path::new("/usr/lib/chromium/chromium");
-        if direct.is_file() {
-            return (direct.to_path_buf(), true);
-        }
-    }
-    (browser.to_path_buf(), false)
-}
-
-/// Spawn Chromium with `--remote-debugging-pipe` wired to fds 3 (read by browser) & 4 (written by browser).
-fn spawn_chromium_with_cdp(
-    browser: &Path,
-    profile_dir: &Path,
-    brave_ad_block: bool,
-) -> Result<(
-    Child,
-    CdpClient,
-    tokio::sync::mpsc::UnboundedReceiver<CdpEvent>,
-)> {
-    let (to_browser_r, to_browser_w) = create_pipe()?;
-    let (from_browser_r, from_browser_w) = create_pipe()?;
-
-    set_nonblocking(to_browser_w.as_raw_fd())?;
-    set_nonblocking(from_browser_r.as_raw_fd())?;
-
-    let (exec_bin, bypassed_wrapper) = resolve_direct_browser(browser);
-    let mut cmd = Command::new(&exec_bin);
-    if bypassed_wrapper {
-        // Keep the same secret store & Wayland backend as desktop Chromium so existing Google
-        // cookies decrypt cleanly and Hyprland's silent-workspace rule matches normally.
-        cmd.arg("--password-store=gnome-libsecret")
-            .arg("--ozone-platform=wayland")
-            .arg("--ozone-platform-hint=wayland");
-    }
-    cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg(format!("--profile-directory={PROFILE_DIR_NAME}"));
-
-    for arg in ENGINE_BASE_ARGS {
-        if *arg == "--disable-component-update" && brave_ad_block && is_brave_browser(browser) {
-            continue;
-        }
-        cmd.arg(arg);
+        Ok(())
     }
 
-    cmd.arg("--remote-debugging-pipe")
-        .arg(format!("--app={APP_URL}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(false);
-
-    let child_read_fd = to_browser_r.as_raw_fd();
-    let child_write_fd = from_browser_w.as_raw_fd();
-
-    #[allow(unsafe_code)]
-    // SAFETY: pre_exec runs in the forked child before execve. We only call async-signal-safe
-    // libc syscalls (`dup2`, `fcntl`, `close`) to map the two pipe ends onto fds 3 and 4
-    // expected by Chromium's `--remote-debugging-pipe`.
-    unsafe {
-        cmd.pre_exec(move || {
-            // Move out of 3/4 first if they happen to collide.
-            let mut r_fd = child_read_fd;
-            let mut w_fd = child_write_fd;
-            if r_fd == 4 {
-                let tmp = libc::fcntl(r_fd, libc::F_DUPFD_CLOEXEC, 5);
-                if tmp < 0 {
-                    return Err(std::io::Error::last_os_error());
+    async fn handle_mpv_event(&self, ev: MpvEvent) {
+        match ev {
+            MpvEvent::State {
+                playing,
+                buffering,
+                position,
+                duration,
+            } => {
+                {
+                    let mut pb = self.playback.write().await;
+                    pb.playing = playing;
+                    pb.buffering = buffering;
+                    pb.position = position;
+                    if duration > 0.0 {
+                        pb.duration = duration;
+                    }
+                    pb.at_ms = now_ms();
                 }
-                r_fd = tmp;
+                self.broadcast_player().await;
             }
-            if w_fd == 3 {
-                let tmp = libc::fcntl(w_fd, libc::F_DUPFD_CLOEXEC, 5);
-                if tmp < 0 {
-                    return Err(std::io::Error::last_os_error());
+            MpvEvent::Ended => {
+                let repeat = self.playback.read().await.repeat;
+                if repeat == RepeatMode::One {
+                    let cur = self.queue.read().await.index;
+                    if cur >= 0 {
+                        let _ = self.play_index(cur as usize).await;
+                    }
+                } else {
+                    let _ = self.advance_queue(1).await;
                 }
-                w_fd = tmp;
             }
-            if libc::dup2(r_fd, 3) < 0 {
-                return Err(std::io::Error::last_os_error());
+            MpvEvent::Error(msg) => {
+                warn!("libmpv playback error: {msg}");
+                // Invalidate cached URL in case it expired and advance or report.
+                if let Some(vid) = self.current_video_id().await {
+                    self.streams.invalidate(&vid).await;
+                }
+                let mut pb = self.playback.write().await;
+                pb.playing = false;
+                pb.buffering = false;
+                drop(pb);
+                self.broadcast_player().await;
             }
-            if libc::dup2(w_fd, 4) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Clear FD_CLOEXEC on 3 and 4 so Chromium inherits them across exec.
-            libc::fcntl(3, libc::F_SETFD, 0);
-            libc::fcntl(4, libc::F_SETFD, 0);
-            Ok(())
-        });
-    }
-
-    let child = cmd.spawn()?;
-    // Close child-side ends in parent immediately.
-    drop(to_browser_r);
-    drop(from_browser_w);
-
-    let sender = PipeSender::from_owned_fd(to_browser_w)?;
-    let receiver = PipeReceiver::from_owned_fd(from_browser_r)?;
-    let (cdp, events) = CdpClient::from_streams(receiver, sender);
-
-    Ok((child, cdp, events))
-}
-
-fn create_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    #[allow(unsafe_code)]
-    // SAFETY: valid 2-element fd array passed to pipe2 with O_CLOEXEC.
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    #[allow(unsafe_code)]
-    // SAFETY: fds[0] and fds[1] are newly created, exclusively owned file descriptors.
-    unsafe {
-        Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
-    }
-}
-
-fn set_nonblocking(fd: libc::c_int) -> std::io::Result<()> {
-    #[allow(unsafe_code)]
-    // SAFETY: fcntl F_GETFL/F_SETFL on an open owned pipe fd.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strip_esm_syntax_removes_imports_and_exports_cleanly() {
-        let src = "import {\n  foo,\n  bar,\n} from './bar.js';\nexport function hello() { return 1; }\nexport const x = 2;\nexport { x };\n";
-        let stripped = strip_esm_syntax(src);
-        assert!(!stripped.contains("import "));
-        assert!(!stripped.contains("export "));
-        assert!(!stripped.contains("from './bar.js'"));
-        assert!(stripped.contains("function hello()"));
-        assert!(stripped.contains("const x = 2;"));
-    }
-
-    #[test]
-    fn embedded_agent_bundle_has_no_esm_leaks_and_substitutes_version() {
-        let bundle = build_agent_bundle();
-        assert!(!bundle.contains("%%SWAMPBOX_VERSION%%"));
-        assert!(bundle.contains(VERSION));
-        for line in bundle.lines() {
-            let trimmed = line.trim_start();
-            assert!(!trimmed.starts_with("import "), "import leak: {line}");
-            assert!(!trimmed.starts_with("export "), "export leak: {line}");
         }
     }
 
-    #[test]
-    fn extract_resume_track_captures_video_playlist_params_and_position() {
-        let player = json!({
-            "videoId": "KzJ9y66lPKE",
-            "position": 42.5,
-            "state": "paused",
-            "playing": false
-        });
-        let queue = json!({
-            "index": 1,
-            "items": [
-                { "videoId": "other123456", "playlistId": "PL0" },
-                { "videoId": "KzJ9y66lPKE", "playlistId": "LM", "params": "wAEB" }
-            ]
-        });
-
-        let track = extract_resume_track(&player, &queue).expect("should extract track");
-        assert_eq!(track.video_id, "KzJ9y66lPKE");
-        assert_eq!(track.playlist_id.as_deref(), Some("LM"));
-        assert_eq!(track.params.as_deref(), Some("wAEB"));
-        assert_eq!(track.position, 42.5);
-        assert_eq!(
-            track.to_json(),
-            json!({
-                "videoId": "KzJ9y66lPKE",
-                "playlistId": "LM",
-                "params": "wAEB",
-                "position": 42.5
-            })
-        );
-
-        assert!(extract_resume_track(&json!({ "videoId": "" }), &queue).is_none());
+    async fn handle_mpris_command(&self, cmd: MprisCommand) {
+        match cmd {
+            MprisCommand::Play => {
+                let _ = self.handle_transport(TransportAction::Play).await;
+            }
+            MprisCommand::Pause => {
+                let _ = self.handle_transport(TransportAction::Pause).await;
+            }
+            MprisCommand::PlayPause => {
+                let _ = self.handle_transport(TransportAction::Toggle).await;
+            }
+            MprisCommand::Stop => {
+                let _ = self.send_mpv(MpvCmd::Stop).await;
+            }
+            MprisCommand::Next => {
+                let _ = self.handle_transport(TransportAction::Next).await;
+            }
+            MprisCommand::Previous => {
+                let _ = self.handle_transport(TransportAction::Previous).await;
+            }
+            MprisCommand::SeekRelativeSecs(delta) => {
+                let cur = self.playback.read().await.position;
+                let _ = self.send_mpv(MpvCmd::Seek((cur + delta).max(0.0))).await;
+            }
+            MprisCommand::SetPositionSecs(secs) => {
+                let _ = self.send_mpv(MpvCmd::Seek(secs.max(0.0))).await;
+            }
+            MprisCommand::SetVolume(vol) => {
+                self.playback.write().await.volume = vol;
+                let _ = self.send_mpv(MpvCmd::SetVolume(vol)).await;
+                self.broadcast_player().await;
+            }
+        }
     }
+
+    async fn handle_search(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        let mut body = serde_json::Map::new();
+        if let Some(c) = args.get("continuation").and_then(Value::as_str) {
+            body.insert("continuation".into(), Value::String(c.to_string()));
+        } else {
+            let q = args.get("q").and_then(Value::as_str).unwrap_or("");
+            body.insert("query".into(), Value::String(q.to_string()));
+        }
+        let mut has_filter = false;
+        if let Some(fval) = args.get("filter")
+            && let Ok(filter) = serde_json::from_value::<SearchFilter>(fval.clone())
+        {
+            body.insert(
+                "params".into(),
+                Value::String(parse::search_filter_params(filter).to_string()),
+            );
+            has_filter = true;
+        }
+        let data = self
+            .innertube
+            .call("search", Value::Object(body), timeout_secs)
+            .await?;
+        Ok(parse::parse_search(&data, has_filter))
+    }
+
+    async fn handle_suggest(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        let q = args.get("q").and_then(Value::as_str).unwrap_or("");
+        let data = self
+            .innertube
+            .call(
+                "music/get_search_suggestions",
+                json!({ "input": q }),
+                timeout_secs,
+            )
+            .await?;
+        Ok(json!({ "suggestions": parse::parse_suggestions(&data) }))
+    }
+
+    async fn handle_browse(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+        let body = if let Some(c) = args.get("continuation").and_then(Value::as_str) {
+            json!({ "continuation": c })
+        } else {
+            json!({ "browseId": id })
+        };
+        let data = self.innertube.call("browse", body, timeout_secs).await?;
+        Ok(parse::parse_browse(id, &data))
+    }
+
+    async fn handle_home(&self, timeout_secs: u64) -> Result<Value> {
+        let data = self
+            .innertube
+            .call(
+                "browse",
+                json!({ "browseId": "FEmusic_home" }),
+                timeout_secs,
+            )
+            .await?;
+        Ok(parse::parse_browse("FEmusic_home", &data))
+    }
+
+    async fn handle_library(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        if !self.auth.is_signed_in().await {
+            return Err(SwampboxError::new(
+                ErrorCode::NotSignedIn,
+                "sign in to access library",
+            ));
+        }
+        let section: LibrarySection =
+            serde_json::from_value(args.get("section").cloned().unwrap_or(Value::Null))
+                .map_err(|_| SwampboxError::bad_args("section"))?;
+        let id = parse::library_browse_id(section);
+        let data = self
+            .innertube
+            .call("browse", json!({ "browseId": id }), timeout_secs.min(15))
+            .await?;
+        let mut out = parse::parse_browse(id, &data);
+
+        if let Some(secs) = out.get_mut("sections").and_then(Value::as_array_mut) {
+            let mut seen = HashSet::new();
+            for sec in secs.iter() {
+                if let Some(arr) = sec.get("items").and_then(Value::as_array) {
+                    for it in arr {
+                        if let Some(k) = item_dedupe_key(it) {
+                            seen.insert(k);
+                        }
+                    }
+                }
+            }
+            let mut token = parse::grid_token(&data);
+            let deadline = Instant::now() + LIBRARY_PAGING_BUDGET;
+            for _ in 0..50 {
+                if token.is_empty() || Instant::now() >= deadline {
+                    break;
+                }
+                let Ok(more) = self
+                    .innertube
+                    .call("browse", json!({ "continuation": token }), 12)
+                    .await
+                else {
+                    break;
+                };
+                let (page_items, next_tok) = parse::grid_page(&more, 240);
+                let fresh: Vec<Value> = page_items
+                    .into_iter()
+                    .filter(|it| item_dedupe_key(it).is_some_and(|k| seen.insert(k)))
+                    .collect();
+                if fresh.is_empty() {
+                    break;
+                }
+                if secs.is_empty() {
+                    secs.push(json!({ "title": "", "items": [], "more": null }));
+                }
+                if let Some(last) = secs
+                    .last_mut()
+                    .and_then(|s| s.get_mut("items"))
+                    .and_then(Value::as_array_mut)
+                {
+                    last.extend(fresh);
+                }
+                token = next_tok;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn handle_queue_add(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        let mut body = serde_json::Map::new();
+        if let Some(vid) = args.get("videoId").and_then(Value::as_str) {
+            body.insert("videoIds".into(), json!([vid]));
+        }
+        if let Some(pid) = args.get("playlistId").and_then(Value::as_str) {
+            body.insert("playlistId".into(), Value::String(pid.to_string()));
+        }
+        let mode: QueueAddMode = args
+            .get("mode")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or(QueueAddMode::End);
+
+        let res = self
+            .innertube
+            .call("music/get_queue", Value::Object(body), timeout_secs)
+            .await?;
+        let entries = parse::parse_queue_entries(&res);
+        let added = entries.len();
+        if added > 0 {
+            let mut q = self.queue.write().await;
+            match mode {
+                QueueAddMode::Next => {
+                    let insert_at = ((q.index + 1).max(0) as usize).min(q.items.len());
+                    for (offset, item) in entries.into_iter().enumerate() {
+                        q.items.insert(insert_at + offset, item);
+                    }
+                }
+                QueueAddMode::End => {
+                    q.items.extend(entries);
+                }
+            }
+            q.version += 1;
+            drop(q);
+            self.broadcast_queue().await;
+            self.broadcast_player().await;
+        }
+        Ok(json!({ "added": added }))
+    }
+
+    async fn handle_queue_move(&self, args: &Value) -> Result<Value> {
+        let from = args.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let to = args.get("to").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let mut q = self.queue.write().await;
+        if from >= q.items.len() || to >= q.items.len() {
+            return Err(SwampboxError::bad_args("out-of-range"));
+        }
+        if from == to {
+            return Ok(json!({ "moved": false }));
+        }
+        let active_vid = q
+            .items
+            .get(q.index.max(0) as usize)
+            .and_then(|t| t.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let item = q.items.remove(from);
+        q.items.insert(to, item);
+        if let Some(vid) = active_vid
+            && let Some(pos) = q
+                .items
+                .iter()
+                .position(|t| t.get("videoId").and_then(Value::as_str) == Some(vid.as_str()))
+        {
+            q.index = pos as i64;
+        }
+        q.version += 1;
+        drop(q);
+        self.broadcast_queue().await;
+        self.broadcast_player().await;
+        Ok(json!({ "moved": true }))
+    }
+
+    async fn handle_queue_remove(&self, args: &Value) -> Result<Value> {
+        let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let mut q = self.queue.write().await;
+        if index >= q.items.len() {
+            return Err(SwampboxError::bad_args("out-of-range"));
+        }
+        if index as i64 == q.index {
+            return Err(SwampboxError::bad_args("cannot remove active song"));
+        }
+        q.items.remove(index);
+        if (index as i64) < q.index {
+            q.index -= 1;
+        }
+        q.version += 1;
+        drop(q);
+        self.broadcast_queue().await;
+        self.broadcast_player().await;
+        Ok(json!({ "removed": true }))
+    }
+
+    async fn handle_queue_jump(&self, args: &Value) -> Result<Value> {
+        let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        self.play_index(index).await?;
+        Ok(json!({ "jumped": true }))
+    }
+
+    async fn handle_queue_more(&self, timeout_secs: u64) -> Result<Value> {
+        let cont = self.queue.read().await.continuation.clone();
+        if cont.is_empty() {
+            return Ok(json!({ "added": 0 }));
+        }
+        let data = self
+            .innertube
+            .call(
+                "next",
+                json!({ "continuation": cont, "isAudioOnly": true }),
+                timeout_secs,
+            )
+            .await?;
+        let (entries, next_cont) = parse::parse_queue_page(&data);
+        let added = entries.len();
+        {
+            let mut q = self.queue.write().await;
+            q.items.extend(entries);
+            q.continuation = next_cont;
+            q.version += 1;
+        }
+        self.broadcast_queue().await;
+        self.broadcast_player().await;
+        Ok(json!({ "added": added }))
+    }
+
+    async fn handle_like(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        if !self.auth.is_signed_in().await {
+            return Err(SwampboxError::new(
+                ErrorCode::NotSignedIn,
+                "sign in required",
+            ));
+        }
+        let vid = args.get("videoId").and_then(Value::as_str).unwrap_or("");
+        let status: LikeStatus =
+            serde_json::from_value(args.get("status").cloned().unwrap_or(Value::Null))
+                .map_err(|_| SwampboxError::bad_args("status"))?;
+        let (ep, status_str) = match status {
+            LikeStatus::Like => ("like/like", "LIKE"),
+            LikeStatus::Dislike => ("like/dislike", "DISLIKE"),
+            LikeStatus::Indifferent => ("like/removelike", "INDIFFERENT"),
+        };
+        self.innertube
+            .call(ep, json!({ "target": { "videoId": vid } }), timeout_secs)
+            .await?;
+        self.playback
+            .write()
+            .await
+            .like_cache
+            .insert(vid.to_string(), status_str.to_string());
+        self.broadcast_player().await;
+        Ok(json!({ "like": status_str }))
+    }
+
+    async fn handle_lyrics(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        let vid = args.get("videoId").and_then(Value::as_str).unwrap_or("");
+        let next = self
+            .innertube
+            .call(
+                "next",
+                json!({ "videoId": vid, "isAudioOnly": true }),
+                timeout_secs,
+            )
+            .await?;
+        let info = parse::parse_watch_info(&next);
+        if info.lyrics_id.is_empty() {
+            return Ok(json!({ "kind": "none", "lines": [], "text": "", "source": "" }));
+        }
+        if let Ok(timed) = self
+            .innertube
+            .call_mobile(
+                "browse",
+                json!({ "browseId": info.lyrics_id }),
+                timeout_secs,
+            )
+            .await
+        {
+            let parsed = parse::parse_lyrics(Some(&timed), None);
+            if parsed.get("kind").and_then(Value::as_str) == Some("timed") {
+                return Ok(parsed);
+            }
+        }
+        let plain = self
+            .innertube
+            .call(
+                "browse",
+                json!({ "browseId": info.lyrics_id }),
+                timeout_secs,
+            )
+            .await?;
+        Ok(parse::parse_lyrics(None, Some(&plain)))
+    }
+
+    async fn handle_playlist_create(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        if !self.auth.is_signed_in().await {
+            return Err(SwampboxError::new(
+                ErrorCode::NotSignedIn,
+                "sign in required",
+            ));
+        }
+        let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+        let mut body = json!({ "title": title, "privacyStatus": "PRIVATE" });
+        if let Some(vids) = args.get("videoIds").and_then(Value::as_array)
+            && !vids.is_empty()
+        {
+            body["videoIds"] = Value::Array(vids.clone());
+        }
+        let res = self
+            .innertube
+            .call("playlist/create", body, timeout_secs)
+            .await?;
+        let pid = res
+            .get("playlistId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| SwampboxError::new(ErrorCode::PageError, "playlist creation failed"))?;
+        Ok(json!({ "playlistId": pid }))
+    }
+
+    async fn handle_playlist_options(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        if !self.auth.is_signed_in().await {
+            return Err(SwampboxError::new(
+                ErrorCode::NotSignedIn,
+                "sign in required",
+            ));
+        }
+        let vid = args.get("videoId").and_then(Value::as_str).unwrap_or("");
+        let res = self
+            .innertube
+            .call(
+                "playlist/get_add_to_playlist",
+                json!({ "videoIds": [vid], "excludeWatchLater": false }),
+                timeout_secs,
+            )
+            .await?;
+        Ok(parse::parse_add_to_playlist(&res))
+    }
+
+    async fn handle_playlist_add(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+        if !self.auth.is_signed_in().await {
+            return Err(SwampboxError::new(
+                ErrorCode::NotSignedIn,
+                "sign in required",
+            ));
+        }
+        let pid = args.get("playlistId").and_then(Value::as_str).unwrap_or("");
+        let vid = args.get("videoId").and_then(Value::as_str).unwrap_or("");
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let res = self
+            .innertube
+            .call(
+                "browse/edit_playlist",
+                json!({
+                    "playlistId": pid,
+                    "actions": [{
+                        "action": "ACTION_ADD_VIDEO",
+                        "addedVideoId": vid,
+                        "dedupeOption": if force { "DEDUPE_OPTION_SKIP" } else { "DEDUPE_OPTION_CHECK" },
+                    }]
+                }),
+                timeout_secs,
+            )
+            .await?;
+        match parse::parse_playlist_edit_result(&res) {
+            "added" => Ok(json!({ "added": true })),
+            "duplicate" => Ok(json!({ "added": false, "duplicate": true })),
+            _ => Err(SwampboxError::new(
+                ErrorCode::PageError,
+                "could not add track to playlist",
+            )),
+        }
+    }
+
+    async fn handle_account_info(&self, timeout_secs: u64) -> Result<Value> {
+        if !self.auth.is_signed_in().await {
+            return Err(SwampboxError::new(
+                ErrorCode::NotSignedIn,
+                "sign in required",
+            ));
+        }
+        let res = self
+            .innertube
+            .call("account/account_menu", json!({}), timeout_secs)
+            .await?;
+        Ok(parse::parse_account_info(&res))
+    }
+
+    async fn send_mpv(&self, cmd: MpvCmd) -> Result<()> {
+        let mpv = self.runtime.lock().await.mpv.clone();
+        match mpv {
+            Some(player) => player.send(cmd),
+            None => Err(SwampboxError::new(
+                ErrorCode::EngineStopped,
+                "native audio engine is stopped",
+            )),
+        }
+    }
+
+    async fn current_video_id(&self) -> Option<String> {
+        let q = self.queue.read().await;
+        if q.index < 0 {
+            return None;
+        }
+        q.items
+            .get(q.index as usize)
+            .and_then(|t| t.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    async fn build_player_json(&self) -> Value {
+        let q = self.queue.read().await;
+        let pb = self.playback.read().await;
+        let cur = if q.index >= 0 {
+            q.items.get(q.index as usize)
+        } else {
+            None
+        };
+        let video_id = cur
+            .and_then(|t| t.get("videoId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let title = cur
+            .and_then(|t| t.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let artists = cur
+            .and_then(|t| t.get("artists"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let artist = artists.as_array().map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        let album = cur
+            .and_then(|t| t.get("album"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let raw_thumb = cur
+            .and_then(|t| t.get("thumb"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let thumb = if raw_thumb.is_empty() {
+            String::new()
+        } else {
+            let sized = parse::sized_image(raw_thumb, 544);
+            self.art.proxy_url(&sized).unwrap_or(sized)
+        };
+        let track_dur = cur
+            .and_then(|t| t.get("duration"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let duration = if pb.duration > 0.0 {
+            pb.duration
+        } else {
+            track_dur
+        };
+        let like = pb
+            .like_cache
+            .get(video_id)
+            .map_or("INDIFFERENT", String::as_str);
+        let state = if video_id.is_empty() {
+            "idle"
+        } else if pb.buffering {
+            "buffering"
+        } else if pb.playing {
+            "playing"
+        } else if pb.ended {
+            "ended"
+        } else {
+            "paused"
+        };
+        let can_next = !q.items.is_empty()
+            && (q.index + 1 < q.items.len() as i64 || pb.repeat == RepeatMode::All);
+        let can_prev = !q.items.is_empty() && (q.index > 0 || pb.position > 3.0);
+
+        json!({
+            "state": state,
+            "videoId": video_id,
+            "title": title,
+            "artist": artist,
+            "artists": artists,
+            "album": album,
+            "thumb": thumb,
+            "position": pb.position,
+            "duration": duration,
+            "at": pb.at_ms,
+            "playing": pb.playing,
+            "buffering": pb.buffering,
+            "ended": pb.ended,
+            "ad": false,
+            "adPosition": 0,
+            "adDuration": 0,
+            "adSkippable": false,
+            "volume": pb.volume,
+            "muted": pb.muted,
+            "repeat": pb.repeat,
+            "shuffle": pb.shuffled,
+            "like": like,
+            "audioItag": pb.audio_itag,
+            "index": q.index,
+            "queueLength": q.items.len(),
+            "canNext": can_next,
+            "canPrev": can_prev,
+        })
+    }
+
+    async fn build_queue_json(&self) -> Value {
+        let q = self.queue.read().await;
+        let mut raw = json!({
+            "items": q.items,
+            "automix": [],
+            "index": q.index,
+            "more": !q.continuation.is_empty(),
+            "version": q.version,
+        });
+        self.art.rewrite_json(&mut raw);
+        raw
+    }
+
+    async fn broadcast_player(&self) {
+        let payload = self.build_player_json().await;
+        self.emit("player", payload.clone());
+
+        // Mirror state to native MPRIS2 service
+        let mpris = self.runtime.lock().await.mpris.clone();
+        if let Some(handle) = mpris {
+            let vid = payload.get("videoId").and_then(Value::as_str).unwrap_or("");
+            let artists = payload
+                .get("artists")
+                .and_then(Value::as_array)
+                .map_or_default(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
+                        .collect()
+                });
+            let album = payload
+                .pointer("/album/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let loop_status = match self.playback.read().await.repeat {
+                RepeatMode::None => "None",
+                RepeatMode::All => "Playlist",
+                RepeatMode::One => "Track",
+            }
+            .to_string();
+
+            handle
+                .update(MprisState {
+                    playing: payload
+                        .get("playing")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    has_track: !vid.is_empty(),
+                    video_id: vid.to_string(),
+                    title: payload
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    artists,
+                    album,
+                    art_url: payload
+                        .get("thumb")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    position_secs: payload
+                        .get("position")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                    duration_secs: payload
+                        .get("duration")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                    volume: payload.get("volume").and_then(Value::as_u64).unwrap_or(100) as u8,
+                    can_next: payload
+                        .get("canNext")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    can_prev: payload
+                        .get("canPrev")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    loop_status,
+                    shuffle: payload
+                        .get("shuffle")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .await;
+        }
+    }
+
+    async fn broadcast_queue(&self) {
+        let payload = self.build_queue_json().await;
+        self.emit("queue", payload);
+    }
+
+    async fn set_engine_status(&self, status: EngineStatus, error: &str) {
+        let snap = {
+            let mut guard = self.engine_snap.write().await;
+            guard.status = status;
+            guard.error = error.to_string();
+            guard.clone()
+        };
+        self.emit("engine", serde_json::to_value(&snap).unwrap_or(json!({})));
+    }
+
+    fn emit(&self, event: &str, data: Value) {
+        let _ = self.events_tx.send(BroadcastMsg {
+            event: event.to_string(),
+            data,
+        });
+    }
+}
+
+fn item_dedupe_key(it: &Value) -> Option<String> {
+    for field in ["videoId", "browseId", "playlistId"] {
+        if let Some(s) = it.get(field).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }

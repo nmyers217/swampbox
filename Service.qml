@@ -67,6 +67,7 @@ Item {
   property var engine: ({ status: "stopped", error: "", pid: 0, browser: "", version: "", heapMb: 0, visible: false, browsers: [] })
   property var account: ({ signedIn: false, premium: false, name: "", email: "", avatar: "", delegatedSessionId: "" })
   property var accountDetails: ({ name: "", email: "", avatar: "" })
+  property var channels: []
   property var player: ({
     state: "idle",
     videoId: "",
@@ -100,6 +101,7 @@ Item {
 
   readonly property bool engineReady: engine.status === "ready"
   readonly property bool engineStarting: engine.status === "starting" || engine.status === "recycling"
+  readonly property bool signingIn: engine.status === "signin"
   readonly property bool signedIn: account.signedIn === true
   readonly property bool premium: account.premium === true
   readonly property bool hasTrack: !!player.videoId
@@ -396,6 +398,7 @@ Item {
       if (data.artBaseUrl) root.artBaseUrl = String(data.artBaseUrl)
       if (data.engine) root.engine = data.engine
       if (data.account) root.account = data.account
+      if (data.channels) root.channels = data.channels
       if (data.player) root.player = data.player
       if (data.queue) root.queue = data.queue
       root.syncDaemonConfig()
@@ -459,6 +462,8 @@ Item {
       account = msg.data
       if (account.signedIn) refreshAccountDetails()
       else accountDetails = ({ name: "", email: "", avatar: "" })
+    } else if (msg.event === "channels" && msg.data) {
+      channels = Array.isArray(msg.data) ? msg.data : []
     } else if (msg.event === "player" && msg.data) {
       const prevVid = player.videoId
       player = msg.data
@@ -555,7 +560,17 @@ Item {
   }
 
   function beginSignIn(cb) { rpc("signin.begin", {}, cb) }
-  function switchBrandAccount(cb) { rpc("account.switch", {}, cb) }
+  function cancelSignIn(cb) { rpc("signin.cancel", {}, cb) }
+  function listAccounts(cb) {
+    rpc("account.list", {}, function(ok, data, err) {
+      if (ok && data && Array.isArray(data.accounts)) root.channels = data.accounts
+      if (cb) cb(ok, data, err)
+    })
+  }
+  function selectAccount(pageId, cb) {
+    rpc("account.select", { pageId: pageId || "" }, cb)
+  }
+  function switchBrandAccount(cb) { listAccounts(cb) }
   function signOut(cb) { rpc("signout", {}, cb) }
   function showWindow(cb) { rpc("window.show", {}, cb) }
   function hideWindow(cb) { rpc("window.hide", {}, cb) }

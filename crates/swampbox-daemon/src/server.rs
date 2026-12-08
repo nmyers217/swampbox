@@ -217,26 +217,35 @@ async fn dispatch_request(
             let snap = engine.restart(browser, brave_ad_block).await?;
             Ok(serde_json::to_value(snap)?)
         }
-        Command::EngineVersion => engine.engine_version().await,
+        Command::EngineVersion => Ok(engine.engine_version()),
         Command::ConsentAnswer { decision } => {
-            engine.answer_consent(decision).await?;
+            engine.answer_consent(decision);
             Ok(json!({ "ok": true }))
         }
         Command::WindowShow => {
-            engine.show_window().await?;
+            engine.show_window();
             Ok(json!({ "visible": true }))
         }
         Command::WindowHide => {
-            engine.hide_window().await?;
+            engine.hide_window();
             Ok(json!({ "visible": false }))
         }
         Command::SigninBegin => {
             engine.begin_signin().await?;
             Ok(json!({ "started": true }))
         }
-        Command::AccountSwitch => {
-            engine.switch_brand_account().await?;
-            Ok(json!({ "started": true }))
+        Command::SigninCancel => {
+            engine.cancel_signin().await?;
+            Ok(json!({ "cancelled": true }))
+        }
+        Command::AccountSwitch => engine.switch_brand_account().await,
+        Command::AccountList => {
+            let accounts = engine.list_accounts().await?;
+            Ok(json!({ "accounts": accounts }))
+        }
+        Command::AccountSelect { page_id } => {
+            let snap = engine.select_account(page_id).await?;
+            Ok(serde_json::to_value(snap)?)
         }
         Command::Signout => {
             engine.signout().await?;
@@ -266,7 +275,7 @@ async fn dispatch_request(
             Ok(json!({ "saved": true }))
         }
         Command::AudioMove { sink } => {
-            let pid = engine.current_pid().await;
+            let pid = engine.current_pid();
             let moved = audio::move_engine_streams(pid, &sink).await?;
             Ok(json!({ "moved": moved, "sink": sink }))
         }

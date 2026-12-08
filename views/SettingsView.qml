@@ -184,20 +184,30 @@ Item {
             spacing: 8
 
             UI.HitButton {
-              visible: !root.svc || !root.svc.signedIn
-              label: "Sign in to YouTube Music"
+              visible: (!root.svc || !root.svc.signedIn) && !(root.svc && root.svc.signingIn)
+              label: "Sign in with Google"
               solid: true
               onClicked: if (root.svc) root.svc.beginSignIn()
             }
 
             UI.HitButton {
+              visible: !!root.svc && root.svc.signingIn
+              label: "Cancel sign-in"
+              foreground: SwampTheme.Palette.danger
+              onClicked: if (root.svc) root.svc.cancelSignIn()
+            }
+
+            UI.HitButton {
               visible: !!root.svc && root.svc.signedIn
-              label: "Switch Brand Account / Channel"
+              label: "Channels / Brand Accounts"
               solid: true
               onClicked: {
                 if (!root.svc) return
-                root.actionNote = "Opening Google Account Chooser window…"
-                root.svc.switchBrandAccount()
+                root.actionNote = "Loading channels…"
+                root.svc.listAccounts(function(ok, data) {
+                  const n = (ok && data && data.accounts) ? data.accounts.length : 0
+                  root.actionNote = ok ? (n > 1 ? "Select a channel below" : "1 channel found") : "Could not load channels"
+                })
               }
             }
 
@@ -227,6 +237,45 @@ Item {
                 root.signOutArmed = false
                 root.svc.signOut()
                 root.actionNote = "Signed out"
+              }
+            }
+          }
+
+          UI.CrispText {
+            visible: !!root.svc && root.svc.signingIn
+            width: parent.width
+            text: "Waiting for Google sign-in… the popup will close automatically once signed in."
+            role: "caption"
+            color: SwampTheme.Palette.accent
+          }
+
+          // Native in-popout Brand Account / Channel picker
+          Column {
+            visible: !!root.svc && root.svc.signedIn && root.svc.channels && root.svc.channels.length > 1
+            width: parent.width
+            spacing: 6
+
+            UI.CrispText {
+              width: parent.width
+              text: "ACTIVE CHANNEL"
+              role: "section"
+            }
+
+            Repeater {
+              model: (root.svc && root.svc.channels) ? root.svc.channels : []
+
+              delegate: UI.HitButton {
+                required property var modelData
+                width: parent ? parent.width : 240
+                label: (modelData.selected ? "● " : "") + (modelData.name || "Channel") + (modelData.handle ? (" (" + modelData.handle + ")") : "")
+                solid: !!modelData.selected
+                onClicked: {
+                  if (!root.svc) return
+                  root.actionNote = "Switching to " + (modelData.name || "channel") + "…"
+                  root.svc.selectAccount(modelData.pageId || "", function(ok) {
+                    root.actionNote = ok ? ("Switched to " + (modelData.name || "channel")) : "Channel switch failed"
+                  })
+                }
               }
             }
           }

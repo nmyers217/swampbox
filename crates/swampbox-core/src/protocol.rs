@@ -85,7 +85,12 @@ pub enum Command {
     WindowShow,
     WindowHide,
     SigninBegin,
+    SigninCancel,
     AccountSwitch,
+    AccountList,
+    AccountSelect {
+        page_id: Option<String>,
+    },
     Signout,
     Art {
         url: String,
@@ -139,7 +144,12 @@ impl Command {
             "window.show" => Ok(Self::WindowShow),
             "window.hide" => Ok(Self::WindowHide),
             "signin.begin" => Ok(Self::SigninBegin),
+            "signin.cancel" => Ok(Self::SigninCancel),
             "account.switch" => Ok(Self::AccountSwitch),
+            "account.list" => Ok(Self::AccountList),
+            "account.select" => Ok(Self::AccountSelect {
+                page_id: opt_str(&obj, "pageId", 128)?,
+            }),
             "signout" => Ok(Self::Signout),
             "art" => {
                 let url = req_str(&obj, "url", 2048)?;
