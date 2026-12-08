@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use crate::art::ArtCache;
 use crate::auth::{self, AuthStore};
+use crate::ejs::EjsSolver;
 use crate::hypr::Hypr;
 use crate::innertube::InnerTube;
 use crate::mpris::{MprisCommand, MprisHandle, MprisState};
@@ -144,7 +145,8 @@ impl EngineController {
             .unwrap_or_else(|_| reqwest::Client::new());
         let auth = AuthStore::load(paths.data_dir.join("session.json"));
         let innertube = InnerTube::new(http.clone(), auth.clone());
-        let streams = StreamResolver::new(http);
+        let ejs = EjsSolver::new(&paths.cache_dir);
+        let streams = StreamResolver::new(http, auth.clone(), ejs);
 
         let engine_snap = EngineSnapshot {
             status: EngineStatus::Stopped,

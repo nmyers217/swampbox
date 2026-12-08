@@ -18,6 +18,7 @@ use tracing::{debug, info, warn};
 use crate::cdp::CdpClient;
 
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
+const GOOGLE_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 pub const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,7 +236,7 @@ pub async fn run_oauth_like_login(
 
     let mut child = Command::new(browser_path)
         .arg(format!("--user-data-dir={}", temp_profile_dir.display()))
-        .arg("--app=https://music.youtube.com")
+        .arg(format!("--app={GOOGLE_SIGNIN_URL}"))
         .arg("--window-size=480,680")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
@@ -244,6 +245,7 @@ pub async fn run_oauth_like_login(
         .spawn()
         .map_err(|e| SwampboxError::new(ErrorCode::Internal, format!("login popup: {e}")))?;
 
+    let popup_pid = child.id().unwrap_or(0);
     let deadline = tokio::time::Instant::now() + max_wait;
     let mut auto_detected = false;
     let mut cancelled = false;
@@ -260,11 +262,13 @@ pub async fn run_oauth_like_login(
             return Err(SwampboxError::new(ErrorCode::Timeout, "sign-in timed out"));
         }
 
-        if has_youtube_sapisid_in_profile(temp_profile_dir) {
+        let landed_on_ytm = popup_landed_on_ytm(popup_pid).await
+            || has_youtube_sapisid_in_profile(temp_profile_dir);
+        if landed_on_ytm {
             info!("detected Google sign-in completion — auto-closing login popup");
             auto_detected = true;
-            // Give Chromium a brief moment to flush redirect & RotateCookies writes to disk.
-            tokio::time::sleep(Duration::from_millis(1800)).await;
+            // Give Chromium a brief moment to flush redirect & auth cookies to disk.
+            tokio::time::sleep(Duration::from_millis(2200)).await;
             terminate_child(&mut child).await;
             break;
         }
@@ -276,7 +280,7 @@ pub async fn run_oauth_like_login(
                 terminate_child(&mut child).await;
                 break;
             }
-            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
         }
     }
 
@@ -411,6 +415,38 @@ async fn extract_cookies_headless(browser_path: &Path, profile_dir: &Path) -> Re
         auth_user: "0".to_string(),
         visitor_data: None,
     })
+}
+
+/// Detect when the `--app=ServiceLogin` popup has redirected onto `music.youtube.com`
+/// by inspecting the Hyprland window title for the popup's PID.
+async fn popup_landed_on_ytm(popup_pid: u32) -> bool {
+    if popup_pid == 0 {
+        return false;
+    }
+    let Ok(out) = Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let Ok(Value::Array(clients)) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return false;
+    };
+    for c in clients {
+        let pid = c.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+        if pid != popup_pid {
+            continue;
+        }
+        let title = c.get("title").and_then(Value::as_str).unwrap_or("");
+        if title.contains("YouTube Music") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Non-locking heuristic check: Chromium stores cookie `name` and `host_key` in plaintext
