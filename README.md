@@ -1,4 +1,4 @@
-# Swampbox
+# 🎵 Swampbox
 
 YouTube Music right in your [Omarchy](https://omarchy.org) bar — lightweight, fast, and designed to feel like part of the desktop.
 
@@ -12,24 +12,24 @@ YouTube Music right in your [Omarchy](https://omarchy.org) bar — lightweight, 
 
 ---
 
-## What it does
+## ✨ What it does
 
-Most desktop music players wrap a full web browser in the background, quietly eating half a gigabyte of memory all day. Swampbox runs natively instead — using about **15 MB of memory** while playing — so you can leave your music running without noticing it's there.
+Most third-party Youtube Music desktop music players wrap a full web browser in the background, quietly eating half a gigabyte of memory all day. Swampbox runs natively instead — using about **15 MB of memory** while playing — so you can leave your music running without noticing it's there.
 
-- **Right in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
-- **A clean mini-player:** Switch between Full, Compact, and Small layouts, toggle between a spinning CD wheel and Cover Flow, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
-- **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with keyboard navigation, synced lyrics, and save-to-playlist support.
-- **Picks up where you left off:** Remembers your song, queue, timestamp, volume, and equalizer settings across restarts. Works naturally with media keys, Bluetooth headphones, and YouTube Brand Accounts / channels.
+- 🎛️ **Right in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
+- 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, toggle between a spinning CD wheel and Cover Flow, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
+- 📚 **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with keyboard navigation, synced lyrics, and save-to-playlist support.
+- 🎧 **Picks up where you left off:** Remembers your song, queue, timestamp, volume, and equalizer settings across restarts. Works naturally with media keys, Bluetooth headphones, and YouTube Brand Accounts / channels.
 
 ---
 
-## Install
+## 🚀 Install
 
 ### What you need
-- **Omarchy 4.5+** (PipeWire and Opus are already included)
-- **Rust (`cargo`)** to build Swampbox automatically on first launch (`mise use -g rust@stable`, `rustup`, or `pacman -S rust`)
-- **Node.js (`node`)** for resolving YouTube Music audio streams (`mise use -g node@lts` or `pacman -S nodejs`)
-- **A Chromium-based browser** (`chromium`, `brave`, `chrome`, or `vivaldi`) — only opened once when you sign in to Google, then closed immediately
+- 🖥️ **Omarchy 4.5+** (PipeWire and Opus are already included)
+- 🦀 **Rust (`cargo`)** to build Swampbox automatically on first launch (`mise use -g rust@stable`, `rustup`, or `pacman -S rust`)
+- 🟢 **Node.js (`node`)** for resolving YouTube Music audio streams (`mise use -g node@lts` or `pacman -S nodejs`)
+- 🌐 **A Chromium-based browser** (`chromium`, `brave`, `chrome`, or `vivaldi`) — only opened once when you sign in to Google, then closed immediately
 
 ### Install in two commands
 
@@ -42,14 +42,14 @@ The first time Swampbox starts, it builds itself automatically (takes ~20–30 s
 
 Once it's in your bar, click the Swampbox icon (or press `Super + Alt + M`) and click **Sign in**. If you keep your music on a YouTube Brand Account or sub-channel, open **Settings → Account** and pick your channel from the list.
 
-### Update
+### 🔄 Update
 
 ```bash
 omarchy plugin update ogremagi.swampbox
 omarchy restart shell
 ```
 
-### Uninstall
+### 🧹 Uninstall
 
 To stop the background service, remove all saved session/cache files, and uninstall the plugin:
 
@@ -61,7 +61,7 @@ omarchy restart shell
 
 ---
 
-## Controls & Shortcuts
+## ⌨️ Controls & Shortcuts
 
 ### Bar gestures
 | Gesture | Action |
@@ -93,11 +93,11 @@ omarchy restart shell
 
 ---
 
-## Under the Hood
+## 🔧 Under the Hood
 
 For anyone curious about how it's built or looking to hack on it:
 
-### Footprint
+### ⚡ Footprint
 Measured during active 395 kbps Opus playback on Arch / Omarchy:
 
 | | Browser / Electron wrapper | **Swampbox v3** |
@@ -108,7 +108,7 @@ Measured during active 395 kbps Opus playback on Arch / Omarchy:
 | **Shared libs (`ldd`)** | 200+ | **7** (`libpipewire-0.3`, `libopus`, `libc`, `libm`, `libgcc_s`, `ld-linux`, `vdso`) |
 | **Track start** | ~1–2 s | **~200–300 ms** |
 
-### Architecture
+### 🏗️ Architecture
 
 ```text
 BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
@@ -123,11 +123,11 @@ BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
                                                          └── Session & playback state (0600 JSON, background cookie rotation)
 ```
 
-- **Audio pipeline:** Streams 256 KB HTTP byte-range chunks (`reqwest`) into `symphonia` (`mkv`, `isomp4`, `aac`) and `libopus`, then feeds a 256 KB lock-free SPSC ring buffer into a real-time `libpipewire-0.3` playback node (`Swampbox`, `media.role=Music`). EQ, preamp, gain ramping, and RMS loudness normalization run in pure Rust inside the audio callback.
-- **Stream solving:** Bundles official Unlicense `yt-dlp/ejs` and wakes a tiny Node worker only when resolving a track URL, exiting automatically after 30 seconds of idle time (`0 MB` steady-state RAM).
-- **Privacy & local files:** Session cookies and playback state are stored `0600` under `~/.local/share/ogremagi.swampbox/`. Caches live in `~/.cache/ogremagi.swampbox/`, and the RPC socket (`0600`) lives in `/run/user/$UID/ogremagi.swampbox/bridge.sock`. The artwork proxy binds strictly to `127.0.0.1` and allowlists YouTube/Google HTTPS image hosts. Zero telemetry.
+- 🔊 **Audio pipeline:** Streams 256 KB HTTP byte-range chunks (`reqwest`) into `symphonia` (`mkv`, `isomp4`, `aac`) and `libopus`, then feeds a 256 KB lock-free SPSC ring buffer into a real-time `libpipewire-0.3` playback node (`Swampbox`, `media.role=Music`). EQ, preamp, gain ramping, and RMS loudness normalization run in pure Rust inside the audio callback.
+- 🧩 **Stream solving:** Bundles official Unlicense `yt-dlp/ejs` and wakes a tiny Node worker only when resolving a track URL, exiting automatically after 30 seconds of idle time (`0 MB` steady-state RAM).
+- 🔒 **Privacy & local files:** Session cookies and playback state are stored `0600` under `~/.local/share/ogremagi.swampbox/`. Caches live in `~/.cache/ogremagi.swampbox/`, and the RPC socket (`0600`) lives in `/run/user/$UID/ogremagi.swampbox/bridge.sock`. The artwork proxy binds strictly to `127.0.0.1` and allowlists YouTube/Google HTTPS image hosts. Zero telemetry.
 
-### CLI
+### 💻 CLI
 
 The launcher at `~/.config/omarchy/plugins/ogremagi.swampbox/bin/swampbox` also works as a CLI:
 
@@ -143,7 +143,7 @@ swampbox quit                # stop the daemon cleanly
 swampbox uninstall           # stop daemon & remove all local data/caches
 ```
 
-### Repository layout & checks
+### 📁 Repository layout & checks
 - `crates/swampbox-core` — shared models, RPC parser, XDG paths
 - `crates/swampbox-daemon` — native audio player (`player.rs`, `pw_shim.c`), InnerTube client, parsers, bundled `yt-dlp/ejs`, auth, MPRIS2, art proxy, Unix socket server
 - `crates/swampbox-cli` — single `swampbox` daemon + CLI binary
@@ -158,6 +158,6 @@ Run the full check suite (formatting, Clippy `-D warnings`, Rust tests, JS model
 
 ---
 
-## License
+## 📄 License
 
 [MIT](LICENSE)
