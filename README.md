@@ -1,6 +1,6 @@
 # 🎵 Swampbox
 
-YouTube Music right in your [Omarchy](https://omarchy.org) bar — lightweight, fast, and designed to feel like part of the desktop.
+Fixing everything wrong with YouTube Music on the desktop of the future — native, lightweight, and built right into your [Omarchy](https://omarchy.org) bar.
 
 <p align="center">
   <img src="docs/desktop-preview.jpg" alt="Swampbox on the Omarchy desktop" width="100%" />
