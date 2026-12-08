@@ -606,7 +606,7 @@ pub fn panel_video(raw: &Value, thumb_px: u32) -> Option<Value> {
         long_by
     };
     let we = dig(r, &["navigationEndpoint", "watchEndpoint"]);
-    Some(make_track(
+    let mut track = make_track(
         we,
         vid,
         text(r.get("title")),
@@ -615,7 +615,23 @@ pub fn panel_video(raw: &Value, thumb_px: u32) -> Option<Value> {
         parse_seconds(&text(r.get("lengthText"))),
         best_thumb(thumbs_of(r.get("thumbnail")), thumb_px),
         Value::Null,
-    ))
+    );
+    if let Some(ls) = extract_like_status(r) {
+        track["likeStatus"] = Value::String(ls);
+    }
+    Some(track)
+}
+
+pub fn extract_like_status(node: &Value) -> Option<String> {
+    first(node, "likeButtonRenderer")
+        .map(|l| s(l, "likeStatus"))
+        .filter(|v| matches!(*v, "LIKE" | "DISLIKE" | "INDIFFERENT"))
+        .or_else(|| {
+            first(node, "likeStatus")
+                .and_then(Value::as_str)
+                .filter(|v| matches!(*v, "LIKE" | "DISLIKE" | "INDIFFERENT"))
+        })
+        .map(str::to_string)
 }
 
 pub fn items(raw_list: &[Value], thumb_px: u32, flat: bool) -> Vec<Value> {
@@ -1075,9 +1091,7 @@ pub fn parse_watch_info(data: &Value) -> WatchInfo {
         .find(|bid| bid.starts_with("MPLYt"))
         .unwrap_or("")
         .to_string();
-    let like_status = first(data, "likeButtonRenderer")
-        .map_or("", |l| s(l, "likeStatus"))
-        .to_string();
+    let like_status = extract_like_status(data).unwrap_or_default();
     let panel = first(data, "playlistPanelRenderer");
     WatchInfo {
         lyrics_id,

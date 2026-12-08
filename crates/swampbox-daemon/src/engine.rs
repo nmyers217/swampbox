@@ -879,6 +879,7 @@ impl EngineController {
                 .unwrap_or(0)
         };
 
+        self.cache_track_likes(&watch.queue).await;
         if !watch.like_status.is_empty()
             && let Some(vid) = watch.queue[start_idx]
                 .get("videoId")
@@ -986,7 +987,7 @@ impl EngineController {
         }
 
         self.send_player(PlayerCmd::LoadUrl {
-            video_id,
+            video_id: video_id.clone(),
             url: resolved.url,
             user_agent: resolved.user_agent,
             start_paused: false,
@@ -996,6 +997,7 @@ impl EngineController {
         .await?;
         self.playback.write().await.track_loaded = true;
         self.save_playback_state().await;
+        self.spawn_like_status_refresh(video_id);
 
         // Pre-warm next track's stream URL in background for instant track transitions.
         if let Some(nvid) = next_vid {
@@ -1180,6 +1182,7 @@ impl EngineController {
                     self.save_playback_state().await;
                     self.broadcast_queue().await;
                     self.broadcast_player().await;
+                    self.spawn_like_status_refresh(video_id);
                 }
 
                 if need_more {
@@ -1422,7 +1425,84 @@ impl EngineController {
                 token = next_tok;
             }
         }
+        if section == LibrarySection::Songs
+            && let Some(tracks) = out.get("tracks").and_then(Value::as_array)
+        {
+            let mut pb = self.playback.write().await;
+            for t in tracks {
+                if let Some(vid) = t.get("videoId").and_then(Value::as_str)
+                    && !vid.is_empty()
+                {
+                    pb.like_cache.insert(vid.to_string(), "LIKE".to_string());
+                }
+            }
+        }
         Ok(out)
+    }
+
+    async fn cache_track_likes(&self, tracks: &[Value]) {
+        let mut pb = self.playback.write().await;
+        for t in tracks {
+            if let (Some(vid), Some(ls)) = (
+                t.get("videoId").and_then(Value::as_str),
+                t.get("likeStatus").and_then(Value::as_str),
+            ) && !vid.is_empty()
+                && !ls.is_empty()
+            {
+                pb.like_cache.insert(vid.to_string(), ls.to_string());
+            }
+        }
+    }
+
+    fn spawn_like_status_refresh(&self, video_id: String) {
+        if video_id.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            if !this.account_snap.read().await.signed_in {
+                return;
+            }
+            if this
+                .playback
+                .read()
+                .await
+                .like_cache
+                .contains_key(&video_id)
+            {
+                return;
+            }
+            let Ok(data) = this
+                .innertube
+                .call(
+                    "next",
+                    json!({ "videoId": video_id, "isAudioOnly": true }),
+                    10,
+                )
+                .await
+            else {
+                return;
+            };
+            let watch = parse::parse_watch_info(&data);
+            this.cache_track_likes(&watch.queue).await;
+            let status = watch
+                .queue
+                .iter()
+                .find(|t| t.get("videoId").and_then(Value::as_str) == Some(video_id.as_str()))
+                .and_then(|t| t.get("likeStatus").and_then(Value::as_str))
+                .map(str::to_string)
+                .or_else(|| (!watch.like_status.is_empty()).then_some(watch.like_status));
+            if let Some(ls) = status {
+                this.playback
+                    .write()
+                    .await
+                    .like_cache
+                    .insert(video_id.clone(), ls);
+                if this.current_video_id().await.as_deref() == Some(video_id.as_str()) {
+                    this.broadcast_player().await;
+                }
+            }
+        });
     }
 
     async fn handle_queue_add(&self, args: QueueAddArgs) -> Result<Value> {
@@ -1439,6 +1519,7 @@ impl EngineController {
             .call("music/get_queue", Value::Object(body), 15)
             .await?;
         let entries = parse::parse_queue_entries(&res);
+        self.cache_track_likes(&entries).await;
         let added = entries.len();
         if added > 0 {
             let mut q = self.queue.write().await;
@@ -1528,6 +1609,7 @@ impl EngineController {
             )
             .await?;
         let (entries, next_cont) = parse::parse_queue_page(&data);
+        self.cache_track_likes(&entries).await;
         let added = entries.len();
         {
             let mut q = self.queue.write().await;
@@ -1770,12 +1852,22 @@ impl EngineController {
             let mut q = self.queue.write().await;
             q.items = saved.queue_items;
             q.index = saved.queue_index;
+            let restored_vid = q
+                .items
+                .get(saved.queue_index as usize)
+                .and_then(|t| t.get("videoId"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             q.version += 1;
             info!(
                 "restored previous session ({} queued tracks, paused at {:.1}s)",
                 q.items.len(),
                 saved.position
             );
+            drop(q);
+            if let Some(vid) = restored_vid {
+                self.spawn_like_status_refresh(vid);
+            }
         }
     }
 
