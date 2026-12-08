@@ -58,6 +58,7 @@ impl Default for QueueState {
 
 #[derive(Debug, Clone)]
 struct PlaybackState {
+    mpv_loaded: bool,
     playing: bool,
     buffering: bool,
     ended: bool,
@@ -76,6 +77,7 @@ struct PlaybackState {
 impl Default for PlaybackState {
     fn default() -> Self {
         Self {
+            mpv_loaded: false,
             playing: false,
             buffering: false,
             ended: false,
@@ -455,6 +457,22 @@ impl EngineController {
         self.auth.clear().await?;
         self.streams.clear_cache().await;
         let _ = self.send_mpv(MpvCmd::Stop).await;
+        {
+            let mut pb = self.playback.write().await;
+            pb.mpv_loaded = false;
+            pb.playing = false;
+            pb.buffering = false;
+            pb.position = 0.0;
+            pb.duration = 0.0;
+            pb.like_cache.clear();
+        }
+        {
+            let mut q = self.queue.write().await;
+            q.items.clear();
+            q.index = -1;
+            q.continuation.clear();
+            q.version += 1;
+        }
         *self.account_snap.write().await = AccountSnapshot::default();
         *self.channels.write().await = Vec::new();
         self.emit(
@@ -462,6 +480,8 @@ impl EngineController {
             serde_json::to_value(AccountSnapshot::default()).unwrap_or(json!({})),
         );
         self.emit("channels", json!([]));
+        self.broadcast_queue().await;
+        self.broadcast_player().await;
         Ok(())
     }
 
@@ -627,13 +647,34 @@ impl EngineController {
     async fn handle_transport(&self, action: TransportAction) -> Result<()> {
         match action {
             TransportAction::Play => {
+                let (loaded, ended) = {
+                    let pb = self.playback.read().await;
+                    (pb.mpv_loaded, pb.ended)
+                };
+                if !loaded || ended {
+                    let cur = self.queue.read().await.index;
+                    if cur >= 0 {
+                        self.play_index(cur as usize).await?;
+                        return Ok(());
+                    }
+                }
                 self.send_mpv(MpvCmd::SetPaused(false)).await?;
             }
             TransportAction::Pause => {
                 self.send_mpv(MpvCmd::SetPaused(true)).await?;
             }
             TransportAction::Toggle => {
-                let currently_playing = self.playback.read().await.playing;
+                let (currently_playing, loaded, ended) = {
+                    let pb = self.playback.read().await;
+                    (pb.playing, pb.mpv_loaded, pb.ended)
+                };
+                if !currently_playing && (!loaded || ended) {
+                    let cur = self.queue.read().await.index;
+                    if cur >= 0 {
+                        self.play_index(cur as usize).await?;
+                        return Ok(());
+                    }
+                }
                 self.send_mpv(MpvCmd::SetPaused(currently_playing)).await?;
             }
             TransportAction::Next => {
@@ -870,6 +911,7 @@ impl EngineController {
             seek_secs: 0.0,
         })
         .await?;
+        self.playback.write().await.mpv_loaded = true;
 
         // Pre-warm next track's stream URL in background for instant track transitions.
         if let Some(nvid) = next_vid {
@@ -957,6 +999,7 @@ impl EngineController {
                     self.streams.invalidate(&vid).await;
                 }
                 let mut pb = self.playback.write().await;
+                pb.mpv_loaded = false;
                 pb.playing = false;
                 pb.buffering = false;
                 drop(pb);
