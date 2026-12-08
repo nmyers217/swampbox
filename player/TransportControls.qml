@@ -153,13 +153,13 @@ Column {
           circular: true
           solid: true
           tooltip: root.playing ? "Pause" : "Play"
-          onClicked: if (root.svc) root.svc.transport("toggle")
+          onClicked: if (root.svc) root.svc.transport(root.playing ? "pause" : "play")
         }
 
         UI.LoadingRing {
           anchors.fill: parent
           anchors.margins: -3
-          visible: root.buffering
+          visible: root.buffering || (!!root.svc && root.svc.engineStarting)
           thickness: 2
           color: SwampTheme.Palette.accent
         }

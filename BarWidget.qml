@@ -208,7 +208,7 @@ BarWidget {
       Repeater {
         model: [
           { action: "previous", glyph: "previous", size: 12 },
-          { action: "toggle", glyph: root.playing ? "pause" : "play", size: 13 },
+          { action: root.playing ? "pause" : "play", glyph: root.playing ? "pause" : "play", size: 13 },
           { action: "next", glyph: "next", size: 12 }
         ]
         delegate: Item {

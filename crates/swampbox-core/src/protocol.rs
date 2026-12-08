@@ -168,7 +168,7 @@ impl Command {
                 Ok(page(
                     "transport",
                     serde_json::json!({ "action": action }),
-                    5,
+                    15,
                     true,
                 ))
             }

@@ -117,6 +117,83 @@ pub struct BroadcastMsg {
     pub data: Value,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ResumeTrack {
+    video_id: String,
+    playlist_id: Option<String>,
+    params: Option<String>,
+    position: f64,
+}
+
+impl ResumeTrack {
+    fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("videoId".into(), json!(self.video_id));
+        if let Some(ref pid) = self.playlist_id
+            && !pid.is_empty()
+        {
+            obj.insert("playlistId".into(), json!(pid));
+        }
+        if let Some(ref params) = self.params
+            && !params.is_empty()
+        {
+            obj.insert("params".into(), json!(params));
+        }
+        if self.position.is_finite() && self.position > 0.0 {
+            obj.insert("position".into(), json!(self.position));
+        }
+        Value::Object(obj)
+    }
+}
+
+fn extract_resume_track(player_state: &Value, queue_state: &Value) -> Option<ResumeTrack> {
+    let video_id = player_state
+        .get("videoId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let position = player_state
+        .get("position")
+        .and_then(Value::as_f64)
+        .filter(|p| p.is_finite() && *p >= 0.0)
+        .unwrap_or(0.0);
+
+    let mut playlist_id = None;
+    let mut params = None;
+    if let Some(items) = queue_state.get("items").and_then(Value::as_array) {
+        let idx_item = queue_state
+            .get("index")
+            .and_then(Value::as_i64)
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| items.get(i))
+            .filter(|it| it.get("videoId").and_then(Value::as_str) == Some(video_id.as_str()));
+        let matched = idx_item.or_else(|| {
+            items
+                .iter()
+                .find(|it| it.get("videoId").and_then(Value::as_str) == Some(video_id.as_str()))
+        });
+        if let Some(item) = matched {
+            playlist_id = item
+                .get("playlistId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            params = item
+                .get("params")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+        }
+    }
+
+    Some(ResumeTrack {
+        video_id,
+        playlist_id,
+        params,
+        position,
+    })
+}
+
 #[derive(Debug)]
 struct EngineRuntime {
     child: Option<Child>,
@@ -137,6 +214,7 @@ struct EngineRuntime {
     player_state: Value,
     account_state: AccountSnapshot,
     queue_state: Value,
+    resume_track: Option<ResumeTrack>,
     eq_config: EqConfig,
     start_config: StartConfig,
     agent_ready: bool,
@@ -164,6 +242,7 @@ impl Default for EngineRuntime {
             player_state: Value::Null,
             account_state: AccountSnapshot::default(),
             queue_state: Value::Null,
+            resume_track: None,
             eq_config: EqConfig::default(),
             start_config: StartConfig::default(),
             agent_ready: false,
@@ -272,20 +351,54 @@ impl EngineController {
         brave_ad_block: Option<bool>,
     ) -> Result<EngineSnapshot> {
         {
-            let rt = self.rt.lock().await;
-            if rt.child.is_some()
-                && matches!(
-                    rt.status,
-                    EngineStatus::Starting
-                        | EngineStatus::Ready
-                        | EngineStatus::Signin
-                        | EngineStatus::Consent
-                )
-            {
+            let mut rt = self.rt.lock().await;
+            if matches!(
+                rt.status,
+                EngineStatus::Starting
+                    | EngineStatus::Ready
+                    | EngineStatus::Signin
+                    | EngineStatus::Consent
+            ) {
                 return Ok(self.describe_engine_locked(&rt));
             }
+            // Reserve Starting before dropping the lock so concurrent wake callers
+            // (e.g. wakeIfStopped + transport) never spawn duplicate Chromium instances.
+            rt.status = EngineStatus::Starting;
+            rt.error.clear();
+            rt.agent_ready = false;
         }
+        self.broadcast_engine().await;
 
+        match self.start_inner(browser_override, brave_ad_block).await {
+            Ok(snap) => Ok(snap),
+            Err(err) => {
+                let mut child_opt = {
+                    let mut rt = self.rt.lock().await;
+                    rt.status = EngineStatus::Error;
+                    rt.error = err.message();
+                    rt.pid = 0;
+                    rt.cdp = None;
+                    rt.session_id = None;
+                    rt.target_id = None;
+                    rt.agent_ready = false;
+                    rt.child.take()
+                };
+                if let Some(ref mut child) = child_opt {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                self.ready_notify.notify_waiters();
+                self.broadcast_engine().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn start_inner(
+        &self,
+        browser_override: Option<String>,
+        brave_ad_block: Option<bool>,
+    ) -> Result<EngineSnapshot> {
         self.paths.ensure_dirs()?;
         if let Err(e) = self.paths.maybe_migrate_legacy_profile() {
             warn!("legacy profile migration skipped: {e}");
@@ -351,6 +464,9 @@ impl EngineController {
     pub async fn stop(&self) -> Result<()> {
         let mut child_opt = {
             let mut rt = self.rt.lock().await;
+            if let Some(track) = extract_resume_track(&rt.player_state, &rt.queue_state) {
+                rt.resume_track = Some(track);
+            }
             rt.cdp = None;
             rt.session_id = None;
             rt.target_id = None;
@@ -408,6 +524,12 @@ impl EngineController {
 
     pub async fn erase_profile(&self) -> Result<()> {
         self.stop().await?;
+        {
+            let mut rt = self.rt.lock().await;
+            rt.resume_track = None;
+            rt.player_state = Value::Null;
+            rt.queue_state = Value::Null;
+        }
         if self.paths.profile_dir.exists() {
             tokio::fs::remove_dir_all(&self.paths.profile_dir).await?;
         }
@@ -526,7 +648,7 @@ impl EngineController {
             if rt.agent_ready && rt.status == EngineStatus::Ready {
                 return Ok(());
             }
-            rt.child.is_none() || matches!(rt.status, EngineStatus::Stopped | EngineStatus::Error)
+            matches!(rt.status, EngineStatus::Stopped | EngineStatus::Error)
         };
 
         if needs_start {
@@ -582,20 +704,57 @@ impl EngineController {
             self.rt.lock().await.eq_config = eq;
         }
 
-        // Background metadata/EQ syncs should not wake a sleeping engine.
+        let was_not_ready = {
+            let rt = self.rt.lock().await;
+            !(rt.agent_ready && rt.status == EngineStatus::Ready)
+        };
+
+        // Background metadata/EQ syncs and pause requests should not wake a sleeping engine.
         if matches!(op, "eq.set" | "account.info") {
-            let ready = self.rt.lock().await.agent_ready;
-            if !ready {
+            if was_not_ready {
                 return Ok(json!({ "deferred": true }));
             }
+        } else if op == "transport"
+            && args.get("action").and_then(Value::as_str) == Some("pause")
+            && was_not_ready
+        {
+            return Ok(json!({ "done": true }));
         } else {
             self.ensure_ready().await?;
         }
 
-        self.rt.lock().await.last_activity = Instant::now();
+        let effective_args = {
+            let mut rt = self.rt.lock().await;
+            rt.last_activity = Instant::now();
+            if op == "transport" {
+                let mut patched = args.clone();
+                if let Some(obj) = patched.as_object_mut() {
+                    // Nothing can be playing while Chromium is stopped or still booting,
+                    // so a wake-time toggle always intends to resume playback (and stays
+                    // idempotent if clicked twice while waking).
+                    if was_not_ready && obj.get("action").and_then(Value::as_str) == Some("toggle")
+                    {
+                        obj.insert("action".into(), json!("play"));
+                    }
+                    let recently_launched = rt
+                        .launched_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(12));
+                    if was_not_ready || recently_launched {
+                        obj.insert("coldWake".into(), json!(true));
+                    }
+                    if let Some(ref track) = rt.resume_track {
+                        obj.insert("resume".into(), track.to_json());
+                    }
+                }
+                patched
+            } else {
+                args.clone()
+            }
+        };
+
         let (cdp, sid) = self.require_session().await?;
         let op_json = serde_json::to_string(op)?;
-        let args_json = serde_json::to_string(args)?;
+        let args_json = serde_json::to_string(&effective_args)?;
         let expr = format!(
             "(async () => {{ \
                if (!window.__swampboxAgent || typeof window.__swampboxAgent.call !== 'function') {{ \
@@ -945,38 +1104,65 @@ impl EngineController {
                         data: acc_val.clone(),
                     });
                 }
-                // Re-apply EQ & startup settings after page agent boots.
+                // Re-apply EQ & startup settings after page agent boots without blocking
+                // the CDP event pump.
                 let (eq, start_cfg) = {
                     let rt = self.rt.lock().await;
                     (rt.eq_config.clone(), rt.start_config.clone())
                 };
-                if (eq.enabled || eq.loudness)
-                    && let Ok(args) = serde_json::to_value(&eq)
-                {
-                    let _ = self.page_call("eq.set", &args, 5, None).await;
-                }
-                if let Some(vol) = start_cfg.start_volume.as_percent() {
-                    let _ = self
-                        .page_call("volume", &json!({ "level": vol }), 5, None)
-                        .await;
+                if eq.enabled || eq.loudness || start_cfg.start_volume.as_percent().is_some() {
+                    let ctrl = self.clone();
+                    tokio::spawn(async move {
+                        if (eq.enabled || eq.loudness)
+                            && let Ok(args) = serde_json::to_value(&eq)
+                        {
+                            let _ = ctrl.page_call("eq.set", &args, 5, None).await;
+                        }
+                        if let Some(vol) = start_cfg.start_volume.as_percent() {
+                            let _ = ctrl
+                                .page_call("volume", &json!({ "level": vol }), 5, None)
+                                .await;
+                        }
+                    });
                 }
             }
             "player" => {
-                {
+                let suppressed = {
                     let mut rt = self.rt.lock().await;
-                    if data
+                    let vid = data.get("videoId").and_then(Value::as_str).unwrap_or("");
+                    let playing = data
                         .get("playing")
                         .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        rt.last_activity = Instant::now();
+                        .unwrap_or(false);
+                    let boot_grace = rt
+                        .launched_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+
+                    // During the first few seconds after waking Chromium, YouTube Music
+                    // emits an empty idle snapshot before hydrating its persistent queue.
+                    // Keep the preserved pre-sleep track visible until hydration completes.
+                    if vid.is_empty() && boot_grace && rt.resume_track.is_some() {
+                        true
+                    } else {
+                        if playing {
+                            rt.last_activity = Instant::now();
+                            rt.resume_track = None;
+                        } else if !boot_grace
+                            || (!vid.is_empty()
+                                && rt.resume_track.as_ref().is_some_and(|t| t.video_id != vid))
+                        {
+                            rt.resume_track = None;
+                        }
+                        rt.player_state = data.clone();
+                        false
                     }
-                    rt.player_state = data.clone();
+                };
+                if !suppressed {
+                    let _ = self.events_tx.send(BroadcastMsg {
+                        event: "player".into(),
+                        data,
+                    });
                 }
-                let _ = self.events_tx.send(BroadcastMsg {
-                    event: "player".into(),
-                    data,
-                });
             }
             "account" => {
                 if let Ok(acc) = serde_json::from_value::<AccountSnapshot>(data.clone()) {
@@ -988,11 +1174,33 @@ impl EngineController {
                 });
             }
             "queue" => {
-                self.rt.lock().await.queue_state = data.clone();
-                let _ = self.events_tx.send(BroadcastMsg {
-                    event: "queue".into(),
-                    data,
-                });
+                let suppressed = {
+                    let mut rt = self.rt.lock().await;
+                    let incoming_empty = data
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty);
+                    let had_items = rt
+                        .queue_state
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    let boot_grace = rt
+                        .launched_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+                    if incoming_empty && had_items && boot_grace && rt.resume_track.is_some() {
+                        true
+                    } else {
+                        rt.queue_state = data.clone();
+                        false
+                    }
+                };
+                if !suppressed {
+                    let _ = self.events_tx.send(BroadcastMsg {
+                        event: "queue".into(),
+                        data,
+                    });
+                }
             }
             "consent" => {
                 self.rt.lock().await.status = EngineStatus::Consent;
@@ -1202,5 +1410,39 @@ mod tests {
             assert!(!trimmed.starts_with("import "), "import leak: {line}");
             assert!(!trimmed.starts_with("export "), "export leak: {line}");
         }
+    }
+
+    #[test]
+    fn extract_resume_track_captures_video_playlist_params_and_position() {
+        let player = json!({
+            "videoId": "KzJ9y66lPKE",
+            "position": 42.5,
+            "state": "paused",
+            "playing": false
+        });
+        let queue = json!({
+            "index": 1,
+            "items": [
+                { "videoId": "other123456", "playlistId": "PL0" },
+                { "videoId": "KzJ9y66lPKE", "playlistId": "LM", "params": "wAEB" }
+            ]
+        });
+
+        let track = extract_resume_track(&player, &queue).expect("should extract track");
+        assert_eq!(track.video_id, "KzJ9y66lPKE");
+        assert_eq!(track.playlist_id.as_deref(), Some("LM"));
+        assert_eq!(track.params.as_deref(), Some("wAEB"));
+        assert_eq!(track.position, 42.5);
+        assert_eq!(
+            track.to_json(),
+            json!({
+                "videoId": "KzJ9y66lPKE",
+                "playlistId": "LM",
+                "params": "wAEB",
+                "position": 42.5
+            })
+        );
+
+        assert!(extract_resume_track(&json!({ "videoId": "" }), &queue).is_none());
     }
 }

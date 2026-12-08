@@ -115,7 +115,14 @@ export function createEqController(win = typeof window !== "undefined" ? window 
       node.gain.value = Number(normalized.bands[idx]) || 0;
     });
     wireOutput(normalized.loudness);
+    resume();
     return true;
+  }
+
+  function resume() {
+    if (graph?.ctx?.state === "suspended" && typeof graph.ctx.resume === "function") {
+      graph.ctx.resume().catch(() => {});
+    }
   }
 
   function attachVideo(el) {
@@ -124,5 +131,5 @@ export function createEqController(win = typeof window !== "undefined" ? window 
     else if (graph) ensureElement(el);
   }
 
-  return { apply, attachVideo, hasGraph: () => Boolean(graph) };
+  return { apply, attachVideo, resume, hasGraph: () => Boolean(graph) };
 }

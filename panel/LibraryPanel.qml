@@ -358,7 +358,7 @@ UI.GlassPopup {
               glyphSize: 15
               circular: true
               solid: true
-              onClicked: if (root.svc) root.svc.transport("toggle")
+              onClicked: if (root.svc) root.svc.transport(root.svc.playing ? "pause" : "play")
             }
             UI.HitButton {
               glyph: "next"

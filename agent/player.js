@@ -485,28 +485,201 @@ export function createPlayerRuntime({ version, emit, eq, onSchedule }) {
     }
   }
 
+  function isPlayerPlaying(p = player(), v = video()) {
+    const st = p?.getPlayerState?.();
+    return st === 1 || Boolean(v && !v.paused && !v.ended && v.readyState > 0);
+  }
+
+  function isPlayerBuffering(p = player()) {
+    return p?.getPlayerState?.() === 3;
+  }
+
+  function clickPlayerBarPlay() {
+    const bar = document.querySelector("ytmusic-player-bar");
+    if (!bar) return false;
+    const btn =
+      bar.querySelector("#play-pause-button button") ||
+      bar.querySelector("#play-pause-button") ||
+      bar.querySelector(".play-pause-button");
+    if (!btn || typeof btn.click !== "function") return false;
+    const label = String(
+      btn.getAttribute?.("aria-label") || btn.getAttribute?.("title") || "",
+    ).toLowerCase();
+    // Never click if the button is already showing Pause.
+    if (label.includes("pause")) return false;
+    btn.click();
+    return true;
+  }
+
+  async function waitForHydration(waitMs) {
+    const deadline = Date.now() + waitMs;
+    let queueReadyAt = 0;
+    while (Date.now() < deadline) {
+      if (playingId()) return true;
+      const hasQueue = (appState()?.queue?.items?.length ?? 0) > 0;
+      if (hasQueue) {
+        if (!queueReadyAt) queueReadyAt = Date.now();
+        // Give #movie_player a short grace window to cue after queue.store hydrates.
+        if (Date.now() - queueReadyAt >= 600) return true;
+      }
+      await sleep(100);
+    }
+    return Boolean(playingId() || (appState()?.queue?.items?.length ?? 0) > 0);
+  }
+
+  async function waitUntilPlaying(waitMs, allowBufferingExtendMs = 2000) {
+    let deadline = Date.now() + waitMs;
+    let extendedForBuffering = false;
+    while (Date.now() < deadline) {
+      if (isPlayerPlaying()) return true;
+      if (isPlayerBuffering() && !extendedForBuffering) {
+        extendedForBuffering = true;
+        deadline = Math.max(deadline, Date.now() + allowBufferingExtendMs);
+      }
+      await sleep(100);
+    }
+    return isPlayerPlaying() || isPlayerBuffering();
+  }
+
+  function kickPlay(p, { useBarButton = false } = {}) {
+    eq.resume?.();
+    if (useBarButton && clickPlayerBarPlay()) return;
+    if (typeof p?.playVideo === "function") p.playVideo();
+    const v = video();
+    if (v && v.paused && v.readyState >= 2 && typeof v.play === "function") {
+      v.play().catch(() => {});
+    }
+  }
+
+  function maybeRestorePosition(resume) {
+    const pos = Number(resume?.position) || 0;
+    if (!resume?.videoId || pos <= 2) return;
+    if (playingId() !== resume.videoId) return;
+    const p = player();
+    if (!p || typeof p.seekTo !== "function") return;
+    const cur = Number(p.getCurrentTime?.()) || 0;
+    const dur = Number(p.getDuration?.()) || 0;
+    if (cur < 2 && (dur === 0 || pos < dur - 2)) {
+      p.seekTo(pos, true);
+    }
+  }
+
+  async function resumeOrPlay(args) {
+    const p = needPlayer();
+    const v = video();
+    if (isPlayerPlaying(p, v)) {
+      eq.resume?.();
+      return;
+    }
+
+    const ytState = p.getPlayerState();
+    const cold =
+      Boolean(args.coldWake) ||
+      Boolean(args.resume) ||
+      !playingId() ||
+      ytState === -1 ||
+      ytState === 5;
+
+    // Fast path: already-running player paused normally with a loaded video.
+    if (!cold) {
+      eq.resume?.();
+      p.playVideo();
+      return;
+    }
+
+    // 1) Wait for YouTube Music to finish hydrating its persistent queue & #movie_player.
+    if (!playingId()) {
+      await waitForHydration(3500);
+    }
+
+    // 2) If #movie_player has a video loaded, start playback and verify it actually takes.
+    if (playingId()) {
+      kickPlay(p, { useBarButton: false });
+      if (await waitUntilPlaying(1200)) return;
+
+      // YouTube Music can ignore or re-cue the first playVideo() during cold boot.
+      if (!isPlayerPlaying() && !isPlayerBuffering()) {
+        kickPlay(p, { useBarButton: true });
+        if (await waitUntilPlaying(1500)) return;
+      }
+      if (!isPlayerPlaying() && !isPlayerBuffering()) {
+        kickPlay(p, { useBarButton: false });
+        if (await waitUntilPlaying(1500)) return;
+      }
+    }
+
+    // 3) If queue hydrated into store without loading #movie_player, trigger player-bar
+    //    Play or select the current queue entry directly.
+    if (!isPlayerPlaying() && !isPlayerBuffering()) {
+      const q = appState()?.queue;
+      const items = q?.items ?? [];
+      if (items.length > 0) {
+        if (!playingId()) {
+          clickPlayerBarPlay();
+          if (await waitUntilPlaying(1500)) return;
+        }
+        if (!isPlayerPlaying() && !isPlayerBuffering()) {
+          const idx =
+            q.selectedItemIndex >= 0 && q.selectedItemIndex < items.length
+              ? q.selectedItemIndex
+              : 0;
+          const entry = items[idx];
+          if (entry && typeof app()?.queue?.selectQueueItem === "function") {
+            app().queue.selectQueueItem(entry);
+            await waitUntilPlaying(2000);
+            if (!isPlayerPlaying() && !isPlayerBuffering() && playingId()) {
+              kickPlay(p, { useBarButton: false });
+              await waitUntilPlaying(1500);
+            }
+            if (isPlayerPlaying() || isPlayerBuffering()) {
+              maybeRestorePosition(args.resume);
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    // 4) Final fallback: replay the pre-sleep track from daemon's resume hint.
+    if (!isPlayerPlaying() && !isPlayerBuffering() && args.resume?.videoId) {
+      await play({
+        videoId: args.resume.videoId,
+        playlistId: args.resume.playlistId || undefined,
+        params: args.resume.params || undefined,
+      });
+      await waitUntilPlaying(2000);
+      if (!isPlayerPlaying() && !isPlayerBuffering() && playingId()) {
+        kickPlay(p, { useBarButton: false });
+        await waitUntilPlaying(1500);
+      }
+      maybeRestorePosition(args.resume);
+    }
+  }
+
   const ops = {
     ping: () => ({ version, host: location.hostname }),
     state: () => ({ player: snapshot(), account: accountSnapshot(), queueVersion }),
 
-    transport(args) {
+    async transport(args) {
       const p = needPlayer();
       const v = video();
       switch (args.action) {
         case "play":
-          p.playVideo();
+          await resumeOrPlay(args);
           break;
         case "pause":
           p.pauseVideo();
           break;
         case "toggle":
-          if (p.getPlayerState() === 1 || (v && !v.paused)) p.pauseVideo();
-          else p.playVideo();
+          if (isPlayerPlaying(p, v)) p.pauseVideo();
+          else await resumeOrPlay(args);
           break;
         case "next":
+          if (!playingId()) await waitForHydration(3500);
           p.nextVideo();
           break;
         case "previous":
+          if (!playingId()) await waitForHydration(3500);
           if ((Number(p.getCurrentTime()) || 0) > 5) p.seekTo(0, true);
           else p.previousVideo();
           break;
