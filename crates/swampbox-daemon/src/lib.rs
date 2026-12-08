@@ -7,8 +7,8 @@ pub mod engine;
 pub mod hypr;
 pub mod innertube;
 pub mod mpris;
-pub mod mpv;
 pub mod parse;
+pub mod player;
 pub mod server;
 pub mod stream;
 

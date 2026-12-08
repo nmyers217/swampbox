@@ -1,0 +1,1464 @@
+#![allow(unsafe_code)]
+
+use std::cell::UnsafeCell;
+use std::ffi::{c_float, c_int, c_uchar, c_void};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT};
+use swampbox_core::error::{ErrorCode, Result, SwampboxError};
+use swampbox_core::model::EqConfig;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, Decoder, DecoderOptions};
+use symphonia::core::errors::Error as SymphError;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+use tokio::runtime::Handle as TokioHandle;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+const EQ_FREQS: [f64; 10] = [
+    32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+/// Power-of-two ring capacity in f32 samples (32,768 stereo frames ≈ 682 ms @ 48 kHz = 256 KB).
+const RING_CAP: usize = 65_536;
+const RING_MASK: usize = RING_CAP - 1;
+
+/// HTTP range chunk size (256 KB keeps memory flat and streams smoothly from googlevideo).
+const HTTP_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// Maximum Opus frame size (120 ms @ 48 kHz).
+const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
+
+// ---------------------------------------------------------------------------
+// PipeWire C shim FFI (compiled from src/pw_shim.c)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct SwampboxPw {
+    _private: [u8; 0],
+}
+
+type FillCb = unsafe extern "C" fn(userdata: *mut c_void, out: *mut c_float, frames: u32);
+
+unsafe extern "C" {
+    fn swampbox_pw_open(
+        sample_rate: u32,
+        channels: u32,
+        fill_cb: FillCb,
+        userdata: *mut c_void,
+    ) -> *mut SwampboxPw;
+    fn swampbox_pw_set_active(pw: *mut SwampboxPw, active: c_int);
+    fn swampbox_pw_close(pw: *mut SwampboxPw);
+}
+
+// ---------------------------------------------------------------------------
+// libopus FFI (only 3 functions, opaque pointer)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct OpusDecoderRaw {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn opus_decoder_create(fs: c_int, channels: c_int, error: *mut c_int) -> *mut OpusDecoderRaw;
+    fn opus_decode_float(
+        st: *mut OpusDecoderRaw,
+        data: *const c_uchar,
+        len: c_int,
+        pcm: *mut c_float,
+        frame_size: c_int,
+        decode_fec: c_int,
+    ) -> c_int;
+    fn opus_decoder_destroy(st: *mut OpusDecoderRaw);
+}
+
+struct OpusDec {
+    raw: *mut OpusDecoderRaw,
+    pcm: Vec<f32>,
+}
+
+impl OpusDec {
+    fn new() -> Result<Self> {
+        let mut err: c_int = 0;
+        let raw = unsafe { opus_decoder_create(48_000, 2, &raw mut err) };
+        if raw.is_null() || err != 0 {
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("opus_decoder_create failed: {err}"),
+            ));
+        }
+        Ok(Self {
+            raw,
+            pcm: vec![0.0f32; OPUS_MAX_FRAME_SAMPLES * 2],
+        })
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> Result<&[f32]> {
+        let Ok(pkt_len) = c_int::try_from(packet.len()) else {
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                "opus packet too large",
+            ));
+        };
+        let frames = unsafe {
+            opus_decode_float(
+                self.raw,
+                packet.as_ptr(),
+                pkt_len,
+                self.pcm.as_mut_ptr(),
+                c_int::try_from(OPUS_MAX_FRAME_SAMPLES).unwrap_or(5760),
+                0,
+            )
+        };
+        if frames < 0 {
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("opus_decode_float error: {frames}"),
+            ));
+        }
+        Ok(&self.pcm[..frames as usize * 2])
+    }
+}
+
+impl Drop for OpusDec {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { opus_decoder_destroy(self.raw) };
+        }
+    }
+}
+
+#[cfg(target_env = "gnu")]
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> c_int;
+}
+
+#[inline]
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Command / Event API (drop-in replacement for MpvPlayer)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum PlayerCmd {
+    LoadUrl {
+        url: String,
+        user_agent: String,
+        start_paused: bool,
+        seek_secs: f64,
+    },
+    SetPaused(bool),
+    Seek(f64),
+    SetVolume(u8),
+    SetMuted(bool),
+    SetEq(EqConfig),
+    Stop,
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum PlayerEvent {
+    State {
+        playing: bool,
+        buffering: bool,
+        position: f64,
+        duration: f64,
+    },
+    Ended,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioPlayer {
+    cmd_tx: std_mpsc::Sender<PlayerCmd>,
+    cancel_io: Arc<AtomicBool>,
+}
+
+impl AudioPlayer {
+    pub fn spawn() -> Result<(Self, mpsc::UnboundedReceiver<PlayerEvent>)> {
+        let rt_handle = TokioHandle::current();
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<PlayerCmd>();
+        let (evt_tx, evt_rx) = mpsc::unbounded_channel::<PlayerEvent>();
+        let cancel_io = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel_io);
+
+        thread::Builder::new()
+            .name("swampbox-audio".to_string())
+            .spawn(move || run_player_thread(&cmd_rx, &evt_tx, &rt_handle, &cancel_clone))
+            .map_err(|e| {
+                SwampboxError::new(ErrorCode::AudioFailed, format!("audio thread: {e}"))
+            })?;
+
+        info!("native Rust audio player spawned (symphonia + libopus + PipeWire)");
+
+        Ok((Self { cmd_tx, cancel_io }, evt_rx))
+    }
+
+    pub fn send(&self, cmd: PlayerCmd) -> Result<()> {
+        if matches!(
+            cmd,
+            PlayerCmd::LoadUrl { .. } | PlayerCmd::Stop | PlayerCmd::Shutdown
+        ) {
+            self.cancel_io.store(true, Ordering::Release);
+        }
+        self.cmd_tx.send(cmd).map_err(|_| {
+            SwampboxError::new(ErrorCode::AudioFailed, "audio player thread is not running")
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free SPSC Ring Buffer
+// ---------------------------------------------------------------------------
+
+struct SpscRing {
+    buf: Box<[UnsafeCell<f32>; RING_CAP]>,
+    read_pos: AtomicUsize,
+    write_pos: AtomicUsize,
+}
+
+unsafe impl Sync for SpscRing {}
+unsafe impl Send for SpscRing {}
+
+impl SpscRing {
+    fn new() -> Self {
+        let vec: Vec<UnsafeCell<f32>> = (0..RING_CAP).map(|_| UnsafeCell::new(0.0)).collect();
+        let boxed: Box<[UnsafeCell<f32>; RING_CAP]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self {
+            buf: boxed,
+            read_pos: AtomicUsize::new(0),
+            write_pos: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn available_read(&self) -> usize {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.read_pos.load(Ordering::Relaxed);
+        w.wrapping_sub(r)
+    }
+
+    #[inline]
+    fn available_write(&self) -> usize {
+        RING_CAP.saturating_sub(self.available_read())
+    }
+
+    fn push(&self, samples: &[f32]) -> usize {
+        let avail = self.available_write();
+        let n = samples.len().min(avail);
+        if n == 0 {
+            return 0;
+        }
+        let w = self.write_pos.load(Ordering::Relaxed);
+        for (i, &s) in samples[..n].iter().enumerate() {
+            let idx = w.wrapping_add(i) & RING_MASK;
+            unsafe {
+                *self.buf[idx].get() = s;
+            }
+        }
+        self.write_pos.store(w.wrapping_add(n), Ordering::Release);
+        n
+    }
+
+    fn pop(&self, dst: &mut [f32]) -> usize {
+        let avail = self.available_read();
+        let n = dst.len().min(avail);
+        if n == 0 {
+            return 0;
+        }
+        let r = self.read_pos.load(Ordering::Relaxed);
+        for (i, slot) in dst[..n].iter_mut().enumerate() {
+            let idx = r.wrapping_add(i) & RING_MASK;
+            *slot = unsafe { *self.buf[idx].get() };
+        }
+        self.read_pos.store(r.wrapping_add(n), Ordering::Release);
+        n
+    }
+
+    /// Only call when PipeWire stream is inactive / stopped.
+    fn clear_when_stopped(&self) {
+        let w = self.write_pos.load(Ordering::Relaxed);
+        self.read_pos.store(w, Ordering::Release);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust 10-Band Biquad EQ + Loudness + Volume DSP
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl Default for BiquadCoeffs {
+    fn default() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+}
+
+impl BiquadCoeffs {
+    fn lowshelf(freq: f64, sample_rate: f64, gain_db: f64) -> Self {
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * 2.0_f64.sqrt(); // S = 1.0
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+
+        Self {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (a1 / a0) as f32,
+            a2: (a2 / a0) as f32,
+        }
+    }
+
+    fn highshelf(freq: f64, sample_rate: f64, gain_db: f64) -> Self {
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * 2.0_f64.sqrt(); // S = 1.0
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+
+        Self {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (a1 / a0) as f32,
+            a2: (a2 / a0) as f32,
+        }
+    }
+
+    fn peaking(freq: f64, sample_rate: f64, gain_db: f64, q: f64) -> Self {
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+
+        Self {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (a1 / a0) as f32,
+            a2: (a2 / a0) as f32,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BiquadState {
+    z1_l: f32,
+    z2_l: f32,
+    z1_r: f32,
+    z2_r: f32,
+}
+
+impl BiquadState {
+    #[inline]
+    fn process(&mut self, c: &BiquadCoeffs, l: f32, r: f32) -> (f32, f32) {
+        let yl = c.b0 * l + self.z1_l;
+        self.z1_l = c.b1 * l - c.a1 * yl + self.z2_l;
+        self.z2_l = c.b2 * l - c.a2 * yl;
+
+        let yr = c.b0 * r + self.z1_r;
+        self.z1_r = c.b1 * r - c.a1 * yr + self.z2_r;
+        self.z2_r = c.b2 * r - c.a2 * yr;
+
+        (yl, yr)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DspParams {
+    eq_enabled: bool,
+    preamp_gain: f32,
+    bands: [BiquadCoeffs; 10],
+    band_active: [bool; 10],
+    loudness: bool,
+    target_gain: f32,
+}
+
+impl Default for DspParams {
+    fn default() -> Self {
+        Self {
+            eq_enabled: false,
+            preamp_gain: 1.0,
+            bands: [BiquadCoeffs::default(); 10],
+            band_active: [false; 10],
+            loudness: false,
+            target_gain: 1.0,
+        }
+    }
+}
+
+impl DspParams {
+    fn build(eq: &EqConfig, volume: u8, muted: bool, sample_rate: u32) -> Self {
+        let sr = f64::from(sample_rate.max(8000));
+        let mut bands = [BiquadCoeffs::default(); 10];
+        let mut band_active = [false; 10];
+
+        if eq.enabled {
+            for (i, &freq) in EQ_FREQS.iter().enumerate() {
+                let g = eq.bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0);
+                if g.abs() >= 0.05 && freq < sr * 0.48 {
+                    bands[i] = match i {
+                        0 => BiquadCoeffs::lowshelf(freq, sr, g),
+                        9 => BiquadCoeffs::highshelf(freq, sr, g),
+                        _ => BiquadCoeffs::peaking(freq, sr, g, 1.0),
+                    };
+                    band_active[i] = true;
+                }
+            }
+        }
+
+        let preamp_gain = if eq.enabled && eq.preamp.abs() >= 0.05 {
+            10.0_f64.powf(eq.preamp.clamp(-12.0, 12.0) / 20.0) as f32
+        } else {
+            1.0
+        };
+
+        let target_gain = if muted {
+            0.0
+        } else {
+            let v = f32::from(volume.min(100)) / 100.0;
+            v * v
+        };
+
+        Self {
+            eq_enabled: eq.enabled,
+            preamp_gain,
+            bands,
+            band_active,
+            loudness: eq.enabled && eq.loudness,
+            target_gain,
+        }
+    }
+}
+
+struct RtDsp {
+    params: DspParams,
+    seen_version: u64,
+    states: [BiquadState; 10],
+    cur_gain: f32,
+    rms_sq: f32,
+    loudness_gain: f32,
+}
+
+impl RtDsp {
+    fn new(params: DspParams, version: u64) -> Self {
+        Self {
+            cur_gain: params.target_gain,
+            params,
+            seen_version: version,
+            states: [BiquadState::default(); 10],
+            rms_sq: 0.04,
+            loudness_gain: 1.0,
+        }
+    }
+
+    fn process_interleaved(&mut self, buf: &mut [f32]) {
+        let p = self.params;
+        for frame in buf.as_chunks_mut::<2>().0 {
+            let mut l = frame[0];
+            let mut r = frame[1];
+
+            if p.eq_enabled {
+                l *= p.preamp_gain;
+                r *= p.preamp_gain;
+                for i in 0..10 {
+                    if p.band_active[i] {
+                        let (nl, nr) = self.states[i].process(&p.bands[i], l, r);
+                        l = nl;
+                        r = nr;
+                    }
+                }
+            }
+
+            if p.loudness {
+                let energy = f32::midpoint(l * l, r * r);
+                self.rms_sq += (energy - self.rms_sq) * 0.0001;
+                let rms = self.rms_sq.sqrt().max(0.015);
+                let desired = (0.18 / rms).clamp(0.4, 2.8);
+                self.loudness_gain += (desired - self.loudness_gain) * 0.00005;
+                l *= self.loudness_gain;
+                r *= self.loudness_gain;
+            }
+
+            // Smooth volume / mute gain ramp
+            self.cur_gain += (p.target_gain - self.cur_gain) * 0.002;
+            l *= self.cur_gain;
+            r *= self.cur_gain;
+
+            // Soft-clip safety ceiling
+            frame[0] = soft_clip(l);
+            frame[1] = soft_clip(r);
+        }
+    }
+}
+
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    if x > 0.85 {
+        0.85 + 0.14 * ((x - 0.85) / 0.14).tanh()
+    } else if x < -0.85 {
+        -0.85 + 0.14 * ((x + 0.85) / 0.14).tanh()
+    } else {
+        x
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PipeWire Output Wrapper
+// ---------------------------------------------------------------------------
+
+struct SharedAudio {
+    ring: SpscRing,
+    dsp_params: Mutex<DspParams>,
+    dsp_version: AtomicU64,
+    played_frames: AtomicU64,
+    paused: AtomicBool,
+    rt_dsp: UnsafeCell<RtDsp>,
+}
+
+unsafe impl Sync for SharedAudio {}
+unsafe impl Send for SharedAudio {}
+
+unsafe extern "C" fn pw_fill_callback(userdata: *mut c_void, out: *mut c_float, frames: u32) {
+    let shared = unsafe { &*(userdata as *const SharedAudio) };
+    let sample_count = frames as usize * 2;
+    let slice = unsafe { std::slice::from_raw_parts_mut(out, sample_count) };
+
+    if shared.paused.load(Ordering::Acquire) {
+        slice.fill(0.0);
+        return;
+    }
+
+    let popped = shared.ring.pop(slice);
+    if popped < sample_count {
+        slice[popped..].fill(0.0);
+    }
+
+    let rt = unsafe { &mut *shared.rt_dsp.get() };
+    let ver = shared.dsp_version.load(Ordering::Acquire);
+    if ver != rt.seen_version
+        && let Ok(guard) = shared.dsp_params.try_lock()
+    {
+        rt.params = *guard;
+        rt.seen_version = ver;
+    }
+
+    if popped > 0 {
+        rt.process_interleaved(&mut slice[..popped]);
+        shared
+            .played_frames
+            .fetch_add((popped / 2) as u64, Ordering::Relaxed);
+    }
+}
+
+struct PipeWireOut {
+    raw: *mut SwampboxPw,
+    shared: Box<SharedAudio>,
+    sample_rate: u32,
+}
+
+impl PipeWireOut {
+    fn open(sample_rate: u32, initial_params: DspParams, paused: bool) -> Result<Self> {
+        let mut shared = Box::new(SharedAudio {
+            ring: SpscRing::new(),
+            dsp_params: Mutex::new(initial_params),
+            dsp_version: AtomicU64::new(1),
+            played_frames: AtomicU64::new(0),
+            paused: AtomicBool::new(paused),
+            rt_dsp: UnsafeCell::new(RtDsp::new(initial_params, 1)),
+        });
+
+        let userdata = std::ptr::from_mut::<SharedAudio>(&mut *shared).cast::<c_void>();
+        let raw = unsafe { swampbox_pw_open(sample_rate, 2, pw_fill_callback, userdata) };
+        if raw.is_null() {
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("failed to open PipeWire playback stream at {sample_rate} Hz"),
+            ));
+        }
+        if paused {
+            unsafe { swampbox_pw_set_active(raw, 0) };
+        }
+        info!("PipeWire native playback stream opened ({sample_rate} Hz, stereo f32)");
+        Ok(Self {
+            raw,
+            shared,
+            sample_rate,
+        })
+    }
+
+    fn set_active(&self, active: bool) {
+        self.shared.paused.store(!active, Ordering::Release);
+        unsafe { swampbox_pw_set_active(self.raw, i32::from(active)) };
+    }
+
+    fn update_dsp(&self, params: DspParams) {
+        if let Ok(mut guard) = self.shared.dsp_params.lock() {
+            *guard = params;
+            self.shared.dsp_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn clear_ring(&self) {
+        self.set_active(false);
+        self.shared.ring.clear_when_stopped();
+    }
+}
+
+impl Drop for PipeWireOut {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { swampbox_pw_close(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Range MediaSource for Symphonia
+// ---------------------------------------------------------------------------
+
+struct HttpRangeSource {
+    client: reqwest::Client,
+    rt: TokioHandle,
+    url: String,
+    user_agent: String,
+    cancel: Arc<AtomicBool>,
+    pos: u64,
+    total_len: Option<u64>,
+    buf: Vec<u8>,
+    buf_start: u64,
+}
+
+impl HttpRangeSource {
+    fn open(
+        client: reqwest::Client,
+        rt: TokioHandle,
+        url: String,
+        user_agent: String,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let mut src = Self {
+            client,
+            rt,
+            url,
+            user_agent,
+            cancel,
+            pos: 0,
+            total_len: None,
+            buf: Vec::new(),
+            buf_start: 0,
+        };
+        src.fetch_chunk(0).map_err(|e| {
+            SwampboxError::new(ErrorCode::AudioFailed, format!("stream open failed: {e}"))
+        })?;
+        Ok(src)
+    }
+
+    fn fetch_chunk(&mut self, offset: u64) -> io::Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if let Some(total) = self.total_len
+            && offset >= total
+        {
+            self.buf.clear();
+            self.buf_start = offset;
+            return Ok(());
+        }
+
+        let end = match self.total_len {
+            Some(total) => (offset + HTTP_CHUNK_BYTES - 1).min(total.saturating_sub(1)),
+            None => offset + HTTP_CHUNK_BYTES - 1,
+        };
+        let range_hdr = format!("bytes={offset}-{end}");
+
+        let mut last_err: Option<io::Error> = None;
+        for attempt in 0..3u8 {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+
+            let res = self.rt.block_on(async {
+                let resp = self
+                    .client
+                    .get(&self.url)
+                    .header(USER_AGENT, &self.user_agent)
+                    .header(RANGE, &range_hdr)
+                    .send()
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                let status = resp.status();
+                if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                    return Ok((Vec::new(), self.total_len));
+                }
+                if !status.is_success() {
+                    return Err(io::Error::other(format!("HTTP {status}")));
+                }
+
+                let total = parse_content_range_total(
+                    resp.headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok()),
+                )
+                .or_else(|| {
+                    if status == reqwest::StatusCode::OK {
+                        resp.headers()
+                            .get(CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                    } else {
+                        None
+                    }
+                });
+
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                Ok((bytes.to_vec(), total))
+            });
+
+            match res {
+                Ok((bytes, total)) => {
+                    if let Some(t) = total {
+                        self.total_len = Some(t);
+                    }
+                    self.buf = bytes;
+                    self.buf_start = offset;
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!("HTTP range fetch attempt {} failed: {e}", attempt + 1);
+                    last_err = Some(e);
+                    thread::sleep(Duration::from_millis(120 * u64::from(attempt + 1)));
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| io::Error::other("HTTP range fetch failed")))
+    }
+}
+
+fn parse_content_range_total(hdr: Option<&str>) -> Option<u64> {
+    let s = hdr?;
+    let (_, total) = s.rsplit_once('/')?;
+    total.trim().parse::<u64>().ok()
+}
+
+impl Read for HttpRangeSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+
+        let buf_end = self.buf_start + self.buf.len() as u64;
+        if self.pos < self.buf_start || self.pos >= buf_end {
+            self.fetch_chunk(self.pos)?;
+        }
+
+        if self.buf.is_empty() {
+            return Ok(0);
+        }
+
+        let rel = (self.pos - self.buf_start) as usize;
+        let avail = self.buf.len().saturating_sub(rel);
+        let n = out.len().min(avail);
+        out[..n].copy_from_slice(&self.buf[rel..rel + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for HttpRangeSource {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next = match style {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(d) => {
+                if d >= 0 {
+                    self.pos.saturating_add(d as u64)
+                } else {
+                    self.pos.saturating_sub(d.unsigned_abs())
+                }
+            }
+            SeekFrom::End(d) => {
+                let total = self.total_len.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "unknown stream length")
+                })?;
+                if d >= 0 {
+                    total.saturating_add(d as u64)
+                } else {
+                    total.saturating_sub(d.unsigned_abs())
+                }
+            }
+        };
+        self.pos = next;
+        Ok(next)
+    }
+}
+
+impl MediaSource for HttpRangeSource {
+    fn is_seekable(&self) -> bool {
+        self.total_len.is_some()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.total_len
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Track Decoder & Playback Thread
+// ---------------------------------------------------------------------------
+
+enum TrackDecoder {
+    Opus(OpusDec),
+    Symphonia {
+        decoder: Box<dyn Decoder>,
+        sample_buf: Option<SampleBuffer<f32>>,
+        interleaved: Vec<f32>,
+    },
+}
+
+struct ActiveTrack {
+    format: Box<dyn FormatReader>,
+    track_id: u32,
+    decoder: TrackDecoder,
+    sample_rate: u32,
+    duration_secs: f64,
+    seek_base_secs: f64,
+    decoder_eof: bool,
+    ended_emitted: bool,
+    pending_pcm: Vec<f32>,
+    pending_offset: usize,
+}
+
+impl ActiveTrack {
+    fn open(
+        client: &reqwest::Client,
+        rt: &TokioHandle,
+        url: String,
+        user_agent: String,
+        cancel: Arc<AtomicBool>,
+        seek_secs: f64,
+    ) -> Result<Self> {
+        let src = HttpRangeSource::open(client.clone(), rt.clone(), url, user_agent, cancel)?;
+        let mss = MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default());
+
+        let probed = symphonia::default::get_probe()
+            .format(
+                &Hint::new(),
+                mss,
+                &FormatOptions {
+                    enable_gapless: true,
+                    ..FormatOptions::default()
+                },
+                &MetadataOptions::default(),
+            )
+            .map_err(|e| {
+                SwampboxError::new(ErrorCode::AudioFailed, format!("probe failed: {e}"))
+            })?;
+
+        let format = probed.format;
+        let track = format
+            .default_track()
+            .or_else(|| {
+                format
+                    .tracks()
+                    .iter()
+                    .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            })
+            .ok_or_else(|| {
+                SwampboxError::new(ErrorCode::AudioFailed, "no audio track in stream")
+            })?;
+
+        let track_id = track.id;
+        let params = track.codec_params.clone();
+        let is_opus = params.codec == CODEC_TYPE_OPUS;
+
+        let sample_rate = if is_opus {
+            48_000
+        } else {
+            params.sample_rate.unwrap_or(44_100)
+        };
+
+        let duration_secs = params
+            .n_frames
+            .and_then(|frames| params.time_base.map(|tb| tb.calc_time(frames)))
+            .map_or(0.0, |t| t.seconds as f64 + t.frac);
+
+        let decoder = if is_opus {
+            TrackDecoder::Opus(OpusDec::new()?)
+        } else {
+            let dec = symphonia::default::get_codecs()
+                .make(&params, &DecoderOptions::default())
+                .map_err(|e| {
+                    SwampboxError::new(ErrorCode::AudioFailed, format!("codec init failed: {e}"))
+                })?;
+            TrackDecoder::Symphonia {
+                decoder: dec,
+                sample_buf: None,
+                interleaved: Vec::new(),
+            }
+        };
+
+        let mut active = Self {
+            format,
+            track_id,
+            decoder,
+            sample_rate,
+            duration_secs,
+            seek_base_secs: 0.0,
+            decoder_eof: false,
+            ended_emitted: false,
+            pending_pcm: Vec::new(),
+            pending_offset: 0,
+        };
+
+        if seek_secs > 0.25 {
+            let _ = active.seek(seek_secs);
+        }
+
+        Ok(active)
+    }
+
+    fn seek(&mut self, secs: f64) -> Result<f64> {
+        let clamped = if self.duration_secs > 0.0 {
+            secs.clamp(0.0, self.duration_secs)
+        } else {
+            secs.max(0.0)
+        };
+        let whole = clamped.trunc() as u64;
+        let frac = clamped.fract();
+        let seeked = self
+            .format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(whole, frac),
+                    track_id: Some(self.track_id),
+                },
+            )
+            .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("seek failed: {e}")))?;
+
+        if let TrackDecoder::Symphonia { decoder, .. } = &mut self.decoder {
+            decoder.reset();
+        }
+        self.pending_pcm.clear();
+        self.pending_offset = 0;
+        self.decoder_eof = false;
+        self.ended_emitted = false;
+
+        let actual = self
+            .format
+            .tracks()
+            .iter()
+            .find(|t| t.id == self.track_id)
+            .and_then(|t| t.codec_params.time_base)
+            .map_or(clamped, |tb| {
+                let t = tb.calc_time(seeked.actual_ts);
+                t.seconds as f64 + t.frac
+            });
+
+        self.seek_base_secs = actual;
+        Ok(actual)
+    }
+
+    /// Decode the next audio packet into `self.pending_pcm`. Returns `Ok(false)` on EOF.
+    fn decode_next_packet(&mut self) -> Result<bool> {
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(p) => p,
+                Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    self.decoder_eof = true;
+                    return Ok(false);
+                }
+                Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(false);
+                }
+                Err(SymphError::ResetRequired) => {
+                    if let TrackDecoder::Symphonia { decoder, .. } = &mut self.decoder {
+                        decoder.reset();
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Err(SwampboxError::new(
+                        ErrorCode::AudioFailed,
+                        format!("demux error: {e}"),
+                    ));
+                }
+            };
+
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+
+            match &mut self.decoder {
+                TrackDecoder::Opus(dec) => {
+                    let pcm = dec.decode(packet.buf())?;
+                    if !pcm.is_empty() {
+                        self.pending_pcm.clear();
+                        self.pending_pcm.extend_from_slice(pcm);
+                        self.pending_offset = 0;
+                        return Ok(true);
+                    }
+                }
+                TrackDecoder::Symphonia {
+                    decoder,
+                    sample_buf,
+                    interleaved,
+                } => {
+                    let decoded = match decoder.decode(&packet) {
+                        Ok(d) => d,
+                        Err(SymphError::DecodeError(msg)) => {
+                            debug!("skipping corrupt audio frame: {msg}");
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(SwampboxError::new(
+                                ErrorCode::AudioFailed,
+                                format!("decode error: {e}"),
+                            ));
+                        }
+                    };
+                    let spec = *decoded.spec();
+                    let channels = spec.channels.count().max(1);
+                    let capacity = decoded.capacity() as u64;
+                    let sbuf =
+                        sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(capacity, spec));
+                    if sbuf.capacity() < decoded.frames() * channels {
+                        *sbuf = SampleBuffer::<f32>::new(capacity, spec);
+                    }
+                    sbuf.copy_interleaved_ref(decoded);
+                    let raw = sbuf.samples();
+                    if raw.is_empty() {
+                        continue;
+                    }
+
+                    interleaved.clear();
+                    if channels == 2 {
+                        interleaved.extend_from_slice(raw);
+                    } else if channels == 1 {
+                        interleaved.reserve(raw.len() * 2);
+                        for &s in raw {
+                            interleaved.push(s);
+                            interleaved.push(s);
+                        }
+                    } else {
+                        for frame in raw.chunks_exact(channels) {
+                            interleaved.push(frame[0]);
+                            interleaved.push(frame[1]);
+                        }
+                    }
+
+                    self.pending_pcm.clear();
+                    self.pending_pcm.extend_from_slice(interleaved);
+                    self.pending_offset = 0;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+fn run_player_thread(
+    cmd_rx: &std_mpsc::Receiver<PlayerCmd>,
+    evt_tx: &mpsc::UnboundedSender<PlayerEvent>,
+    rt_handle: &TokioHandle,
+    cancel_io: &Arc<AtomicBool>,
+) {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(2)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let mut pw_out: Option<PipeWireOut> = None;
+    let mut active: Option<ActiveTrack> = None;
+    let mut paused = true;
+    let mut volume: u8 = 80;
+    let mut muted = false;
+    let mut eq = EqConfig::default();
+    let mut last_state_emit = Instant::now();
+
+    let emit_state = |evt_tx: &mpsc::UnboundedSender<PlayerEvent>,
+                      active: &Option<ActiveTrack>,
+                      pw_out: &Option<PipeWireOut>,
+                      paused: bool,
+                      buffering: bool| {
+        let (pos, dur) = match (active, pw_out) {
+            (Some(t), Some(pw)) => {
+                let played = pw.shared.played_frames.load(Ordering::Relaxed) as f64
+                    / f64::from(t.sample_rate);
+                let p = t.seek_base_secs + played;
+                let clamped = if t.duration_secs > 0.0 {
+                    p.min(t.duration_secs)
+                } else {
+                    p
+                };
+                (clamped, t.duration_secs)
+            }
+            (Some(t), None) => (t.seek_base_secs, t.duration_secs),
+            (None, _) => (0.0, 0.0),
+        };
+        let _ = evt_tx.send(PlayerEvent::State {
+            playing: active.is_some() && !paused && !buffering,
+            buffering,
+            position: pos,
+            duration: dur,
+        });
+    };
+
+    'outer: loop {
+        // 1. Drain commands (blocking with short timeout when idle or paused)
+        let mut pending_cmds = Vec::new();
+        if active.is_none() || paused {
+            match cmd_rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(c) => pending_cmds.push(c),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'outer,
+            }
+        }
+        while let Ok(c) = cmd_rx.try_recv() {
+            pending_cmds.push(c);
+        }
+
+        for cmd in pending_cmds {
+            match cmd {
+                PlayerCmd::LoadUrl {
+                    url,
+                    user_agent,
+                    start_paused,
+                    seek_secs,
+                } => {
+                    cancel_io.store(false, Ordering::Release);
+                    if let Some(pw) = &pw_out {
+                        pw.clear_ring();
+                    }
+                    active = None;
+                    paused = start_paused;
+
+                    emit_state(evt_tx, &active, &pw_out, paused, true);
+
+                    match ActiveTrack::open(
+                        &client,
+                        rt_handle,
+                        url,
+                        user_agent,
+                        Arc::clone(cancel_io),
+                        seek_secs,
+                    ) {
+                        Ok(mut track) => {
+                            let sr = track.sample_rate;
+                            let dsp = DspParams::build(&eq, volume, muted, sr);
+
+                            let need_reopen = pw_out.as_ref().is_none_or(|pw| pw.sample_rate != sr);
+                            if need_reopen {
+                                pw_out = None;
+                                match PipeWireOut::open(sr, dsp, paused) {
+                                    Ok(pw) => pw_out = Some(pw),
+                                    Err(e) => {
+                                        let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                        continue;
+                                    }
+                                }
+                            } else if let Some(pw) = &pw_out {
+                                pw.clear_ring();
+                                pw.update_dsp(dsp);
+                                pw.shared.played_frames.store(0, Ordering::Relaxed);
+                            }
+
+                            // Pre-fill a small cushion (~80 ms) before activating PipeWire
+                            if let Some(pw) = &pw_out {
+                                let target_samples = (sr as usize * 2) / 12;
+                                while pw.shared.ring.available_read() < target_samples
+                                    && !track.decoder_eof
+                                    && !cancel_io.load(Ordering::Acquire)
+                                {
+                                    if track.pending_offset < track.pending_pcm.len() {
+                                        let pushed = pw
+                                            .shared
+                                            .ring
+                                            .push(&track.pending_pcm[track.pending_offset..]);
+                                        track.pending_offset += pushed;
+                                        if pushed == 0 {
+                                            break;
+                                        }
+                                    } else {
+                                        match track.decode_next_packet() {
+                                            Ok(true) => {}
+                                            Ok(false) => break,
+                                            Err(e) => {
+                                                let _ =
+                                                    evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                pw.shared.played_frames.store(0, Ordering::Relaxed);
+                                pw.set_active(!paused);
+                            }
+
+                            active = Some(track);
+                            trim_heap();
+                            emit_state(evt_tx, &active, &pw_out, paused, false);
+                            last_state_emit = Instant::now();
+                        }
+                        Err(e) => {
+                            if !cancel_io.load(Ordering::Acquire) {
+                                let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                            }
+                        }
+                    }
+                }
+                PlayerCmd::SetPaused(p) => {
+                    paused = p;
+                    if let Some(pw) = &pw_out {
+                        pw.set_active(!paused && active.is_some());
+                    }
+                    emit_state(evt_tx, &active, &pw_out, paused, false);
+                    last_state_emit = Instant::now();
+                }
+                PlayerCmd::Seek(secs) => {
+                    if let (Some(track), Some(pw)) = (&mut active, &pw_out) {
+                        pw.clear_ring();
+                        match track.seek(secs) {
+                            Ok(_) => {
+                                pw.shared.played_frames.store(0, Ordering::Relaxed);
+                                pw.set_active(!paused);
+                                emit_state(evt_tx, &active, &pw_out, paused, false);
+                                last_state_emit = Instant::now();
+                            }
+                            Err(e) => {
+                                warn!("audio seek failed: {e}");
+                                pw.set_active(!paused);
+                            }
+                        }
+                    }
+                }
+                PlayerCmd::SetVolume(v) => {
+                    volume = v.min(100);
+                    if let Some(pw) = &pw_out {
+                        pw.update_dsp(DspParams::build(&eq, volume, muted, pw.sample_rate));
+                    }
+                }
+                PlayerCmd::SetMuted(m) => {
+                    muted = m;
+                    if let Some(pw) = &pw_out {
+                        pw.update_dsp(DspParams::build(&eq, volume, muted, pw.sample_rate));
+                    }
+                }
+                PlayerCmd::SetEq(new_eq) => {
+                    eq = new_eq;
+                    if let Some(pw) = &pw_out {
+                        pw.update_dsp(DspParams::build(&eq, volume, muted, pw.sample_rate));
+                    }
+                }
+                PlayerCmd::Stop => {
+                    cancel_io.store(false, Ordering::Release);
+                    if let Some(pw) = &pw_out {
+                        pw.clear_ring();
+                        pw.shared.played_frames.store(0, Ordering::Relaxed);
+                    }
+                    active = None;
+                    paused = true;
+                    trim_heap();
+                    emit_state(evt_tx, &active, &pw_out, paused, false);
+                }
+                PlayerCmd::Shutdown => {
+                    break 'outer;
+                }
+            }
+        }
+
+        // 2. Decode & feed ring buffer while active and playing
+        if let (Some(track), Some(pw)) = (&mut active, &pw_out)
+            && !paused
+        {
+            let mut decoded_any = false;
+
+            while pw.shared.ring.available_write() >= 4096 {
+                if track.pending_offset < track.pending_pcm.len() {
+                    let pushed = pw
+                        .shared
+                        .ring
+                        .push(&track.pending_pcm[track.pending_offset..]);
+                    track.pending_offset += pushed;
+                    decoded_any = true;
+                    if pushed == 0 {
+                        break;
+                    }
+                    continue;
+                }
+
+                if track.decoder_eof {
+                    break;
+                }
+
+                match track.decode_next_packet() {
+                    Ok(true) => {
+                        decoded_any = true;
+                    }
+                    Ok(false) => {
+                        break;
+                    }
+                    Err(e) => {
+                        if !cancel_io.load(Ordering::Acquire) {
+                            let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                        }
+                        pw.clear_ring();
+                        active = None;
+                        paused = true;
+                        break;
+                    }
+                }
+            }
+
+            // Check for clean EOF after ring buffer finishes draining
+            if let Some(track) = &mut active
+                && track.decoder_eof
+                && !track.ended_emitted
+                && pw.shared.ring.available_read() == 0
+            {
+                track.ended_emitted = true;
+                pw.set_active(false);
+                let _ = evt_tx.send(PlayerEvent::Ended);
+                paused = true;
+            }
+
+            if last_state_emit.elapsed() >= Duration::from_millis(250) {
+                emit_state(evt_tx, &active, &pw_out, paused, false);
+                last_state_emit = Instant::now();
+            }
+
+            // Pace loop when ring is topped up so CPU stays near 0%
+            if !decoded_any || pw.shared.ring.available_write() < 4096 {
+                thread::sleep(Duration::from_millis(12));
+            }
+        }
+    }
+
+    drop(pw_out);
+    info!("native Rust audio player shut down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_range_total() {
+        assert_eq!(
+            parse_content_range_total(Some("bytes 0-262143/5432100")),
+            Some(5_432_100)
+        );
+        assert_eq!(parse_content_range_total(Some("bytes 0-100/*")), None);
+        assert_eq!(parse_content_range_total(None), None);
+    }
+
+    #[test]
+    fn dsp_params_flat_by_default() {
+        let p = DspParams::build(&EqConfig::default(), 100, false, 48_000);
+        assert!(!p.eq_enabled);
+        assert!(p.band_active.iter().all(|&a| !a));
+        assert!((p.target_gain - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dsp_biquad_processes_without_nan() {
+        let mut bands = [0.0; 10];
+        bands[0] = 6.0;
+        bands[5] = -4.0;
+        bands[9] = 5.0;
+        let eq = EqConfig {
+            enabled: true,
+            bands,
+            preamp: -1.5,
+            loudness: true,
+        };
+        let params = DspParams::build(&eq, 80, false, 48_000);
+        assert!(params.band_active[0]);
+        assert!(params.band_active[5]);
+        assert!(params.band_active[9]);
+
+        let mut rt = RtDsp::new(params, 1);
+        let mut buf = vec![0.25f32; 2048];
+        rt.process_interleaved(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn spsc_ring_roundtrip() {
+        let ring = SpscRing::new();
+        let src: Vec<f32> = (0..1000).map(|i| i as f32 * 0.001).collect();
+        assert_eq!(ring.push(&src), 1000);
+        assert_eq!(ring.available_read(), 1000);
+        let mut dst = vec![0.0f32; 1000];
+        assert_eq!(ring.pop(&mut dst), 1000);
+        assert_eq!(src, dst);
+        assert_eq!(ring.available_read(), 0);
+    }
+}

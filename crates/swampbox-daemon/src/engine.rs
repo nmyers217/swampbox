@@ -22,8 +22,8 @@ use crate::ejs::EjsSolver;
 use crate::hypr::Hypr;
 use crate::innertube::InnerTube;
 use crate::mpris::{MprisCommand, MprisHandle, MprisState};
-use crate::mpv::{MpvCmd, MpvEvent, MpvPlayer};
 use crate::parse;
+use crate::player::{AudioPlayer, PlayerCmd, PlayerEvent};
 use crate::stream::StreamResolver;
 
 const ENGINE_VERSION: &str = "3.0.0-native";
@@ -58,7 +58,7 @@ impl Default for QueueState {
 
 #[derive(Debug, Clone)]
 struct PlaybackState {
-    mpv_loaded: bool,
+    track_loaded: bool,
     playing: bool,
     buffering: bool,
     ended: bool,
@@ -77,7 +77,7 @@ struct PlaybackState {
 impl Default for PlaybackState {
     fn default() -> Self {
         Self {
-            mpv_loaded: false,
+            track_loaded: false,
             playing: false,
             buffering: false,
             ended: false,
@@ -97,7 +97,7 @@ impl Default for PlaybackState {
 
 #[derive(Default)]
 struct RuntimeHandles {
-    mpv: Option<MpvPlayer>,
+    player: Option<AudioPlayer>,
     mpris: Option<MprisHandle>,
     tasks: Vec<JoinHandle<()>>,
     signin_cancel: Option<oneshot::Sender<()>>,
@@ -106,7 +106,7 @@ struct RuntimeHandles {
 impl std::fmt::Debug for RuntimeHandles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeHandles")
-            .field("mpv_active", &self.mpv.is_some())
+            .field("player_active", &self.player.is_some())
             .field("mpris_active", &self.mpris.is_some())
             .field("tasks", &self.tasks.len())
             .field("signin_active", &self.signin_cancel.is_some())
@@ -154,7 +154,7 @@ impl EngineController {
             status: EngineStatus::Stopped,
             error: String::new(),
             pid: std::process::id(),
-            browser: "native-libmpv".to_string(),
+            browser: "native-rust".to_string(),
             version: ENGINE_VERSION.to_string(),
             heap_mb: 0.0,
             renderer_mb: 0.0,
@@ -199,7 +199,7 @@ impl EngineController {
             let mut pb = self.playback.write().await;
             pb.volume = vol;
             drop(pb);
-            let _ = self.send_mpv(MpvCmd::SetVolume(vol)).await;
+            let _ = self.send_player(PlayerCmd::SetVolume(vol)).await;
         }
         *self.start_cfg.write().await = config;
     }
@@ -223,7 +223,7 @@ impl EngineController {
     pub fn engine_version(&self) -> Value {
         json!({
             "version": ENGINE_VERSION,
-            "backend": "native-rust-libmpv",
+            "backend": "native-rust-pipewire",
             "chromium": false,
         })
     }
@@ -254,29 +254,29 @@ impl EngineController {
     ) -> Result<EngineSnapshot> {
         {
             let rt = self.runtime.lock().await;
-            if rt.mpv.is_some() {
+            if rt.player.is_some() {
                 return Ok(self.engine_snap.read().await.clone());
             }
         }
 
         self.set_engine_status(EngineStatus::Starting, "").await;
 
-        let (mpv, mut mpv_rx) = MpvPlayer::spawn()?;
+        let (player, mut player_rx) = AudioPlayer::spawn()?;
         let initial_vol = self.playback.read().await.volume;
         let initial_muted = self.playback.read().await.muted;
         let initial_eq = self.playback.read().await.eq.clone();
-        let _ = mpv.send(MpvCmd::SetVolume(initial_vol));
-        let _ = mpv.send(MpvCmd::SetMuted(initial_muted));
-        let _ = mpv.send(MpvCmd::SetEq(initial_eq));
+        let _ = player.send(PlayerCmd::SetVolume(initial_vol));
+        let _ = player.send(PlayerCmd::SetMuted(initial_muted));
+        let _ = player.send(PlayerCmd::SetEq(initial_eq));
 
         let mpris_pair = MprisHandle::start().await;
         let mut tasks = Vec::new();
 
-        // Spawn libmpv event handler
-        let this_mpv = self.clone();
+        // Spawn native audio event handler
+        let this_player = self.clone();
         tasks.push(tokio::spawn(async move {
-            while let Some(ev) = mpv_rx.recv().await {
-                this_mpv.handle_mpv_event(ev).await;
+            while let Some(ev) = player_rx.recv().await {
+                this_player.handle_player_event(ev).await;
             }
         }));
 
@@ -295,7 +295,7 @@ impl EngineController {
 
         {
             let mut rt = self.runtime.lock().await;
-            rt.mpv = Some(mpv);
+            rt.player = Some(player);
             rt.mpris = mpris_handle;
             rt.tasks = tasks;
         }
@@ -305,15 +305,15 @@ impl EngineController {
         self.broadcast_player().await;
         self.broadcast_queue().await;
 
-        info!("native Swampbox engine ready (zero Chromium, in-process libmpv + MPRIS2)");
+        info!("native Swampbox engine ready (pure-Rust audio + PipeWire + MPRIS2)");
         Ok(self.engine_snap.read().await.clone())
     }
 
     pub async fn stop(&self) -> Result<()> {
-        let (mpv, tasks, cancel) = {
+        let (player, tasks, cancel) = {
             let mut rt = self.runtime.lock().await;
             (
-                rt.mpv.take(),
+                rt.player.take(),
                 std::mem::take(&mut rt.tasks),
                 rt.signin_cancel.take(),
             )
@@ -321,8 +321,8 @@ impl EngineController {
         if let Some(tx) = cancel {
             let _ = tx.send(());
         }
-        if let Some(player) = mpv {
-            let _ = player.send(MpvCmd::Shutdown);
+        if let Some(player) = player {
+            let _ = player.send(PlayerCmd::Shutdown);
         }
         for t in tasks {
             t.abort();
@@ -400,7 +400,7 @@ impl EngineController {
                     warn!("sign-in did not complete: {e}");
                 }
             }
-            let next_status = if this.runtime.lock().await.mpv.is_some() {
+            let next_status = if this.runtime.lock().await.player.is_some() {
                 EngineStatus::Ready
             } else {
                 EngineStatus::Stopped
@@ -447,10 +447,10 @@ impl EngineController {
     pub async fn select_account(&self, page_id: Option<String>) -> Result<AccountSnapshot> {
         self.auth.set_page_id(page_id).await?;
         self.streams.clear_cache().await;
-        let _ = self.send_mpv(MpvCmd::Stop).await;
+        let _ = self.send_player(PlayerCmd::Stop).await;
         {
             let mut pb = self.playback.write().await;
-            pb.mpv_loaded = false;
+            pb.track_loaded = false;
             pb.playing = false;
             pb.buffering = false;
             pb.position = 0.0;
@@ -473,10 +473,10 @@ impl EngineController {
     pub async fn signout(&self) -> Result<()> {
         self.auth.clear().await?;
         self.streams.clear_cache().await;
-        let _ = self.send_mpv(MpvCmd::Stop).await;
+        let _ = self.send_player(PlayerCmd::Stop).await;
         {
             let mut pb = self.playback.write().await;
-            pb.mpv_loaded = false;
+            pb.track_loaded = false;
             pb.playing = false;
             pb.buffering = false;
             pb.position = 0.0;
@@ -589,7 +589,7 @@ impl EngineController {
     ) -> Result<Value> {
         if let Some(eq) = eq_update {
             self.playback.write().await.eq = eq.clone();
-            let _ = self.send_mpv(MpvCmd::SetEq(eq)).await;
+            let _ = self.send_player(PlayerCmd::SetEq(eq)).await;
             return Ok(json!({ "applied": true, "built": true }));
         }
 
@@ -604,7 +604,7 @@ impl EngineController {
             }
             "seek" => {
                 let secs = args.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
-                self.send_mpv(MpvCmd::Seek(secs)).await?;
+                self.send_player(PlayerCmd::Seek(secs)).await?;
                 Ok(json!({ "seconds": secs }))
             }
             "volume" => {
@@ -614,14 +614,14 @@ impl EngineController {
                     .unwrap_or(100)
                     .min(100) as u8;
                 self.playback.write().await.volume = level;
-                self.send_mpv(MpvCmd::SetVolume(level)).await?;
+                self.send_player(PlayerCmd::SetVolume(level)).await?;
                 self.broadcast_player().await;
                 Ok(json!({ "volume": level }))
             }
             "mute" => {
                 let muted = args.get("muted").and_then(Value::as_bool).unwrap_or(false);
                 self.playback.write().await.muted = muted;
-                self.send_mpv(MpvCmd::SetMuted(muted)).await?;
+                self.send_player(PlayerCmd::SetMuted(muted)).await?;
                 self.broadcast_player().await;
                 Ok(json!({ "muted": muted }))
             }
@@ -673,7 +673,7 @@ impl EngineController {
             TransportAction::Play => {
                 let (loaded, ended) = {
                     let pb = self.playback.read().await;
-                    (pb.mpv_loaded, pb.ended)
+                    (pb.track_loaded, pb.ended)
                 };
                 if !loaded || ended {
                     let cur = self.queue.read().await.index;
@@ -682,15 +682,15 @@ impl EngineController {
                         return Ok(());
                     }
                 }
-                self.send_mpv(MpvCmd::SetPaused(false)).await?;
+                self.send_player(PlayerCmd::SetPaused(false)).await?;
             }
             TransportAction::Pause => {
-                self.send_mpv(MpvCmd::SetPaused(true)).await?;
+                self.send_player(PlayerCmd::SetPaused(true)).await?;
             }
             TransportAction::Toggle => {
                 let (currently_playing, loaded, ended) = {
                     let pb = self.playback.read().await;
-                    (pb.playing, pb.mpv_loaded, pb.ended)
+                    (pb.playing, pb.track_loaded, pb.ended)
                 };
                 if !currently_playing && (!loaded || ended) {
                     let cur = self.queue.read().await.index;
@@ -699,7 +699,8 @@ impl EngineController {
                         return Ok(());
                     }
                 }
-                self.send_mpv(MpvCmd::SetPaused(currently_playing)).await?;
+                self.send_player(PlayerCmd::SetPaused(currently_playing))
+                    .await?;
             }
             TransportAction::Next => {
                 self.advance_queue(1).await?;
@@ -707,7 +708,7 @@ impl EngineController {
             TransportAction::Previous => {
                 let pos = self.playback.read().await.position;
                 if pos > 3.0 {
-                    self.send_mpv(MpvCmd::Seek(0.0)).await?;
+                    self.send_player(PlayerCmd::Seek(0.0)).await?;
                 } else {
                     self.advance_queue(-1).await?;
                 }
@@ -928,14 +929,14 @@ impl EngineController {
             }
         }
 
-        self.send_mpv(MpvCmd::LoadUrl {
+        self.send_player(PlayerCmd::LoadUrl {
             url: resolved.url,
             user_agent: resolved.user_agent,
             start_paused: false,
             seek_secs: 0.0,
         })
         .await?;
-        self.playback.write().await.mpv_loaded = true;
+        self.playback.write().await.track_loaded = true;
 
         // Pre-warm next track's stream URL in background for instant track transitions.
         if let Some(nvid) = next_vid {
@@ -985,9 +986,9 @@ impl EngineController {
         Ok(())
     }
 
-    async fn handle_mpv_event(&self, ev: MpvEvent) {
+    async fn handle_player_event(&self, ev: PlayerEvent) {
         match ev {
-            MpvEvent::State {
+            PlayerEvent::State {
                 playing,
                 buffering,
                 position,
@@ -1005,7 +1006,7 @@ impl EngineController {
                 }
                 self.broadcast_player().await;
             }
-            MpvEvent::Ended => {
+            PlayerEvent::Ended => {
                 let repeat = self.playback.read().await.repeat;
                 if repeat == RepeatMode::One {
                     let cur = self.queue.read().await.index;
@@ -1016,14 +1017,14 @@ impl EngineController {
                     let _ = self.advance_queue(1).await;
                 }
             }
-            MpvEvent::Error(msg) => {
-                warn!("libmpv playback error: {msg}");
+            PlayerEvent::Error(msg) => {
+                warn!("audio playback error: {msg}");
                 // Invalidate cached URL in case it expired and advance or report.
                 if let Some(vid) = self.current_video_id().await {
                     self.streams.invalidate(&vid).await;
                 }
                 let mut pb = self.playback.write().await;
-                pb.mpv_loaded = false;
+                pb.track_loaded = false;
                 pb.playing = false;
                 pb.buffering = false;
                 drop(pb);
@@ -1044,7 +1045,7 @@ impl EngineController {
                 let _ = self.handle_transport(TransportAction::Toggle).await;
             }
             MprisCommand::Stop => {
-                let _ = self.send_mpv(MpvCmd::Stop).await;
+                let _ = self.send_player(PlayerCmd::Stop).await;
             }
             MprisCommand::Next => {
                 let _ = self.handle_transport(TransportAction::Next).await;
@@ -1054,14 +1055,16 @@ impl EngineController {
             }
             MprisCommand::SeekRelativeSecs(delta) => {
                 let cur = self.playback.read().await.position;
-                let _ = self.send_mpv(MpvCmd::Seek((cur + delta).max(0.0))).await;
+                let _ = self
+                    .send_player(PlayerCmd::Seek((cur + delta).max(0.0)))
+                    .await;
             }
             MprisCommand::SetPositionSecs(secs) => {
-                let _ = self.send_mpv(MpvCmd::Seek(secs.max(0.0))).await;
+                let _ = self.send_player(PlayerCmd::Seek(secs.max(0.0))).await;
             }
             MprisCommand::SetVolume(vol) => {
                 self.playback.write().await.volume = vol;
-                let _ = self.send_mpv(MpvCmd::SetVolume(vol)).await;
+                let _ = self.send_player(PlayerCmd::SetVolume(vol)).await;
                 self.broadcast_player().await;
             }
         }
@@ -1479,9 +1482,9 @@ impl EngineController {
         Ok(parse::parse_account_info(&res))
     }
 
-    async fn send_mpv(&self, cmd: MpvCmd) -> Result<()> {
-        let mpv = self.runtime.lock().await.mpv.clone();
-        match mpv {
+    async fn send_player(&self, cmd: PlayerCmd) -> Result<()> {
+        let player = self.runtime.lock().await.player.clone();
+        match player {
             Some(player) => player.send(cmd),
             None => Err(SwampboxError::new(
                 ErrorCode::EngineStopped,
