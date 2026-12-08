@@ -71,6 +71,13 @@ Item {
 
   Connections {
     target: root.svc
+    function onAccountKeyChanged() {
+      root.homeRows = []
+      root.homeLoaded = false
+      if (root.active && root.svc && root.svc.engineReady && !root.query) {
+        root.loadHome()
+      }
+    }
     function onEngineReadyChanged() {
       if (root.active && root.svc && root.svc.engineReady && !root.homeLoaded && !root.query) {
         root.loadHome()

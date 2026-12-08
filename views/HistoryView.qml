@@ -38,6 +38,13 @@ Item {
 
   Connections {
     target: root.svc
+    function onAccountKeyChanged() {
+      root.rows = []
+      root.loaded = false
+      if (root.active && root.svc && root.svc.engineReady && root.svc.signedIn) {
+        root.loadHistory()
+      }
+    }
     function onEngineReadyChanged() {
       if (root.active && !root.loaded && root.svc && root.svc.engineReady && root.svc.signedIn) {
         root.loadHistory()

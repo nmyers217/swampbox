@@ -56,7 +56,7 @@ Item {
 
   Connections {
     target: root.svc
-    function onSignedInChanged() {
+    function onAccountKeyChanged() {
       root.cache = ({})
       root.currentData = null
       if (root.active && root.svc && root.svc.signedIn && root.svc.engineReady) root.loadSection(root.section, true)

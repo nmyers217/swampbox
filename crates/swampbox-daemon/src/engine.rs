@@ -432,9 +432,7 @@ impl EngineController {
         let mut list = parse::parse_account_channels(&data);
         let active_page = self.auth.page_id().await.unwrap_or_default();
         for ch in &mut list {
-            if !active_page.is_empty() {
-                ch.selected = ch.page_id == active_page;
-            }
+            ch.selected = ch.page_id == active_page;
             if !ch.avatar.is_empty()
                 && let Some(proxied) = self.art.proxy_url(&ch.avatar)
             {
@@ -448,8 +446,27 @@ impl EngineController {
 
     pub async fn select_account(&self, page_id: Option<String>) -> Result<AccountSnapshot> {
         self.auth.set_page_id(page_id).await?;
-        self.playback.write().await.like_cache.clear();
+        self.streams.clear_cache().await;
+        let _ = self.send_mpv(MpvCmd::Stop).await;
+        {
+            let mut pb = self.playback.write().await;
+            pb.mpv_loaded = false;
+            pb.playing = false;
+            pb.buffering = false;
+            pb.position = 0.0;
+            pb.duration = 0.0;
+            pb.like_cache.clear();
+        }
+        {
+            let mut q = self.queue.write().await;
+            q.items.clear();
+            q.index = -1;
+            q.continuation.clear();
+            q.version += 1;
+        }
         self.refresh_account_from_store().await;
+        self.broadcast_queue().await;
+        self.broadcast_player().await;
         Ok(self.account_snap.read().await.clone())
     }
 
@@ -499,7 +516,29 @@ impl EngineController {
             return;
         }
 
-        let page_id = self.auth.page_id().await.unwrap_or_default();
+        // Discover all channels first; if no explicit page_id is stored yet (fresh login),
+        // adopt whichever channel Google marked `isSelected: true`.
+        let mut page_id = self.auth.page_id().await.unwrap_or_default();
+        if let Ok(switcher) = self.innertube.get_account_switcher(10).await {
+            let mut list = parse::parse_account_channels(&switcher);
+            if page_id.is_empty()
+                && let Some(sel) = list.iter().find(|c| c.selected && !c.page_id.is_empty())
+            {
+                page_id = sel.page_id.clone();
+                let _ = self.auth.set_page_id(Some(page_id.clone())).await;
+            }
+            for ch in &mut list {
+                ch.selected = ch.page_id == page_id;
+                if !ch.avatar.is_empty()
+                    && let Some(proxied) = self.art.proxy_url(&ch.avatar)
+                {
+                    ch.avatar = proxied;
+                }
+            }
+            *self.channels.write().await = list.clone();
+            self.emit("channels", serde_json::to_value(&list).unwrap_or(json!([])));
+        }
+
         let mut snap = AccountSnapshot {
             signed_in: true,
             premium: false,
@@ -533,22 +572,6 @@ impl EngineController {
                     .proxy_url(raw_avatar)
                     .unwrap_or_else(|| raw_avatar.to_string())
             };
-
-            if let Ok(switcher) = self.innertube.get_account_switcher(10).await {
-                let mut list = parse::parse_account_channels(&switcher);
-                for ch in &mut list {
-                    if !page_id.is_empty() {
-                        ch.selected = ch.page_id == page_id;
-                    }
-                    if !ch.avatar.is_empty()
-                        && let Some(proxied) = self.art.proxy_url(&ch.avatar)
-                    {
-                        ch.avatar = proxied;
-                    }
-                }
-                *self.channels.write().await = list.clone();
-                self.emit("channels", serde_json::to_value(&list).unwrap_or(json!([])));
-            }
         }
 
         *self.account_snap.write().await = snap.clone();

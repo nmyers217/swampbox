@@ -103,6 +103,7 @@ Item {
   readonly property bool engineStarting: engine.status === "starting" || engine.status === "recycling"
   readonly property bool signingIn: engine.status === "signin"
   readonly property bool signedIn: account.signedIn === true
+  readonly property string accountKey: (signedIn ? "1" : "0") + ":" + String(account.delegatedSessionId || "")
   readonly property bool premium: account.premium === true
   readonly property bool hasTrack: !!player.videoId
   readonly property bool playing: player.playing === true

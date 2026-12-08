@@ -1480,11 +1480,9 @@ pub fn parse_account_channels(data: &Value) -> Vec<AccountChannel> {
         )
         .and_then(Value::as_array)
         .and_then(|tokens| {
-            tokens.iter().find_map(|tok| {
-                dig(tok, &["accountSigninToken", "obfuscatedGaiaId"])
-                    .or_else(|| dig(tok, &["pageIdToken", "pageId"]))
-                    .and_then(Value::as_str)
-            })
+            tokens
+                .iter()
+                .find_map(|tok| dig(tok, &["pageIdToken", "pageId"]).and_then(Value::as_str))
         })
         .unwrap_or("")
         .to_string();
