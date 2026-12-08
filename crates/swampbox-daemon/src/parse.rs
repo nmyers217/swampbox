@@ -16,7 +16,7 @@ pub fn search_filter_params(filter: SearchFilter) -> &'static str {
 pub fn library_browse_id(section: LibrarySection) -> &'static str {
     match section {
         LibrarySection::Playlists => "FEmusic_liked_playlists",
-        LibrarySection::Songs => "FEmusic_liked_videos",
+        LibrarySection::Songs => "VLLM",
         LibrarySection::Albums => "FEmusic_liked_albums",
         LibrarySection::Artists => "FEmusic_library_corpus_track_artists",
         LibrarySection::History => "FEmusic_history",
