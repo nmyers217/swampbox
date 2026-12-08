@@ -1,9 +1,11 @@
 #![allow(clippy::cast_possible_wrap)]
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths, installed_browsers, pick_browser};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
@@ -28,6 +30,21 @@ use crate::stream::StreamResolver;
 
 const ENGINE_VERSION: &str = "3.0.0-native";
 const LIBRARY_PAGING_BUDGET: Duration = Duration::from_secs(30);
+const STATE_SAVE_INTERVAL_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedPlayback {
+    account_key: String,
+    queue_items: Vec<Value>,
+    queue_index: i64,
+    position: f64,
+    duration: f64,
+    volume: u8,
+    muted: bool,
+    repeat: RepeatMode,
+    shuffled: bool,
+    eq: EqConfig,
+}
 
 #[derive(Debug, Clone)]
 pub struct BroadcastMsg {
@@ -72,6 +89,7 @@ struct PlaybackState {
     audio_itag: String,
     like_cache: HashMap<String, String>,
     eq: EqConfig,
+    last_saved_ms: u64,
 }
 
 impl Default for PlaybackState {
@@ -91,6 +109,7 @@ impl Default for PlaybackState {
             audio_itag: String::new(),
             like_cache: HashMap::new(),
             eq: EqConfig::default(),
+            last_saved_ms: 0,
         }
     }
 }
@@ -301,6 +320,7 @@ impl EngineController {
         }
 
         self.refresh_account_from_store(false).await;
+        self.restore_playback_state().await;
         self.set_engine_status(EngineStatus::Ready, "").await;
         self.broadcast_player().await;
         self.broadcast_queue().await;
@@ -310,6 +330,7 @@ impl EngineController {
     }
 
     pub async fn stop(&self) -> Result<()> {
+        self.save_playback_state().await;
         let (player, tasks, cancel) = {
             let mut rt = self.runtime.lock().await;
             (
@@ -464,6 +485,7 @@ impl EngineController {
             q.continuation.clear();
             q.version += 1;
         }
+        self.clear_playback_state();
         self.refresh_account_from_store(false).await;
         self.broadcast_queue().await;
         self.broadcast_player().await;
@@ -473,6 +495,7 @@ impl EngineController {
     pub async fn signout(&self) -> Result<()> {
         self.auth.clear().await?;
         self.streams.clear_cache().await;
+        self.clear_playback_state();
         let _ = self.send_player(PlayerCmd::Stop).await;
         {
             let mut pb = self.playback.write().await;
@@ -590,6 +613,7 @@ impl EngineController {
         if let Some(eq) = eq_update {
             self.playback.write().await.eq = eq.clone();
             let _ = self.send_player(PlayerCmd::SetEq(eq)).await;
+            self.save_playback_state().await;
             return Ok(json!({ "applied": true, "built": true }));
         }
 
@@ -615,6 +639,7 @@ impl EngineController {
                 }
                 self.send_player(PlayerCmd::Seek(secs)).await?;
                 self.broadcast_player().await;
+                self.save_playback_state().await;
                 Ok(json!({ "seconds": secs }))
             }
             "volume" => {
@@ -626,6 +651,7 @@ impl EngineController {
                 self.playback.write().await.volume = level;
                 self.send_player(PlayerCmd::SetVolume(level)).await?;
                 self.broadcast_player().await;
+                self.save_playback_state().await;
                 Ok(json!({ "volume": level }))
             }
             "mute" => {
@@ -633,6 +659,7 @@ impl EngineController {
                 self.playback.write().await.muted = muted;
                 self.send_player(PlayerCmd::SetMuted(muted)).await?;
                 self.broadcast_player().await;
+                self.save_playback_state().await;
                 Ok(json!({ "muted": muted }))
             }
             "repeat" => {
@@ -681,14 +708,15 @@ impl EngineController {
     async fn handle_transport(&self, action: TransportAction) -> Result<()> {
         match action {
             TransportAction::Play => {
-                let (loaded, ended) = {
+                let (loaded, ended, saved_pos) = {
                     let pb = self.playback.read().await;
-                    (pb.track_loaded, pb.ended)
+                    (pb.track_loaded, pb.ended, pb.position)
                 };
                 if !loaded || ended {
                     let cur = self.queue.read().await.index;
                     if cur >= 0 {
-                        self.play_index(cur as usize).await?;
+                        let start_at = if ended { 0.0 } else { saved_pos };
+                        self.play_index_at(cur as usize, start_at).await?;
                         return Ok(());
                     }
                 }
@@ -696,21 +724,26 @@ impl EngineController {
             }
             TransportAction::Pause => {
                 self.send_player(PlayerCmd::SetPaused(true)).await?;
+                self.save_playback_state().await;
             }
             TransportAction::Toggle => {
-                let (currently_playing, loaded, ended) = {
+                let (currently_playing, loaded, ended, saved_pos) = {
                     let pb = self.playback.read().await;
-                    (pb.playing, pb.track_loaded, pb.ended)
+                    (pb.playing, pb.track_loaded, pb.ended, pb.position)
                 };
                 if !currently_playing && (!loaded || ended) {
                     let cur = self.queue.read().await.index;
                     if cur >= 0 {
-                        self.play_index(cur as usize).await?;
+                        let start_at = if ended { 0.0 } else { saved_pos };
+                        self.play_index_at(cur as usize, start_at).await?;
                         return Ok(());
                     }
                 }
                 self.send_player(PlayerCmd::SetPaused(currently_playing))
                     .await?;
+                if currently_playing {
+                    self.save_playback_state().await;
+                }
             }
             TransportAction::Next => {
                 self.advance_queue(1).await?;
@@ -865,6 +898,10 @@ impl EngineController {
     }
 
     async fn play_index(&self, index: usize) -> Result<()> {
+        self.play_index_at(index, 0.0).await
+    }
+
+    async fn play_index_at(&self, index: usize, seek_secs: f64) -> Result<()> {
         let (track, next_vid) = {
             let mut q = self.queue.write().await;
             if index >= q.items.len() {
@@ -894,7 +931,7 @@ impl EngineController {
             let mut pb = self.playback.write().await;
             pb.buffering = true;
             pb.ended = false;
-            pb.position = 0.0;
+            pb.position = seek_secs.max(0.0);
             pb.at_ms = now_ms();
         }
         self.broadcast_queue().await;
@@ -943,10 +980,11 @@ impl EngineController {
             url: resolved.url,
             user_agent: resolved.user_agent,
             start_paused: false,
-            seek_secs: 0.0,
+            seek_secs: seek_secs.max(0.0),
         })
         .await?;
         self.playback.write().await.track_loaded = true;
+        self.save_playback_state().await;
 
         // Pre-warm next track's stream URL in background for instant track transitions.
         if let Some(nvid) = next_vid {
@@ -1004,17 +1042,27 @@ impl EngineController {
                 position,
                 duration,
             } => {
-                {
+                let should_save = {
                     let mut pb = self.playback.write().await;
+                    let now = now_ms();
                     pb.playing = playing;
                     pb.buffering = buffering;
                     pb.position = position;
                     if duration > 0.0 {
                         pb.duration = duration;
                     }
-                    pb.at_ms = now_ms();
-                }
+                    pb.at_ms = now;
+                    if playing && now.saturating_sub(pb.last_saved_ms) >= STATE_SAVE_INTERVAL_MS {
+                        pb.last_saved_ms = now;
+                        true
+                    } else {
+                        false
+                    }
+                };
                 self.broadcast_player().await;
+                if should_save {
+                    self.save_playback_state().await;
+                }
             }
             PlayerEvent::Ended => {
                 let repeat = self.playback.read().await.repeat;
@@ -1500,6 +1548,126 @@ impl EngineController {
                 ErrorCode::EngineStopped,
                 "native audio engine is stopped",
             )),
+        }
+    }
+
+    fn playback_state_path(&self) -> PathBuf {
+        self.paths.data_dir.join("playback_state.json")
+    }
+
+    async fn current_account_key(&self) -> String {
+        let acct = self.account_snap.read().await;
+        format!("{}:{}", acct.signed_in, acct.delegated_session_id)
+    }
+
+    fn clear_playback_state(&self) {
+        let _ = std::fs::remove_file(self.playback_state_path());
+    }
+
+    async fn save_playback_state(&self) {
+        let account_key = self.current_account_key().await;
+        let (queue_items, queue_index) = {
+            let q = self.queue.read().await;
+            (q.items.clone(), q.index)
+        };
+        let (position, duration, volume, muted, repeat, shuffled, eq) = {
+            let mut pb = self.playback.write().await;
+            pb.last_saved_ms = now_ms();
+            (
+                pb.position,
+                pb.duration,
+                pb.volume,
+                pb.muted,
+                pb.repeat,
+                pb.shuffled,
+                pb.eq.clone(),
+            )
+        };
+
+        let snap = PersistedPlayback {
+            account_key,
+            queue_items,
+            queue_index,
+            position,
+            duration,
+            volume,
+            muted,
+            repeat,
+            shuffled,
+            eq,
+        };
+
+        let path = self.playback_state_path();
+        let Ok(json) = serde_json::to_vec(&snap) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&tmp, &json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    async fn restore_playback_state(&self) {
+        let path = self.playback_state_path();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_slice::<PersistedPlayback>(&bytes) else {
+            return;
+        };
+
+        let cur_key = self.current_account_key().await;
+        if saved.account_key != cur_key {
+            return;
+        }
+
+        let _ = self.send_player(PlayerCmd::SetVolume(saved.volume)).await;
+        let _ = self.send_player(PlayerCmd::SetMuted(saved.muted)).await;
+        let _ = self.send_player(PlayerCmd::SetEq(saved.eq.clone())).await;
+
+        {
+            let mut pb = self.playback.write().await;
+            pb.volume = saved.volume;
+            pb.muted = saved.muted;
+            pb.repeat = saved.repeat;
+            pb.shuffled = saved.shuffled;
+            pb.eq = saved.eq;
+            pb.playing = false;
+            pb.buffering = false;
+            pb.track_loaded = false;
+            pb.ended = false;
+            pb.at_ms = now_ms();
+
+            if !saved.queue_items.is_empty()
+                && saved.queue_index >= 0
+                && (saved.queue_index as usize) < saved.queue_items.len()
+            {
+                pb.position = saved.position.max(0.0);
+                pb.duration = saved.duration.max(0.0);
+            }
+        }
+
+        if !saved.queue_items.is_empty()
+            && saved.queue_index >= 0
+            && (saved.queue_index as usize) < saved.queue_items.len()
+        {
+            let mut q = self.queue.write().await;
+            q.items = saved.queue_items;
+            q.index = saved.queue_index;
+            q.version += 1;
+            info!(
+                "restored previous session ({} queued tracks, paused at {:.1}s)",
+                q.items.len(),
+                saved.position
+            );
         }
     }
 
