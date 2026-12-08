@@ -2,13 +2,6 @@
 
 A lightweight backlog of ideas for making Swampbox the best way to listen to YouTube Music on Omarchy.
 
-## Up Next (High Impact)
-
-- [x] **Gapless playback & next-track prefetch** — Pre-resolve the next track's stream URL and buffer its first 256 KB chunk ~10–15 s before the current track finishes for true gapless album transitions and instant skips.
-- [x] **Per-track loudness normalization (`loudnessDb`)** — Read `playerConfig.audioConfig.loudnessDb` from InnerTube's `/player` response and apply it in `player.rs`'s gain stage so tracks play at a consistent volume without coloring the sound.
-- [x] **Auto-heal expired stream URLs after long pauses** — Catch HTTP 403/410 from expired `googlevideo.com` URLs on resume, transparently re-resolve the track, and seek back to the saved timestamp.
-- [x] **Richer in-app keyboard shortcuts** — Full keyboard navigation inside the Mini-Player and submenus/drawers (play/pause, seek/skip, volume/mute, like, repeat/shuffle, toggling EQ/Queue/Sleep/Output drawers, switching CD Wheel/Cover Flow & Compact/Full, and navigating inside drawers/library submenus).
-
 ## Distribution & Dependencies
 
 - [ ] **Prebuilt binaries via GitHub Releases** — Add a GitHub Actions workflow to publish `x86_64` binaries on tagged releases, with `bin/swampbox` downloading the matching binary and falling back to `cargo build` if unavailable.
@@ -31,4 +24,11 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 - [ ] **Split `engine.rs` and `player.rs` into submodules** — Separate `player.rs` (DSP/EQ, SPSC ring, HTTP range source, PipeWire FFI) and `engine.rs` (queue/playback, InnerTube handlers, persistence) into smaller focused modules.
 - [ ] **Resolve `i18n/en.json` usage** — `BarWidget.qml` loads `i18n/en.json`, but QML strings are currently hardcoded English; either wire translations through or drop the unused scaffolding.
 - [ ] **Sync version strings** — Replace hardcoded `"Swampbox/2.0"` user-agent in `art.rs` with `swampbox_core::VERSION` and keep `Cargo.toml` / `manifest.json` / `Model.js` versions in lockstep.
+
+## Recently Shipped
+
+- [x] **Gapless playback & next-track prefetch** — Pre-resolves the next track's stream URL and buffers its first 256 KB chunk ~15 s before track end for sample-accurate gapless transitions and instant skips.
+- [x] **Per-track loudness normalization (`loudnessDb`)** — Reads per-format / `audioConfig.loudnessDb` from InnerTube's `/player` response and applies attenuate-only `-14 LUFS` normalization in `player.rs` (with a live Settings toggle).
+- [x] **Auto-heal expired stream URLs after long pauses** — Catches HTTP 403/410 from expired `googlevideo.com` URLs on resume, transparently re-resolves the track, and seeks back to the saved timestamp.
+- [x] **Full in-app keyboard navigation** — WCAG-inspired `Tab`/`Shift+Tab`, `Arrow`, `Enter`/`Space`, and `Esc` focus navigation with visible focus rings across the Mini-Player, inline drawers (EQ/Queue/Sleep/Output), Library Panel (shelves, grids, lists, Lyrics, Settings), and Save to Playlist dialog.
 

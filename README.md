@@ -18,7 +18,8 @@ Most third-party Youtube Music desktop music players wrap a full web browser in 
 
 - 🎛️ **Right in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
 - 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, toggle between a spinning CD wheel and Cover Flow, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
-- 📚 **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with keyboard navigation, synced lyrics, and save-to-playlist support.
+- 🎶 **Gapless & balanced sound:** Pre-resolves and buffers the next track ~15 seconds early for seamless gapless transitions and instant skips, normalizes per-track loudness to YouTube's `-14 LUFS` target (`loudnessDb`, toggleable in Settings), and automatically heals expired stream URLs after long pauses.
+- 📚 **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with full `Tab` / arrow-key navigation across every control, synced lyrics, and save-to-playlist support.
 - 🎧 **Picks up where you left off:** Remembers your song, queue, timestamp, volume, and equalizer settings across restarts. Works naturally with media keys, Bluetooth headphones, and YouTube Brand Accounts / channels.
 
 ---
@@ -81,15 +82,16 @@ omarchy restart shell
 | `Super + Alt + B` | Previous track |
 | `Super + Alt + L` | Like / unlike current song |
 
-### Library keyboard navigation
+### In-app keyboard navigation *(Mini-Player, Drawers & Library Panel)*
 | Key | Action |
 | :--- | :--- |
-| `1`–`6` | Switch tabs (`Home`, `Library`, `Queue`, `Lyrics`, `History`, `Settings`) |
-| `/` | Focus search |
-| `↑` / `↓` or `j` / `k` | Move selection |
-| `Enter` | Play track or open item |
-| `Space` | Play / Pause |
-| `Backspace` / `Esc` | Go back / close |
+| `Tab` / `Shift + Tab` | Move focus across all buttons, toggles, sliders, drawers, and dialogs |
+| `Enter` / `Space` | Activate focused control, toggle switch, or play/open highlighted item *(or Play/Pause when no control is focused)* |
+| `↑` `↓` `←` `→` *(or `j` / `k`)* | Navigate lists, Home shelves, Library grids, Lyrics, and adjust focused sliders/EQ bands *(or seek/volume in Mini-Player)* |
+| `/` or `Ctrl + F` | Jump to search |
+| `1`–`6` | Switch Library tabs (`Home`, `Library`, `Queue`, `Lyrics`, `History`, `Settings`) |
+| `Ctrl + ↑` / `↓` · `Delete` | Reorder / remove highlighted track in Queue |
+| `Backspace` / `Esc` | Go back / close dialog, drawer, or popup |
 
 ---
 
@@ -123,7 +125,7 @@ BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
                                                          └── Session & playback state (0600 JSON, background cookie rotation)
 ```
 
-- 🔊 **Audio pipeline:** Streams 256 KB HTTP byte-range chunks (`reqwest`) into `symphonia` (`mkv`, `isomp4`, `aac`) and `libopus`, then feeds a 256 KB lock-free SPSC ring buffer into a real-time `libpipewire-0.3` playback node (`Swampbox`, `media.role=Music`). EQ, preamp, gain ramping, and RMS loudness normalization run in pure Rust inside the audio callback.
+- 🔊 **Audio pipeline:** Streams 256 KB HTTP byte-range chunks (`reqwest`) into `symphonia` (`mkv`, `isomp4`, `aac`) and `libopus`, pre-buffers the next track ~15 s before track end for sample-accurate gapless ring handoff, and feeds a 256 KB lock-free SPSC ring buffer into a real-time `libpipewire-0.3` playback node (`Swampbox`, `media.role=Music`). EQ, preamp, per-track `loudnessDb` normalization, smooth gain ramping, and optional RMS loudness compression run in pure Rust inside the audio callback.
 - 🧩 **Stream solving:** Bundles official Unlicense `yt-dlp/ejs` and wakes a tiny Node worker only when resolving a track URL, exiting automatically after 30 seconds of idle time (`0 MB` steady-state RAM).
 - 🔒 **Privacy & local files:** Session cookies and playback state are stored `0600` under `~/.local/share/ogremagi.swampbox/`. Caches live in `~/.cache/ogremagi.swampbox/`, and the RPC socket (`0600`) lives in `/run/user/$UID/ogremagi.swampbox/bridge.sock`. The artwork proxy binds strictly to `127.0.0.1` and allowlists YouTube/Google HTTPS image hosts. Zero telemetry.
 
