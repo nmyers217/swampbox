@@ -300,7 +300,7 @@ impl EngineController {
             rt.tasks = tasks;
         }
 
-        self.refresh_account_from_store().await;
+        self.refresh_account_from_store(false).await;
         self.set_engine_status(EngineStatus::Ready, "").await;
         self.broadcast_player().await;
         self.broadcast_queue().await;
@@ -393,7 +393,7 @@ impl EngineController {
                         warn!("failed to save login session: {e}");
                     } else {
                         let _ = this.auth.rotate_cookies(this.innertube.http()).await;
-                        this.refresh_account_from_store().await;
+                        this.refresh_account_from_store(true).await;
                     }
                 }
                 Err(e) => {
@@ -464,7 +464,7 @@ impl EngineController {
             q.continuation.clear();
             q.version += 1;
         }
-        self.refresh_account_from_store().await;
+        self.refresh_account_from_store(false).await;
         self.broadcast_queue().await;
         self.broadcast_player().await;
         Ok(self.account_snap.read().await.clone())
@@ -506,7 +506,7 @@ impl EngineController {
         self.signout().await
     }
 
-    async fn refresh_account_from_store(&self) {
+    async fn refresh_account_from_store(&self, adopt_default: bool) {
         if !self.auth.is_signed_in().await {
             let empty = AccountSnapshot::default();
             *self.account_snap.write().await = empty.clone();
@@ -516,12 +516,13 @@ impl EngineController {
             return;
         }
 
-        // Discover all channels first; if no explicit page_id is stored yet (fresh login),
-        // adopt whichever channel Google marked `isSelected: true`.
+        // Discover all channels; only auto-adopt Google's `isSelected` channel on fresh login,
+        // never when the user explicitly selected their primary account (`page_id = ""`).
         let mut page_id = self.auth.page_id().await.unwrap_or_default();
         if let Ok(switcher) = self.innertube.get_account_switcher(10).await {
             let mut list = parse::parse_account_channels(&switcher);
-            if page_id.is_empty()
+            if adopt_default
+                && page_id.is_empty()
                 && let Some(sel) = list.iter().find(|c| c.selected && !c.page_id.is_empty())
             {
                 page_id = sel.page_id.clone();

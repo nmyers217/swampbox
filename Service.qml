@@ -461,8 +461,15 @@ Item {
       }
     } else if (msg.event === "account" && msg.data) {
       account = msg.data
-      if (account.signedIn) refreshAccountDetails()
-      else accountDetails = ({ name: "", email: "", avatar: "" })
+      if (account.signedIn) {
+        accountDetails = ({
+          name: account.name || "",
+          email: account.email || "",
+          avatar: account.avatar || ""
+        })
+      } else {
+        accountDetails = ({ name: "", email: "", avatar: "" })
+      }
     } else if (msg.event === "channels" && msg.data) {
       channels = Array.isArray(msg.data) ? msg.data : []
     } else if (msg.event === "player" && msg.data) {
