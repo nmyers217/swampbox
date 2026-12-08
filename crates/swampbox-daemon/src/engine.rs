@@ -330,7 +330,10 @@ impl EngineController {
     }
 
     pub async fn stop(&self) -> Result<()> {
-        self.save_playback_state().await;
+        let was_running = self.runtime.lock().await.player.is_some();
+        if was_running {
+            self.save_playback_state().await;
+        }
         let (player, tasks, cancel) = {
             let mut rt = self.runtime.lock().await;
             (
