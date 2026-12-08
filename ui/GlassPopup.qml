@@ -19,8 +19,27 @@ Item {
   property bool calmMotion: false
   property Item focusTarget: null
   property bool dismissOnEscape: true
+  property bool focusPrimed: false
 
   default property alias body: bodyHost.children
+
+  Timer {
+    id: focusPrimeTimer
+    interval: 60
+    onTriggered: {
+      root.focusPrimed = true
+      if (root.open && root.focusTarget) root.focusTarget.forceActiveFocus()
+    }
+  }
+
+  function primeKeyboardFocus() {
+    focusPrimeTimer.stop()
+    focusPrimed = false
+    if (open && acceptsKeyboardFocus) {
+      focusPrimeTimer.start()
+      if (focusTarget) Qt.callLater(function() { if (root.open && root.focusTarget) root.focusTarget.forceActiveFocus() })
+    }
+  }
 
   readonly property var coordinatorKey: owner || root
   readonly property var anchorWindow: anchorItem ? anchorItem.QsWindow.window : null
@@ -41,8 +60,10 @@ Item {
     if (!bar) return
     if (open) {
       if (typeof bar.requestPopout === "function") bar.requestPopout(coordinatorKey)
-      if (focusTarget) Qt.callLater(function() { if (root.open && root.focusTarget) root.focusTarget.forceActiveFocus() })
+      primeKeyboardFocus()
     } else {
+      focusPrimeTimer.stop()
+      focusPrimed = false
       if (typeof bar.releasePopout === "function" && bar.activePopout === coordinatorKey) {
         bar.releasePopout(coordinatorKey)
       }
@@ -84,7 +105,17 @@ Item {
     WlrLayershell.namespace: "swampbox-glass"
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.exclusionMode: ExclusionMode.Ignore
-    WlrLayershell.keyboardFocus: (root.open && root.acceptsKeyboardFocus) ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+    // Prime with Exclusive on every open so Hyprland always hands keyboard focus
+    // immediately (even when reopening a warm surface), then settle on OnDemand.
+    WlrLayershell.keyboardFocus: (root.open && root.acceptsKeyboardFocus)
+      ? (root.focusPrimed ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.Exclusive)
+      : WlrKeyboardFocus.None
+
+    onVisibleChanged: {
+      if (visible && root.open && root.acceptsKeyboardFocus) {
+        root.primeKeyboardFocus()
+      }
+    }
 
     anchors {
       top: true
