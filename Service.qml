@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Services.Pipewire
 import qs.Commons
@@ -313,6 +314,27 @@ Item {
   readonly property bool wantGlobalKeys: String(setting("globalKeys", true)) !== "false"
 
   onWantGlobalKeysChanged: syncGlobalKeys()
+
+  // Re-apply runtime hotkeys whenever Hyprland reloads its config (theme switch,
+  // monitor change, hyprctl reload, etc.) since reloads clear runtime eval binds.
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      if (event && String(event.name) === "configreloaded" && root.wantGlobalKeys) {
+        root.syncGlobalKeys()
+      }
+    }
+  }
+
+  // Brief delay on startup avoids racing with the previous instance's
+  // Component.onDestruction KEYS_OFF_LUA during a live plugin reload.
+  Timer {
+    id: initialKeysTimer
+    interval: 300
+    repeat: false
+    running: true
+    onTriggered: root.syncGlobalKeys()
+  }
 
   function syncGlobalKeys() {
     if (!wantGlobalKeys) {
@@ -633,7 +655,6 @@ Item {
     })
   }
 
-  Component.onCompleted: syncGlobalKeys()
   Component.onDestruction: {
     Quickshell.execDetached(["/usr/bin/hyprctl", "eval", Model.KEYS_OFF_LUA])
   }
