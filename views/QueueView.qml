@@ -14,7 +14,27 @@ Item {
   property bool loadingMore: false
 
   function moveCursor(delta) { rowList.moveCursor(delta) }
+  function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
+  function jumpEdge(toEnd) { rowList.jumpEdge(toEnd) }
   function activateCurrent() { rowList.activateCurrent() }
+  function currentItem() { return rowList.currentItem() }
+  function currentRow() { return rowList.currentRow() }
+  function moveSelectedInQueue(delta) {
+    const r = rowList.currentRow()
+    if (!svc || !r || r.automix || r.current || typeof r.queueIndex !== "number") return false
+    const fromIdx = r.queueIndex
+    const toIdx = fromIdx + (delta > 0 ? 1 : -1)
+    if (toIdx < 0) return false
+    svc.queueMove(fromIdx, toIdx)
+    rowList.moveCursor(delta)
+    return true
+  }
+  function removeSelectedFromQueue() {
+    const r = rowList.currentRow()
+    if (!svc || !r || r.current || typeof r.queueIndex !== "number") return false
+    svc.queueRemove(r.queueIndex, !!r.automix)
+    return true
+  }
 
   readonly property var queueRows: svc ? Model.upNextRows(svc.queue) : []
 

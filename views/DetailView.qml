@@ -22,7 +22,11 @@ Item {
   signal radioItem(var item)
 
   function moveCursor(delta) { rowList.moveCursor(delta) }
+  function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
+  function jumpEdge(toEnd) { rowList.jumpEdge(toEnd) }
   function activateCurrent() { rowList.activateCurrent() }
+  function currentItem() { return rowList.currentItem() }
+  function currentRow() { return rowList.currentRow() }
 
   function open(id) {
     if (!id || !svc) return

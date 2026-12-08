@@ -21,8 +21,26 @@ Item {
   property var cache: ({})
   property var currentData: null
 
+  readonly property var sectionKeys: ["playlists", "songs", "albums", "artists"]
+
   function moveCursor(delta) { rowList.moveCursor(delta) }
+  function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
+  function jumpEdge(toEnd) { rowList.jumpEdge(toEnd) }
   function activateCurrent() { rowList.activateCurrent() }
+  function currentItem() { return rowList.currentItem() }
+  function currentRow() { return rowList.currentRow() }
+  function cycleSubSection(delta) {
+    const idx = sectionKeys.indexOf(section)
+    const next = ((idx < 0 ? 0 : idx) + (delta > 0 ? 1 : -1) + sectionKeys.length) % sectionKeys.length
+    loadSection(sectionKeys[next], false)
+    return true
+  }
+  function toggleViewMode() {
+    if (section === "songs") return false
+    gridMode = !gridMode
+    return true
+  }
+  function refreshCurrent() { loadSection(section, true) }
 
   readonly property var computedRows: {
     if (!currentData) return []

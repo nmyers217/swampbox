@@ -22,6 +22,26 @@ Item {
     { key: "engine", label: "Engine & System", glyph: "gear" }
   ]
 
+  function cycleSubSection(delta) {
+    let idx = 0
+    for (let i = 0; i < navSections.length; i++) {
+      if (navSections[i].key === section) { idx = i; break }
+    }
+    const next = (idx + (delta > 0 ? 1 : -1) + navSections.length) % navSections.length
+    section = navSections[next].key
+    settingsFlick.contentY = 0
+    return true
+  }
+
+  function moveCursor(delta) {
+    const maxY = Math.max(0, settingsFlick.contentHeight - settingsFlick.height)
+    settingsFlick.contentY = Math.max(0, Math.min(maxY, settingsFlick.contentY + delta * 56))
+  }
+
+  function jumpEdge(toEnd) {
+    settingsFlick.contentY = toEnd ? Math.max(0, settingsFlick.contentHeight - settingsFlick.height) : 0
+  }
+
   function settingBool(key, fallback) {
     return svc ? String(svc.setting(key, fallback)) === "true" : fallback
   }
@@ -159,6 +179,7 @@ Item {
     }
 
     Flickable {
+      id: settingsFlick
       width: Math.max(200, parent.width - 178)
       height: parent.height
       clip: true
@@ -454,6 +475,45 @@ Item {
 
           ToggleList {
             items: [{ key: "globalKeys", label: "Global shortcuts (Super+Alt+M/P/N/B/L)", def: true }]
+          }
+
+          Rectangle {
+            width: parent.width
+            height: keysCol.implicitHeight + 16
+            radius: 10
+            color: SwampTheme.Palette.fill
+            border.width: 1
+            border.color: SwampTheme.Palette.hairline
+
+            Column {
+              id: keysCol
+              anchors.fill: parent
+              anchors.margins: 8
+              spacing: 3
+
+              UI.CrispText { text: "In-App Keyboard Shortcuts"; role: "caption"; font.weight: Font.Bold }
+              UI.CrispText {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                elide: Text.ElideNone
+                text: "Playback: Space Play/Pause · N/P or Shift+←/→ Next/Prev · ←/→ Seek ±5s · ↑/↓ or +/- Volume · M Mute · F Like · D Dislike · R Repeat · S Shuffle"
+                role: "caption"
+              }
+              UI.CrispText {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                elide: Text.ElideNone
+                text: "Mini-Player: Q Queue · E EQ (←/→ band, ↑/↓ dB, [/] preset, X toggle, 0 reset) · T Sleep · O Output · V Wheel/Flow · C Compact · / Search · 1–6 Panel"
+                role: "caption"
+              }
+              UI.CrispText {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                elide: Text.ElideNone
+                text: "Library Panel: 1–6 / Tab Tabs · / Search · B Mini-Player · ↑↓←→/HJKL Navigate · Enter Play/Open · [/] Submenus · V Grid/List · A Queue · Shift+A Play Next · W Save · G Radio · Ctrl+↑/↓ Reorder · X/Del Remove"
+                role: "caption"
+              }
+            }
           }
 
           Flow {

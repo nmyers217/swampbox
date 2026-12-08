@@ -7,7 +7,7 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 - [x] **Gapless playback & next-track prefetch** — Pre-resolve the next track's stream URL and buffer its first 256 KB chunk ~10–15 s before the current track finishes for true gapless album transitions and instant skips.
 - [x] **Per-track loudness normalization (`loudnessDb`)** — Read `playerConfig.audioConfig.loudnessDb` from InnerTube's `/player` response and apply it in `player.rs`'s gain stage so tracks play at a consistent volume without coloring the sound.
 - [x] **Auto-heal expired stream URLs after long pauses** — Catch HTTP 403/410 from expired `googlevideo.com` URLs on resume, transparently re-resolve the track, and seek back to the saved timestamp.
-- [ ] **Richer in-app keyboard shortcuts** — Full keyboard navigation inside the Mini-Player and submenus/drawers (play/pause, seek/skip, volume/mute, like, repeat/shuffle, toggling EQ/Queue/Sleep/Output drawers, switching CD Wheel/Cover Flow & Compact/Full, and navigating inside drawers/library submenus).
+- [x] **Richer in-app keyboard shortcuts** — Full keyboard navigation inside the Mini-Player and submenus/drawers (play/pause, seek/skip, volume/mute, like, repeat/shuffle, toggling EQ/Queue/Sleep/Output drawers, switching CD Wheel/Cover Flow & Compact/Full, and navigating inside drawers/library submenus).
 
 ## Distribution & Dependencies
 

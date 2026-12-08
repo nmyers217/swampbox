@@ -17,10 +17,41 @@ Item {
   property string plainBody: ""
   property string sourceText: ""
   property bool loading: false
+  property int cursor: -1
 
   readonly property int activeLine: (kind === "timed" && svc)
     ? Model.lyricIndex(lines, svc.livePosition * 1000)
     : -1
+
+  function moveCursor(delta) {
+    if (kind === "timed" && lines.length > 0) {
+      const base = cursor >= 0 ? cursor : Math.max(0, activeLine)
+      cursor = Math.max(0, Math.min(lines.length - 1, base + delta))
+      timedList.positionViewAtIndex(cursor, ListView.Contain)
+    } else if (kind === "plain") {
+      const maxY = Math.max(0, plainFlick.contentHeight - plainFlick.height)
+      plainFlick.contentY = Math.max(0, Math.min(maxY, plainFlick.contentY + delta * 48))
+    }
+  }
+
+  function jumpEdge(toEnd) {
+    if (kind === "timed" && lines.length > 0) {
+      cursor = toEnd ? lines.length - 1 : 0
+      timedList.positionViewAtIndex(cursor, ListView.Contain)
+    } else if (kind === "plain") {
+      plainFlick.contentY = toEnd ? Math.max(0, plainFlick.contentHeight - plainFlick.height) : 0
+    }
+  }
+
+  function activateCurrent() {
+    if (kind === "timed" && cursor >= 0 && cursor < lines.length && svc) {
+      const line = lines[cursor]
+      if (line && line.t >= 0) {
+        svc.seek(line.t / 1000)
+        cursor = -1
+      }
+    }
+  }
 
   function fetchForCurrent() {
     if (!svc || !svc.engineReady || !svc.hasTrack) {
@@ -55,7 +86,7 @@ Item {
   onActiveChanged: if (active) fetchForCurrent()
 
   onActiveLineChanged: {
-    if (activeLine >= 0 && timedList.visible) {
+    if (activeLine >= 0 && timedList.visible && cursor < 0) {
       timedList.positionViewAtIndex(activeLine, ListView.Center)
     }
   }
@@ -78,17 +109,24 @@ Item {
     model: root.lines
     highlightMoveDuration: Style.duration(220)
 
-    delegate: Item {
+    delegate: Rectangle {
       required property int index
       required property var modelData
       readonly property bool isCurrent: index === root.activeLine
+      readonly property bool isFocused: index === root.cursor
       width: ListView.view.width
       height: lineText.implicitHeight + 10
+      radius: 8
+      color: isFocused ? SwampTheme.Palette.selected : "transparent"
+      border.width: isFocused ? 1 : 0
+      border.color: SwampTheme.Palette.accent
 
       UI.CrispText {
         id: lineText
         anchors.left: parent.left
         anchors.right: parent.right
+        anchors.leftMargin: 6
+        anchors.rightMargin: 6
         anchors.verticalCenter: parent.verticalCenter
         wrapMode: Text.WordWrap
         elide: Text.ElideNone
@@ -96,14 +134,17 @@ Item {
         role: isCurrent ? "hero" : "title"
         font.weight: isCurrent ? Font.Bold : Font.Normal
         color: isCurrent ? SwampTheme.Palette.accent : SwampTheme.Palette.secondary
-        opacity: isCurrent ? 1.0 : (index < root.activeLine ? 0.45 : 0.78)
+        opacity: (isCurrent || isFocused) ? 1.0 : (index < root.activeLine ? 0.45 : 0.78)
         Behavior on opacity { NumberAnimation { duration: Style.duration(160) } }
       }
 
       MouseArea {
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
-        onClicked: if (root.svc && modelData.t >= 0) root.svc.seek(modelData.t / 1000)
+        onClicked: {
+          root.cursor = -1
+          if (root.svc && modelData.t >= 0) root.svc.seek(modelData.t / 1000)
+        }
       }
     }
 
@@ -120,6 +161,7 @@ Item {
 
   // Plain text lyrics fallback
   Flickable {
+    id: plainFlick
     visible: root.kind === "plain"
     anchors.fill: parent
     anchors.margins: 8

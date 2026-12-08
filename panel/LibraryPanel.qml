@@ -29,10 +29,15 @@ UI.GlassPopup {
 
   onOpenChanged: {
     if (open) {
-      if (initialTab) tab = initialTab
       detailStack = []
+      if (initialTab === "search") {
+        tab = "home"
+        Qt.callLater(function() { homeView.focusSearch() })
+      } else {
+        if (initialTab) tab = initialTab
+        Qt.callLater(function() { keyRoot.forceActiveFocus() })
+      }
       if (svc) svc.positionObservers += 1
-      Qt.callLater(function() { keyRoot.forceActiveFocus() })
     } else {
       if (svc) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
     }
@@ -81,7 +86,9 @@ UI.GlassPopup {
       case "home": return homeView
       case "library": return libraryView
       case "queue": return queueView
+      case "lyrics": return lyricsView
       case "history": return historyView
+      case "settings": return settingsView
       default: return null
     }
   }
@@ -101,19 +108,31 @@ UI.GlassPopup {
     focus: true
 
     Keys.onPressed: function(event) {
-      if (event.key === Qt.Key_Escape) {
-        if (saveDialog.visible) { saveDialog.track = null }
+      const k = event.key
+      const shift = !!(event.modifiers & Qt.ShiftModifier)
+      const ctrl = !!(event.modifiers & Qt.ControlModifier)
+
+      if (k === Qt.Key_Escape) {
+        if (saveDialog.visible) { saveDialog.track = null; keyRoot.forceActiveFocus() }
         else if (root.showingDetail) { root.popDetail() }
         else { root.close() }
         event.accepted = true
         return
       }
-      if (saveDialog.visible) return
+      if (saveDialog.visible) {
+        if (saveDialog.handleKey(event)) {
+          if (!saveDialog.visible) keyRoot.forceActiveFocus()
+          event.accepted = true
+        }
+        return
+      }
 
       const tabKeys = [Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6]
       const tabNames = ["home", "library", "queue", "lyrics", "history", "settings"]
-      const tabIdx = tabKeys.indexOf(event.key)
-      if (event.key === Qt.Key_Slash) {
+      const tabIdx = tabKeys.indexOf(k)
+      const v = root.activeView()
+
+      if (k === Qt.Key_Slash) {
         root.detailStack = []
         root.tab = "home"
         homeView.focusSearch()
@@ -122,18 +141,109 @@ UI.GlassPopup {
         root.detailStack = []
         root.tab = tabNames[tabIdx]
         event.accepted = true
-      } else if (event.key === Qt.Key_Down || event.key === Qt.Key_J || event.key === Qt.Key_Up || event.key === Qt.Key_K) {
-        const v = root.activeView()
-        const delta = (event.key === Qt.Key_Down || event.key === Qt.Key_J) ? 1 : -1
-        if (v && typeof v.moveCursor === "function") { v.moveCursor(delta); event.accepted = true }
-      } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-        const v = root.activeView()
-        if (v && typeof v.activateCurrent === "function") { v.activateCurrent(); event.accepted = true }
-      } else if (event.key === Qt.Key_Backspace && root.showingDetail) {
+      } else if (k === Qt.Key_Tab || k === Qt.Key_Backtab) {
+        const cur = tabNames.indexOf(root.tab)
+        const step = (k === Qt.Key_Backtab || shift) ? -1 : 1
+        root.detailStack = []
+        root.tab = tabNames[((cur < 0 ? 0 : cur) + step + tabNames.length) % tabNames.length]
+        event.accepted = true
+      } else if (k === Qt.Key_B) {
+        root.backToMiniRequested()
+        event.accepted = true
+      } else if (k === Qt.Key_Backspace && root.showingDetail) {
         root.popDetail()
         event.accepted = true
-      } else if (event.key === Qt.Key_Space && root.svc) {
+      } else if (k === Qt.Key_BracketLeft || k === Qt.Key_BracketRight) {
+        if (v && typeof v.cycleSubSection === "function" && v.cycleSubSection(k === Qt.Key_BracketRight ? 1 : -1)) {
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_V && v && typeof v.toggleViewMode === "function") {
+        if (v.toggleViewMode()) event.accepted = true
+      } else if (ctrl && k === Qt.Key_R && v && typeof v.refreshCurrent === "function") {
+        v.refreshCurrent()
+        event.accepted = true
+      } else if ((ctrl && (k === Qt.Key_Up || k === Qt.Key_Down)) || (shift && (k === Qt.Key_K || k === Qt.Key_J))) {
+        if (root.tab === "queue" && !root.showingDetail) {
+          const delta = (k === Qt.Key_Down || k === Qt.Key_J) ? 1 : -1
+          if (queueView.moveSelectedInQueue(delta)) event.accepted = true
+        }
+      } else if (shift && (k === Qt.Key_Up || k === Qt.Key_Down)) {
+        if (root.svc) {
+          const step = k === Qt.Key_Up ? 1 : -1
+          root.svc.setVolume(Math.max(0, Math.min(100, root.svc.volume + step * 5)))
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_Down || k === Qt.Key_J || k === Qt.Key_Up || k === Qt.Key_K) {
+        const delta = (k === Qt.Key_Down || k === Qt.Key_J) ? 1 : -1
+        if (v && typeof v.moveCursor === "function") { v.moveCursor(delta); event.accepted = true }
+      } else if (k === Qt.Key_PageDown || (ctrl && k === Qt.Key_D)) {
+        if (v && typeof v.moveCursor === "function") { v.moveCursor(8); event.accepted = true }
+      } else if (k === Qt.Key_PageUp || (ctrl && k === Qt.Key_U)) {
+        if (v && typeof v.moveCursor === "function") { v.moveCursor(-8); event.accepted = true }
+      } else if (k === Qt.Key_Home || k === Qt.Key_End) {
+        if (v && typeof v.jumpEdge === "function") { v.jumpEdge(k === Qt.Key_End); event.accepted = true }
+      } else if (shift && (k === Qt.Key_Left || k === Qt.Key_Right)) {
+        if (root.svc) {
+          root.svc.transport(k === Qt.Key_Right ? "next" : "previous")
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_Left || k === Qt.Key_H || k === Qt.Key_Right || k === Qt.Key_L) {
+        const delta = (k === Qt.Key_Right || k === Qt.Key_L) ? 1 : -1
+        if (v && typeof v.moveHorizontal === "function" && v.moveHorizontal(delta)) {
+          event.accepted = true
+        } else if (v && typeof v.cycleSubSection === "function" && v.cycleSubSection(delta)) {
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_Return || k === Qt.Key_Enter) {
+        if (v && typeof v.activateCurrent === "function") { v.activateCurrent(); event.accepted = true }
+      } else if (k === Qt.Key_Delete || k === Qt.Key_X) {
+        if (root.tab === "queue" && !root.showingDetail && queueView.removeSelectedFromQueue()) {
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_A) {
+        const it = (v && typeof v.currentItem === "function") ? v.currentItem() : null
+        if (it && it.videoId) {
+          root.queueAdd(it, shift ? "next" : "end")
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_W) {
+        const it = (v && typeof v.currentItem === "function") ? v.currentItem() : null
+        if (it && it.videoId) {
+          saveDialog.openFor(it)
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_G) {
+        const it = (v && typeof v.currentItem === "function") ? v.currentItem() : null
+        if (it && it.videoId) {
+          root.startRadio(it)
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_Space && root.svc) {
         root.svc.transport("toggle")
+        event.accepted = true
+      } else if (k === Qt.Key_N && root.svc) {
+        root.svc.transport("next")
+        event.accepted = true
+      } else if (k === Qt.Key_P && root.svc) {
+        root.svc.transport("previous")
+        event.accepted = true
+      } else if ((k === Qt.Key_Plus || k === Qt.Key_Equal) && root.svc) {
+        root.svc.setVolume(Math.max(0, Math.min(100, root.svc.volume + 5)))
+        event.accepted = true
+      } else if (k === Qt.Key_Minus && root.svc) {
+        root.svc.setVolume(Math.max(0, Math.min(100, root.svc.volume - 5)))
+        event.accepted = true
+      } else if (k === Qt.Key_M && root.svc) {
+        root.svc.setMuted(!root.svc.muted)
+        event.accepted = true
+      } else if (k === Qt.Key_F && root.svc) {
+        root.svc.toggleLike()
+        event.accepted = true
+      } else if (k === Qt.Key_R && root.svc) {
+        root.svc.cycleRepeat()
+        event.accepted = true
+      } else if (k === Qt.Key_S && root.svc) {
+        root.svc.toggleShuffle()
         event.accepted = true
       }
     }
@@ -213,6 +323,7 @@ UI.GlassPopup {
           onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
           onRadioItem: function(it) { root.startRadio(it) }
+          onReturnFocusRequested: keyRoot.forceActiveFocus()
         }
 
         Views.LibraryView {

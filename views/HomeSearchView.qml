@@ -17,22 +17,40 @@ Item {
   signal addToQueueItem(var item)
   signal saveToPlaylistItem(var item)
   signal radioItem(var item)
+  signal returnFocusRequested()
 
   property string query: ""
   property string filter: ""
   property var suggestions: []
+  property int suggestCursor: -1
   property var homeRows: []
   property var searchRows: []
   property bool loading: false
   property bool homeLoaded: false
 
+  readonly property var filterKeys: ["", "songs", "albums", "artists", "playlists", "videos"]
+
   function focusSearch() {
+    suggestCursor = -1
     searchInput.forceActiveFocus()
     searchInput.selectAll()
   }
 
   function moveCursor(delta) { rowList.moveCursor(delta) }
+  function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
+  function jumpEdge(toEnd) { rowList.jumpEdge(toEnd) }
   function activateCurrent() { rowList.activateCurrent() }
+  function currentItem() { return rowList.currentItem() }
+  function currentRow() { return rowList.currentRow() }
+
+  function cycleSubSection(delta) {
+    if (query === "") return false
+    const idx = filterKeys.indexOf(filter)
+    const next = ((idx < 0 ? 0 : idx) + (delta > 0 ? 1 : -1) + filterKeys.length) % filterKeys.length
+    filter = filterKeys[next]
+    runSearch(query, filter)
+    return true
+  }
 
   function loadHome() {
     if (!svc || !svc.engineReady) return
@@ -139,18 +157,48 @@ Item {
           font.hintingPreference: Font.PreferVerticalHinting
           selectByMouse: true
           clip: true
-          onTextEdited: suggestTimer.restart()
-          onAccepted: root.runSearch(text, root.filter)
-          Keys.onEscapePressed: {
+          onTextEdited: {
+            root.suggestCursor = -1
+            suggestTimer.restart()
+          }
+          onAccepted: {
+            if (root.suggestCursor >= 0 && root.suggestCursor < root.suggestions.length) {
+              const pick = root.suggestions[root.suggestCursor]
+              text = pick
+              root.suggestCursor = -1
+              root.runSearch(pick, root.filter)
+            } else {
+              root.runSearch(text, root.filter)
+            }
+            root.returnFocusRequested()
+          }
+          Keys.onDownPressed: function(event) {
+            if (root.suggestions.length > 0) {
+              root.suggestCursor = (root.suggestCursor + 1) % root.suggestions.length
+            } else {
+              root.returnFocusRequested()
+              rowList.moveCursor(1)
+            }
+            event.accepted = true
+          }
+          Keys.onUpPressed: function(event) {
+            if (root.suggestions.length > 0) {
+              root.suggestCursor = (root.suggestCursor - 1 + root.suggestions.length) % root.suggestions.length
+              event.accepted = true
+            }
+          }
+          Keys.onEscapePressed: function(event) {
             if (root.suggestions.length) {
               root.suggestions = []
+              root.suggestCursor = -1
             } else if (text !== "") {
               text = ""
               root.filter = ""
               root.runSearch("", "")
             } else {
-              focus = false
+              root.returnFocusRequested()
             }
+            event.accepted = true
           }
 
           UI.CrispText {
@@ -186,11 +234,16 @@ Item {
       Repeater {
         model: root.suggestions
         delegate: UI.HitButton {
+          required property int index
           required property string modelData
           label: modelData
+          active: root.suggestCursor === index
+          solid: root.suggestCursor === index
           onClicked: {
             searchInput.text = modelData
+            root.suggestCursor = -1
             root.runSearch(modelData, root.filter)
+            root.returnFocusRequested()
           }
         }
       }

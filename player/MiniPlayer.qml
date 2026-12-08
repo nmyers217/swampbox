@@ -36,9 +36,12 @@ UI.GlassPopup {
   calmMotion: calmMotionSetting
   cardWidth: small ? 324 : 364
   cardHeight: Math.round(mainCol.implicitHeight + 28)
+  dismissOnEscape: false
+  focusTarget: miniKeyRoot
 
   onOpenChanged: {
     if (!open) activeDrawer = ""
+    else Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
     if (svc) svc.positionObservers += open ? 1 : -1
   }
   Component.onDestruction: {
@@ -67,6 +70,107 @@ UI.GlassPopup {
     calmMotion: root.calmMotionSetting
     radius: 16
   }
+
+  Item {
+    id: miniKeyRoot
+    anchors.fill: parent
+    focus: true
+
+    Keys.onPressed: function(event) {
+      const k = event.key
+      const shift = !!(event.modifiers & Qt.ShiftModifier)
+
+      if (k === Qt.Key_Escape) {
+        if (root.activeDrawer !== "") root.activeDrawer = ""
+        else root.close()
+        event.accepted = true
+        return
+      }
+
+      // Let the open inline drawer consume directional / Enter / preset keys first.
+      if (root.activeDrawer !== "" && drawers.handleKey(event)) {
+        event.accepted = true
+        return
+      }
+
+      // Quick Library Panel tab jumps (1-6, /, G)
+      const tabKeys = [Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6]
+      const tabNames = ["home", "library", "queue", "lyrics", "history", "settings"]
+      const tabIdx = tabKeys.indexOf(k)
+      if (k === Qt.Key_Slash) {
+        root.openLibraryRequested("search")
+        event.accepted = true
+        return
+      }
+      if (tabIdx >= 0) {
+        root.openLibraryRequested(tabNames[tabIdx])
+        event.accepted = true
+        return
+      }
+      if (k === Qt.Key_G) {
+        root.openLibraryRequested("library")
+        event.accepted = true
+        return
+      }
+
+      // Inline drawers & view toggles
+      if (k === Qt.Key_Q) {
+        if (shift) root.openLibraryRequested("queue")
+        else root.toggleDrawer("queue")
+        event.accepted = true
+        return
+      }
+      if (k === Qt.Key_E) { root.toggleDrawer("eq"); event.accepted = true; return }
+      if (k === Qt.Key_T) { root.toggleDrawer("sleep"); event.accepted = true; return }
+      if (k === Qt.Key_O) { root.toggleDrawer("output"); event.accepted = true; return }
+      if (k === Qt.Key_V) { root.toggleArtworkStyle(); event.accepted = true; return }
+      if (k === Qt.Key_C) { root.toggleSize(); event.accepted = true; return }
+
+      if (!root.svc) return
+
+      // Playback, seek, volume, like/dislike, repeat, shuffle
+      if (k === Qt.Key_Space || k === Qt.Key_K) {
+        root.svc.transport("toggle")
+        event.accepted = true
+      } else if (k === Qt.Key_N || (shift && k === Qt.Key_Right)) {
+        root.svc.transport("next")
+        event.accepted = true
+      } else if (k === Qt.Key_P || (shift && k === Qt.Key_Left)) {
+        root.svc.transport("previous")
+        event.accepted = true
+      } else if (k === Qt.Key_Right || k === Qt.Key_L) {
+        if (root.svc.duration > 0) {
+          root.svc.seek(Math.min(root.svc.duration, root.svc.livePosition + 5))
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_Left || k === Qt.Key_H) {
+        if (root.svc.duration > 0) {
+          root.svc.seek(Math.max(0, root.svc.livePosition - 5))
+          event.accepted = true
+        }
+      } else if (k === Qt.Key_Up || k === Qt.Key_Plus || k === Qt.Key_Equal) {
+        root.svc.setVolume(Model.volumeAfter(root.svc.volume, 1))
+        event.accepted = true
+      } else if (k === Qt.Key_Down || k === Qt.Key_Minus) {
+        root.svc.setVolume(Model.volumeAfter(root.svc.volume, -1))
+        event.accepted = true
+      } else if (k === Qt.Key_M) {
+        root.svc.setMuted(!root.svc.muted)
+        event.accepted = true
+      } else if (k === Qt.Key_F) {
+        root.svc.toggleLike()
+        event.accepted = true
+      } else if (k === Qt.Key_D) {
+        root.svc.toggleDislike()
+        event.accepted = true
+      } else if (k === Qt.Key_R) {
+        root.svc.cycleRepeat()
+        event.accepted = true
+      } else if (k === Qt.Key_S) {
+        root.svc.toggleShuffle()
+        event.accepted = true
+      }
+    }
 
   Column {
     id: mainCol
@@ -293,10 +397,12 @@ UI.GlassPopup {
 
     // ---- Expandable Inline Drawers ----
     Drawers {
+      id: drawers
       width: parent.width
       svc: root.svc
       activeDrawer: root.activeDrawer
       onOpenFullQueueRequested: root.openLibraryRequested("queue")
     }
+  }
   }
 }

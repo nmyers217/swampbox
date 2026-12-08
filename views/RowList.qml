@@ -16,6 +16,7 @@ Item {
   //   { item, label?, n?, queueIndex?, current?, automix? }
   property var rows: []
   property int cursor: -1
+  property int colCursor: 0
   property bool queueMode: false
   property bool loading: false
   property string emptyText: "Nothing here yet"
@@ -29,23 +30,92 @@ Item {
   signal moveQueueItem(int fromIdx, int toIdx)
   signal removeQueueItem(int idx, bool automix)
 
+  readonly property int gridCols: Math.max(3, Math.floor((listView.width + 10) / 138))
+
+  function currentRow() {
+    return (cursor >= 0 && cursor < rows.length) ? rows[cursor] : null
+  }
+
+  function currentItem() {
+    const r = currentRow()
+    if (!r) return null
+    if (r.item) return r.item
+    if ((r.shelf || r.grid) && Array.isArray(r.items) && r.items.length > 0) {
+      return r.items[Math.max(0, Math.min(r.items.length - 1, colCursor))]
+    }
+    return null
+  }
+
   function moveCursor(delta) {
-    const next = Model.moveCursor(rows, cursor, delta)
+    const r = currentRow()
+    // Inside a wrapping grid, Up/Down steps by gridCols before leaving the grid row.
+    if (r && r.grid && Array.isArray(r.items) && r.items.length > 0) {
+      const targetCol = colCursor + (delta > 0 ? gridCols : -gridCols)
+      if (targetCol >= 0 && targetCol < r.items.length) {
+        colCursor = targetCol
+        listView.positionViewAtIndex(cursor, ListView.Contain)
+        return
+      }
+    }
+    const steps = Math.max(1, Math.abs(delta))
+    const dir = delta > 0 ? 1 : -1
+    let next = cursor
+    for (let s = 0; s < steps; s++) {
+      next = Model.moveCursor(rows, next, dir)
+    }
     if (next >= 0) {
       cursor = next
+      const nr = rows[cursor]
+      if (nr && (nr.shelf || nr.grid) && Array.isArray(nr.items) && nr.items.length > 0) {
+        colCursor = Math.max(0, Math.min(nr.items.length - 1, colCursor))
+      } else {
+        colCursor = 0
+      }
       listView.positionViewAtIndex(cursor, ListView.Contain)
     }
   }
 
+  function moveHorizontal(delta) {
+    const r = currentRow()
+    if (!r || (!r.shelf && !r.grid) || !Array.isArray(r.items) || r.items.length === 0) return false
+    const next = Math.max(0, Math.min(r.items.length - 1, colCursor + (delta > 0 ? 1 : -1)))
+    colCursor = next
+    return true
+  }
+
+  function jumpEdge(toEnd) {
+    const idx = toEnd ? Model.lastRow(rows) : Model.firstRow(rows)
+    if (idx < 0) return
+    cursor = idx
+    const r = rows[cursor]
+    if (toEnd && r && (r.shelf || r.grid) && Array.isArray(r.items) && r.items.length > 0) {
+      colCursor = r.items.length - 1
+    } else {
+      colCursor = 0
+    }
+    listView.positionViewAtIndex(cursor, ListView.Contain)
+  }
+
   function activateCurrent() {
-    if (cursor >= 0 && cursor < rows.length && rows[cursor] && rows[cursor].item) {
-      activateItem(rows[cursor])
+    const r = currentRow()
+    if (!r) return
+    if (r.item) {
+      activateItem(r)
+    } else if ((r.shelf || r.grid) && Array.isArray(r.items) && r.items.length > 0) {
+      const it = r.items[Math.max(0, Math.min(r.items.length - 1, colCursor))]
+      if (it) activateItem({ item: it })
     }
   }
 
   onRowsChanged: {
-    if (cursor >= rows.length || (cursor >= 0 && (!rows[cursor] || !rows[cursor].item))) {
+    if (cursor >= rows.length || cursor < 0 || !Model.isStop(rows[cursor])) {
       cursor = Model.firstRow(rows)
+      colCursor = 0
+    } else {
+      const r = rows[cursor]
+      if (r && (r.shelf || r.grid) && Array.isArray(r.items)) {
+        colCursor = Math.max(0, Math.min(Math.max(0, r.items.length - 1), colCursor))
+      }
     }
   }
 
@@ -53,11 +123,16 @@ Item {
     required property var modelData
     property real artRadius: 10
     property color idleColor: "transparent"
+    property bool focused: false
 
     Rectangle {
       anchors.fill: parent
       radius: 10
-      color: cardMouse.containsMouse ? SwampTheme.Palette.fillHover : parent.idleColor
+      color: parent.focused
+        ? SwampTheme.Palette.selected
+        : (cardMouse.containsMouse ? SwampTheme.Palette.fillHover : parent.idleColor)
+      border.width: parent.focused ? 1 : 0
+      border.color: SwampTheme.Palette.accent
       Behavior on color { ColorAnimation { duration: Style.duration(110) } }
     }
 
@@ -159,6 +234,7 @@ Item {
 
       // ---- Horizontal Artwork Shelf ----
       ListView {
+        id: shelfList
         visible: rowDelegate.isShelf
         anchors.fill: parent
         anchors.topMargin: 4
@@ -167,7 +243,22 @@ Item {
         spacing: 12
         clip: true
         model: rowDelegate.isShelf ? (rowDelegate.modelData.items || []) : []
-        delegate: ArtCard { width: 120; height: 162; artRadius: 10; idleColor: "transparent" }
+        Connections {
+          target: root
+          function onColCursorChanged() {
+            if (rowDelegate.isShelf && root.cursor === rowDelegate.index && root.colCursor >= 0) {
+              shelfList.positionViewAtIndex(root.colCursor, ListView.Contain)
+            }
+          }
+        }
+        delegate: ArtCard {
+          required property int index
+          width: 120
+          height: 162
+          artRadius: 10
+          idleColor: "transparent"
+          focused: root.cursor === rowDelegate.index && root.colCursor === index
+        }
       }
 
       // ---- Wrapping Artwork Grid (Library) ----
@@ -180,12 +271,19 @@ Item {
         anchors.topMargin: 4
         spacing: 10
 
-        readonly property int cols: Math.max(3, Math.floor((width + spacing) / 138))
+        readonly property int cols: root.gridCols
         readonly property real cellW: Math.floor((width - spacing * (cols - 1)) / cols)
 
         Repeater {
           model: rowDelegate.isGrid ? (rowDelegate.modelData.items || []) : []
-          delegate: ArtCard { width: gridFlow.cellW; height: gridFlow.cellW + 44; artRadius: 8; idleColor: SwampTheme.Palette.fill }
+          delegate: ArtCard {
+            required property int index
+            width: gridFlow.cellW
+            height: gridFlow.cellW + 44
+            artRadius: 8
+            idleColor: SwampTheme.Palette.fill
+            focused: root.cursor === rowDelegate.index && root.colCursor === index
+          }
         }
       }
 

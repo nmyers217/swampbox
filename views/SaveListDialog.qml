@@ -15,6 +15,7 @@ Rectangle {
   property string statusNote: ""
   property string duplicatePlaylistId: ""
   property string duplicateTitle: ""
+  property int cursor: 0
 
   signal closed()
 
@@ -22,10 +23,48 @@ Rectangle {
   color: Qt.rgba(0, 0, 0, 0.52)
   radius: 16
 
+  function handleKey(event) {
+    const k = event.key
+    if (k === Qt.Key_Tab || k === Qt.Key_Backtab) {
+      if (newTitleInput.activeFocus) {
+        newTitleInput.focus = false
+        return true
+      }
+      newTitleInput.forceActiveFocus()
+      return true
+    }
+    if (newTitleInput.activeFocus) return false
+    if (k === Qt.Key_Up || k === Qt.Key_K) {
+      if (playlists.length > 0) {
+        cursor = Math.max(0, cursor - 1)
+        plList.positionViewAtIndex(cursor, ListView.Contain)
+      }
+      return true
+    }
+    if (k === Qt.Key_Down || k === Qt.Key_J) {
+      if (playlists.length > 0) {
+        cursor = Math.min(playlists.length - 1, cursor + 1)
+        plList.positionViewAtIndex(cursor, ListView.Contain)
+      }
+      return true
+    }
+    if (k === Qt.Key_Return || k === Qt.Key_Enter) {
+      if (duplicatePlaylistId !== "") {
+        addTo(duplicatePlaylistId, duplicateTitle, true)
+      } else if (cursor >= 0 && cursor < playlists.length) {
+        const pl = playlists[cursor]
+        if (pl) addTo(pl.playlistId, pl.title, false)
+      }
+      return true
+    }
+    return false
+  }
+
   function openFor(item) {
     if (!item || !item.videoId || !svc) return
     track = item
     playlists = []
+    cursor = 0
     statusNote = ""
     duplicatePlaylistId = ""
     duplicateTitle = ""
@@ -165,6 +204,11 @@ Rectangle {
             selectByMouse: true
             clip: true
             onAccepted: root.createNew()
+            Keys.onEscapePressed: function(event) {
+              root.track = null
+              root.closed()
+              event.accepted = true
+            }
 
             UI.CrispText {
               anchors.fill: parent
@@ -209,6 +253,7 @@ Rectangle {
 
       // Playlists list
       ListView {
+        id: plList
         width: parent.width
         height: Math.max(100, parent.height - 130)
         clip: true
@@ -216,11 +261,15 @@ Rectangle {
         model: root.playlists
 
         delegate: Rectangle {
+          required property int index
           required property var modelData
+          readonly property bool focused: !newTitleInput.activeFocus && root.cursor === index
           width: ListView.view.width
           height: 40
           radius: 8
-          color: plMouse.containsMouse ? SwampTheme.Palette.fillHover : SwampTheme.Palette.fill
+          color: focused ? SwampTheme.Palette.selected : (plMouse.containsMouse ? SwampTheme.Palette.fillHover : SwampTheme.Palette.fill)
+          border.width: focused ? 1 : 0
+          border.color: SwampTheme.Palette.accent
 
           Row {
             anchors.fill: parent
