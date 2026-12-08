@@ -89,9 +89,11 @@ UI.GlassPopup {
 
         UI.CrispText {
           anchors.verticalCenter: parent.verticalCenter
-          text: (root.svc && root.svc.engine.status !== "ready")
-            ? Model.engineLine(root.svc.engine, root.svc.account)
-            : "Swampbox"
+          text: (root.svc && root.svc.startingDaemon && !root.svc.connected)
+            ? "Starting Swampbox…"
+            : ((root.svc && root.svc.engine.status !== "ready")
+              ? Model.engineLine(root.svc.engine, root.svc.account)
+              : "Swampbox")
           role: "caption"
           font.weight: Font.Bold
           color: SwampTheme.Palette.secondary
@@ -156,16 +158,19 @@ UI.GlassPopup {
 
         UI.CrispText {
           anchors.verticalCenter: parent.verticalCenter
-          width: Math.max(40, parent.width - noticeBtn.implicitWidth - 10)
-          text: (!root.svc || !root.svc.engineReady)
-            ? Model.engineLine(root.svc ? root.svc.engine : null, root.svc ? root.svc.account : null)
-            : "Sign in for your library & playlists"
+          width: Math.max(40, parent.width - (noticeBtn.visible ? noticeBtn.implicitWidth + 10 : 0))
+          text: (root.svc && root.svc.startingDaemon && !root.svc.connected)
+            ? "Starting Swampbox…"
+            : ((!root.svc || !root.svc.engineReady)
+              ? Model.engineLine(root.svc ? root.svc.engine : null, root.svc ? root.svc.account : null)
+              : "Sign in for your library & playlists")
           role: "caption"
           font.weight: Font.Bold
         }
 
         UI.HitButton {
           id: noticeBtn
+          visible: !(root.svc && root.svc.startingDaemon && !root.svc.connected)
           anchors.verticalCenter: parent.verticalCenter
           label: (!root.svc || root.svc.engine.status === "stopped") ? "Start" : "Sign in"
           solid: true

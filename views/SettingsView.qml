@@ -536,9 +536,7 @@ Item {
 
           Repeater {
             model: [
-              { key: "autostart", label: "Start YouTube Music with shell", def: false },
-              { key: "globalKeys", label: "Global shortcuts (Super+Alt+M/P/N/B/L)", def: true },
-              { key: "braveAdBlock", label: "Allow Brave ad-blocker list updates", def: false }
+              { key: "globalKeys", label: "Global shortcuts (Super+Alt+M/P/N/B/L)", def: true }
             ]
             delegate: Item {
               required property var modelData
@@ -564,48 +562,10 @@ Item {
             }
           }
 
-          // Browser picker
-          Column {
-            width: parent.width
-            spacing: 4
-            UI.CrispText { text: "Browser engine"; role: "body"; font.weight: Font.Bold }
-            Flow {
-              width: parent.width
-              spacing: 6
-
-              UI.HitButton {
-                label: "Auto"
-                active: root.settingStr("browser", "") === ""
-                solid: active
-                onClicked: if (root.svc) root.svc.saveSetting("browser", "")
-              }
-
-              Repeater {
-                model: (root.svc && Array.isArray(root.svc.engine.browsers)) ? root.svc.engine.browsers : []
-                delegate: UI.HitButton {
-                  required property string modelData
-                  label: modelData.split("/").pop()
-                  active: root.settingStr("browser", "") === modelData
-                  solid: active
-                  onClicked: if (root.svc) root.svc.saveSetting("browser", modelData)
-                }
-              }
-            }
-          }
-
           // Engine control buttons
           Flow {
             width: parent.width
             spacing: 6
-
-            UI.HitButton {
-              label: (root.svc && root.svc.engine.visible) ? "Hide engine window" : "Show engine window"
-              onClicked: {
-                if (!root.svc) return
-                if (root.svc.engine.visible) root.svc.hideWindow()
-                else root.svc.showWindow()
-              }
-            }
 
             UI.HitButton {
               label: "Restart engine"
@@ -632,7 +592,7 @@ Item {
             }
 
             UI.HitButton {
-              label: root.eraseArmed ? "Confirm erase profile" : "Erase engine profile"
+              label: root.eraseArmed ? "Confirm reset session" : "Reset session & cache"
               foreground: root.eraseArmed ? SwampTheme.Palette.danger : SwampTheme.Palette.text
               onClicked: {
                 if (!root.svc) return
@@ -643,7 +603,7 @@ Item {
                 }
                 root.eraseArmed = false
                 root.svc.eraseProfile(function(ok) {
-                  root.actionNote = ok ? "Engine profile erased" : "Profile erase failed"
+                  root.actionNote = ok ? "Session & cache cleared" : "Reset failed"
                 })
               }
             }

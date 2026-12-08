@@ -17,13 +17,13 @@ source_rev() {
     local head
     head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
     if [ -n "$head" ]; then
-      if git -C "$ROOT" diff --quiet -- Cargo.toml Cargo.lock crates agent 2>/dev/null; then
+      if git -C "$ROOT" diff --quiet -- Cargo.toml Cargo.lock crates 2>/dev/null; then
         printf '%s' "$head"
         return
       fi
     fi
   fi
-  find "$ROOT/crates" "$ROOT/agent" "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" -type f 2>/dev/null \
+  find "$ROOT/crates" "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" -type f 2>/dev/null \
     | sort | xargs sha256sum 2>/dev/null | sha256sum | awk '{print $1}'
 }
 
@@ -45,9 +45,18 @@ if [ -x "$BIN" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null || true)" =
 fi
 
 if ! command -v cargo >/dev/null 2>&1; then
-  echo "swampbox: Rust toolchain (cargo) is required to build the daemon on first run." >&2
+  echo "swampbox: Rust toolchain (cargo) is required to build the native daemon on first run." >&2
   echo "swampbox: Install via 'mise use -g rust@stable', 'rustup', or 'pacman -S rust'." >&2
   exit 1
+fi
+
+if command -v pkg-config >/dev/null 2>&1; then
+  for lib in libpipewire-0.3 opus; do
+    if ! pkg-config --exists "$lib" 2>/dev/null; then
+      echo "swampbox: missing system library '$lib' (install 'pipewire' and 'opus' via pacman)." >&2
+      exit 1
+    fi
+  done
 fi
 
 TARGET_DIR="$CACHE_DIR/target"

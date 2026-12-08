@@ -339,6 +339,19 @@ Item {
   property int _nextReqId: 1
   property var _callbacks: ({})
   property bool _daemonSpawnAttempted: false
+  property bool startingDaemon: false
+
+  Timer {
+    id: spawnCooldownTimer
+    interval: 10000
+    repeat: false
+    onTriggered: {
+      if (!root.connected) {
+        root._daemonSpawnAttempted = false
+        root.startingDaemon = false
+      }
+    }
+  }
 
   Lib.BridgeSocket {
     id: bridge
@@ -347,9 +360,13 @@ Item {
     onConnectedChanged: {
       if (connected) {
         root._daemonSpawnAttempted = false
+        root.startingDaemon = false
+        spawnCooldownTimer.stop()
         root.sendHello()
       } else {
-        root.maybeSpawnDaemon()
+        root.engine = Object.assign({}, root.engine, { status: "stopped" })
+        root.player = Object.assign({}, root.player, { state: "idle", playing: false, buffering: false })
+        root.maybeSpawnDaemon(false)
       }
     }
 
@@ -364,27 +381,28 @@ Item {
     repeat: false
     running: true
     onTriggered: {
-      if (!root.connected) root.maybeSpawnDaemon()
+      if (!root.connected) root.maybeSpawnDaemon(false)
     }
   }
 
-  function maybeSpawnDaemon() {
-    if (_daemonSpawnAttempted || connected) return
+  function maybeSpawnDaemon(force) {
+    if (connected) return
+    if (!force && _daemonSpawnAttempted) return
     _daemonSpawnAttempted = true
+    startingDaemon = true
+    spawnCooldownTimer.restart()
     Quickshell.execDetached([
-      "/usr/bin/systemd-run",
-      "--user",
-      "--unit=ogremagi-swampbox-engine",
-      "--collect",
-      "--quiet",
-      root.binPath,
-      "daemon"
+      "/usr/bin/bash",
+      "-lc",
+      "systemctl --user reset-failed ogremagi-swampbox-engine >/dev/null 2>&1 || true; exec systemd-run --user --unit=ogremagi-swampbox-engine --collect --quiet \"$1\" daemon",
+      "swampbox-launch",
+      root.binPath
     ])
   }
 
   function rpc(op, args, callback) {
     if (!bridge.connected) {
-      maybeSpawnDaemon()
+      maybeSpawnDaemon(false)
       if (callback) callback(false, null, "bridge-down")
       return 0
     }
@@ -422,10 +440,6 @@ Item {
     rpc("start.set", {
       startPaused: String(setting("startPaused", false)) === "true",
       startVolume: String(setting("startVolume", "last")),
-      browser: String(setting("browser", "")),
-      braveAdBlock: String(setting("braveAdBlock", false)) === "true",
-      recycleHeapMb: Number(setting("recycleHeapMb", 180)) || 180,
-      recycleHours: Number(setting("recycleHours", 12)) || 12,
       idleStopMinutes: isNaN(idleParsed) ? 10 : Math.max(0, Math.round(idleParsed))
     })
     applySavedEq()
@@ -509,19 +523,23 @@ Item {
   }
 
   function startEngine(cb) {
-    rpc("engine.start", {
-      browser: String(setting("browser", "")),
-      braveAdBlock: String(setting("braveAdBlock", false)) === "true"
-    }, cb)
+    if (!bridge.connected) {
+      maybeSpawnDaemon(true)
+      if (cb) cb(false, null, "starting")
+      return
+    }
+    rpc("engine.start", {}, cb)
   }
 
   function stopEngine(cb) { rpc("engine.stop", {}, cb) }
 
   function restartEngine(cb) {
-    rpc("engine.restart", {
-      browser: String(setting("browser", "")),
-      braveAdBlock: String(setting("braveAdBlock", false)) === "true"
-    }, cb)
+    if (!bridge.connected) {
+      maybeSpawnDaemon(true)
+      if (cb) cb(false, null, "starting")
+      return
+    }
+    rpc("engine.restart", {}, cb)
   }
 
   function transport(action) { rpc("transport", { action: action }) }

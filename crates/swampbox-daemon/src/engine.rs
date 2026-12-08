@@ -21,7 +21,6 @@ use tracing::{info, warn};
 use crate::art::ArtCache;
 use crate::auth::{self, AuthStore};
 use crate::ejs::EjsSolver;
-use crate::hypr::Hypr;
 use crate::innertube::InnerTube;
 use crate::mpris::{MprisCommand, MprisHandle, MprisState};
 use crate::parse;
@@ -137,7 +136,6 @@ impl std::fmt::Debug for RuntimeHandles {
 pub struct EngineController {
     paths: Paths,
     tuning: DaemonTuning,
-    hypr: Hypr,
     art: ArtCache,
     events_tx: broadcast::Sender<BroadcastMsg>,
     auth: AuthStore,
@@ -156,7 +154,6 @@ impl EngineController {
     pub fn new(
         paths: Paths,
         tuning: DaemonTuning,
-        hypr: Hypr,
         art: ArtCache,
         events_tx: broadcast::Sender<BroadcastMsg>,
     ) -> Self {
@@ -185,7 +182,6 @@ impl EngineController {
         Self {
             paths,
             tuning,
-            hypr,
             art,
             events_tx,
             auth,
@@ -203,10 +199,6 @@ impl EngineController {
 
     pub fn art_cache(&self) -> &ArtCache {
         &self.art
-    }
-
-    pub fn hypr(&self) -> &Hypr {
-        &self.hypr
     }
 
     pub fn current_pid(&self) -> u32 {

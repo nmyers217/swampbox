@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "ogremagi.swampbox",
   "name": "Swampbox",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "author": "ogremagi",
-  "description": "YouTube Music in the Omarchy bar — native Rust daemon, HiDPI mini-player, CD wheel, Cover Flow, EQ, and keyboard library panel",
+  "description": "YouTube Music in the Omarchy bar — lightweight native Rust audio engine, PipeWire output, 10-band EQ, HiDPI mini-player, and keyboard library panel",
   "kinds": ["bar-widget", "service"],
   "entryPoints": {
     "barWidget": "BarWidget.qml",
@@ -55,18 +55,6 @@
         "defaultValue": true
       },
       {
-        "key": "browser",
-        "type": "string",
-        "label": "Browser for the engine",
-        "defaultValue": ""
-      },
-      {
-        "key": "braveAdBlock",
-        "type": "bool",
-        "label": "Allow Brave ad-blocker filter updates",
-        "defaultValue": false
-      },
-      {
         "key": "eqEnabled",
         "type": "bool",
         "label": "Equalizer",
@@ -107,18 +95,6 @@
         "type": "string",
         "label": "Startup volume",
         "defaultValue": "last"
-      },
-      {
-        "key": "recycleHeapMb",
-        "type": "number",
-        "label": "Recycle page past JS heap (MB)",
-        "defaultValue": 400
-      },
-      {
-        "key": "recycleHours",
-        "type": "number",
-        "label": "Recycle page every (hours)",
-        "defaultValue": 12
       },
       {
         "key": "artwork",

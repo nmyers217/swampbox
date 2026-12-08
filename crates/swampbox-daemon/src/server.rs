@@ -16,7 +16,6 @@ use tracing::{debug, info, warn};
 use crate::art::ArtCache;
 use crate::audio;
 use crate::engine::{BroadcastMsg, EngineController};
-use crate::hypr::Hypr;
 
 /// Run the Swampbox daemon until `SIGTERM`, `SIGINT`, or `bridge.quit`.
 pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
@@ -37,12 +36,8 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
     )
     .await?;
 
-    let hypr = Hypr::from_env();
-    hypr.register_rules().await;
-    let hypr_guard = hypr.spawn_reload_guard();
-
     let (events_tx, _) = broadcast::channel::<BroadcastMsg>(256);
-    let engine = EngineController::new(paths.clone(), tuning, hypr, art_cache, events_tx.clone());
+    let engine = EngineController::new(paths.clone(), tuning, art_cache, events_tx.clone());
     if let Err(e) = engine.start(None, None).await {
         warn!("initial native engine start failed: {e}");
     }
@@ -91,7 +86,6 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
     }
 
     watchdog.abort();
-    hypr_guard.abort();
     art_handle.abort();
     let _ = engine.stop().await;
     let _ = std::fs::remove_file(&paths.socket_path);
@@ -261,10 +255,7 @@ async fn dispatch_request(
                 "url": format!("file://{}", path.display()),
             }))
         }
-        Command::Rules => {
-            engine.hypr().register_rules().await;
-            Ok(json!({ "registered": true }))
-        }
+        Command::Rules => Ok(json!({ "registered": false })),
         Command::CacheClear => {
             let removed = engine.art_cache().clear().await?;
             Ok(json!({ "removed": removed }))

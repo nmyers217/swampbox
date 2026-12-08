@@ -13,8 +13,8 @@ cargo clippy --all-targets -- -D warnings
 echo "==> cargo test"
 cargo test
 
-echo "==> node --test (agent + model)"
-node --test agent/tests/*.test.mjs lib/tests/*.test.mjs
+echo "==> node --test (model)"
+node --test lib/tests/*.test.mjs
 
 echo "==> qmllint (syntax & local imports)"
 TMP_I="$(mktemp -d)"

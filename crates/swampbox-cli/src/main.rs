@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Sub {
-    /// Run the background Unix-socket bridge and Chromium CDP daemon.
+    /// Run the native Rust YouTube Music audio daemon and Unix-socket RPC bridge.
     Daemon,
     /// Toggle the Swampbox panel in omarchy-shell.
     Toggle,
@@ -55,8 +55,10 @@ enum Sub {
     },
     /// Stream push events from the running daemon until Ctrl+C.
     Events,
-    /// Move the Chromium engine's PipeWire audio stream to a sink.
+    /// Move the Swampbox PipeWire audio stream to a sink.
     AudioMove { sink: String },
+    /// Stop the daemon and remove all local data, caches, and runtime files.
+    Uninstall,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -189,7 +191,43 @@ async fn run(cmd: Sub, paths: Paths) -> Result<(), String> {
             println!("{pretty}");
             Ok(())
         }
+        Sub::Uninstall => run_uninstall(&paths).await,
     }
+}
+
+async fn run_uninstall(paths: &Paths) -> Result<(), String> {
+    let _ = rpc_call(paths, "bridge.quit", json!({})).await;
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "ogremagi-swampbox-engine"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", "ogremagi-swampbox-engine"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+
+    for dir in [&paths.data_dir, &paths.cache_dir, &paths.runtime_dir] {
+        if dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(dir) {
+                eprintln!("warning: could not remove {}: {e}", dir.display());
+            } else {
+                println!("removed {}", dir.display());
+            }
+        }
+    }
+
+    println!();
+    println!("Swampbox daemon stopped and local data/caches removed.");
+    println!("To finish removing the Omarchy plugin, run:");
+    println!("  omarchy plugin remove {PLUGIN_ID}");
+    println!("  omarchy restart shell");
+    Ok(())
 }
 
 async fn current_volume(paths: &Paths) -> Result<i64, String> {
