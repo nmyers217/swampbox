@@ -34,8 +34,11 @@ Item {
   Keys.onRightPressed: function(event) { nudge(1); event.accepted = true }
   Keys.onDownPressed: function(event) { nudge(-1); event.accepted = true }
   Keys.onUpPressed: function(event) { nudge(1); event.accepted = true }
-  Keys.onHomePressed: function(event) { if (enabledInput) { committed(from); event.accepted = true } }
-  Keys.onEndPressed: function(event) { if (enabledInput) { committed(to); event.accepted = true } }
+  Keys.onPressed: function(event) {
+    if (!enabledInput) return
+    if (event.key === Qt.Key_Home) { committed(from); event.accepted = true }
+    else if (event.key === Qt.Key_End) { committed(to); event.accepted = true }
+  }
 
   readonly property bool dragging: dragArea.pressed
   readonly property real ratio: {
