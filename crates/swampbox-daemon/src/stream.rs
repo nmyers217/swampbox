@@ -24,6 +24,7 @@ pub struct ResolvedStream {
     pub bitrate: u64,
     pub mime: String,
     pub duration_secs: f64,
+    pub loudness_db: Option<f64>,
     pub title: String,
     pub author: String,
 }
@@ -292,8 +293,8 @@ impl StreamResolver {
 
         let stream = build_resolved_stream(video_id, &val, best, final_url.to_string(), CHROME_UA);
         debug!(
-            "resolved {video_id} via WEB_REMIX+EJS: itag={} bitrate={} mime={}",
-            stream.itag, stream.bitrate, stream.mime
+            "resolved {video_id} via WEB_REMIX+EJS: itag={} bitrate={} mime={} loudness_db={:?}",
+            stream.itag, stream.bitrate, stream.mime, stream.loudness_db
         );
         Ok(stream)
     }
@@ -331,8 +332,8 @@ impl StreamResolver {
 
         let stream = build_resolved_stream(video_id, &val, best, url, profile.user_agent);
         debug!(
-            "resolved {video_id} via {}: itag={} bitrate={} mime={}",
-            profile.label, stream.itag, stream.bitrate, stream.mime
+            "resolved {video_id} via {}: itag={} bitrate={} mime={} loudness_db={:?}",
+            profile.label, stream.itag, stream.bitrate, stream.mime, stream.loudness_db
         );
         Ok(stream)
     }
@@ -391,6 +392,7 @@ fn build_resolved_stream(
                 .map(|ms| ms / 1000.0)
         })
         .unwrap_or(0.0);
+    let loudness_db = extract_loudness_db(player, best);
     let title = player
         .pointer("/videoDetails/title")
         .and_then(Value::as_str)
@@ -410,9 +412,35 @@ fn build_resolved_stream(
         bitrate,
         mime,
         duration_secs,
+        loudness_db,
         title,
         author,
     }
+}
+
+/// Extract track loudness offset in dB relative to YouTube's target (-14 LUFS).
+/// Positive values indicate tracks louder than target (requiring attenuation);
+/// negative values indicate quieter tracks.
+fn extract_loudness_db(player: &Value, best: &Value) -> Option<f64> {
+    best.get("loudnessDb")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            player
+                .pointer("/playerConfig/audioConfig/loudnessDb")
+                .and_then(Value::as_f64)
+        })
+        .or_else(|| {
+            let abs = player
+                .pointer("/playerConfig/audioConfig/trackAbsoluteLoudnessLkfs")
+                .or_else(|| player.pointer("/playerConfig/audioConfig/perceptualLoudnessDb"))
+                .and_then(Value::as_f64)?;
+            let target = player
+                .pointer("/playerConfig/audioConfig/loudnessTargetLkfs")
+                .and_then(Value::as_f64)
+                .unwrap_or(-14.0);
+            Some(abs - target)
+        })
+        .filter(|v| v.is_finite())
 }
 
 /// Prefer high-bitrate Opus (`774`, `251`) or Premium AAC (`141`, `140`).
@@ -457,5 +485,40 @@ mod tests {
 
         let with_cipher = pick_best_audio_format(&formats, false).unwrap();
         assert_eq!(with_cipher.get("itag").and_then(Value::as_u64), Some(774));
+    }
+
+    #[test]
+    fn extracts_loudness_db_from_format_then_audio_config_then_lkfs() {
+        let player_with_both = json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "loudnessDb": 2.5,
+                    "trackAbsoluteLoudnessLkfs": -11.5,
+                    "loudnessTargetLkfs": -14.0
+                }
+            }
+        });
+        let fmt_with_loudness = json!({"itag": 251, "loudnessDb": 2.1});
+        assert!(
+            (extract_loudness_db(&player_with_both, &fmt_with_loudness).unwrap() - 2.1).abs()
+                < 1e-6
+        );
+
+        let fmt_without = json!({"itag": 251});
+        assert!((extract_loudness_db(&player_with_both, &fmt_without).unwrap() - 2.5).abs() < 1e-6);
+
+        let ios_player = json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "perceptualLoudnessDb": -21.73,
+                    "trackAbsoluteLoudnessLkfs": -21.73,
+                    "loudnessTargetLkfs": -14
+                }
+            }
+        });
+        assert!((extract_loudness_db(&ios_player, &fmt_without).unwrap() - (-7.73)).abs() < 1e-6);
+
+        let empty = json!({});
+        assert_eq!(extract_loudness_db(&empty, &fmt_without), None);
     }
 }

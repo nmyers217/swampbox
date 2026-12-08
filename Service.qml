@@ -448,7 +448,8 @@ Item {
     rpc("start.set", {
       startPaused: String(setting("startPaused", false)) === "true",
       startVolume: String(setting("startVolume", "last")),
-      idleStopMinutes: isNaN(idleParsed) ? 10 : Math.max(0, Math.round(idleParsed))
+      idleStopMinutes: isNaN(idleParsed) ? 10 : Math.max(0, Math.round(idleParsed)),
+      normalizeLoudness: String(setting("normalizeLoudness", true)) !== "false"
     })
     applySavedEq()
   }

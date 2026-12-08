@@ -161,12 +161,14 @@ pub enum PlayerCmd {
         user_agent: String,
         start_paused: bool,
         seek_secs: f64,
+        loudness_db: Option<f64>,
     },
     SetPaused(bool),
     Seek(f64),
     SetVolume(u8),
     SetMuted(bool),
     SetEq(EqConfig),
+    SetNormalizeLoudness(bool),
     Stop,
     Shutdown,
 }
@@ -474,8 +476,29 @@ impl Default for DspParams {
     }
 }
 
+/// Convert YouTube's `loudnessDb` (offset above -14 LUFS) into a linear gain multiplier.
+/// Matches YouTube Music's attenuate-only behavior: tracks louder than target (`> 0 dB`)
+/// are attenuated down to target, while quieter tracks (`<= 0 dB`) are left unboosted at `1.0`
+/// to avoid clipping or raising the noise floor.
+fn loudness_norm_gain(loudness_db: Option<f64>, enabled: bool) -> f32 {
+    if !enabled {
+        return 1.0;
+    }
+    match loudness_db {
+        Some(db) if db.is_finite() && db > 0.0 => 10.0_f64.powf(-db.min(24.0) / 20.0) as f32,
+        _ => 1.0,
+    }
+}
+
 impl DspParams {
-    fn build(eq: &EqConfig, volume: u8, muted: bool, sample_rate: u32) -> Self {
+    fn build(
+        eq: &EqConfig,
+        volume: u8,
+        muted: bool,
+        track_loudness_db: Option<f64>,
+        normalize_loudness: bool,
+        sample_rate: u32,
+    ) -> Self {
         let sr = f64::from(sample_rate.max(8000));
         let mut bands = [BiquadCoeffs::default(); 10];
         let mut band_active = [false; 10];
@@ -500,11 +523,13 @@ impl DspParams {
             1.0
         };
 
+        let norm_gain = loudness_norm_gain(track_loudness_db, normalize_loudness);
+
         let target_gain = if muted {
             0.0
         } else {
             let v = f32::from(volume.min(100)) / 100.0;
-            v * v
+            v * v * norm_gain
         };
 
         Self {
@@ -1291,6 +1316,8 @@ fn run_player_thread(
     let mut volume: u8 = 80;
     let mut muted = false;
     let mut eq = EqConfig::default();
+    let mut normalize_loudness = true;
+    let mut track_loudness_db: Option<f64> = None;
     let mut last_state_emit = Instant::now();
     let mut applied_seek_epoch: u64 = 0;
 
@@ -1329,6 +1356,7 @@ fn run_player_thread(
                     user_agent,
                     start_paused,
                     seek_secs,
+                    loudness_db,
                 } => {
                     applied_seek_epoch = seek_epoch.load(Ordering::Acquire);
                     cancel_io.store(false, Ordering::Release);
@@ -1337,6 +1365,7 @@ fn run_player_thread(
                     }
                     active = None;
                     paused = start_paused;
+                    track_loudness_db = loudness_db;
 
                     emit_state(evt_tx, &active, &pw_out, paused, true);
 
@@ -1351,7 +1380,14 @@ fn run_player_thread(
                     ) {
                         Ok(mut track) => {
                             let sr = track.sample_rate;
-                            let dsp = DspParams::build(&eq, volume, muted, sr);
+                            let dsp = DspParams::build(
+                                &eq,
+                                volume,
+                                muted,
+                                track_loudness_db,
+                                normalize_loudness,
+                                sr,
+                            );
 
                             let need_reopen = pw_out.as_ref().is_none_or(|pw| pw.sample_rate != sr);
                             if need_reopen {
@@ -1486,19 +1522,53 @@ fn run_player_thread(
                 PlayerCmd::SetVolume(v) => {
                     volume = v.min(100);
                     if let Some(pw) = &pw_out {
-                        pw.update_dsp(DspParams::build(&eq, volume, muted, pw.sample_rate));
+                        pw.update_dsp(DspParams::build(
+                            &eq,
+                            volume,
+                            muted,
+                            track_loudness_db,
+                            normalize_loudness,
+                            pw.sample_rate,
+                        ));
                     }
                 }
                 PlayerCmd::SetMuted(m) => {
                     muted = m;
                     if let Some(pw) = &pw_out {
-                        pw.update_dsp(DspParams::build(&eq, volume, muted, pw.sample_rate));
+                        pw.update_dsp(DspParams::build(
+                            &eq,
+                            volume,
+                            muted,
+                            track_loudness_db,
+                            normalize_loudness,
+                            pw.sample_rate,
+                        ));
                     }
                 }
                 PlayerCmd::SetEq(new_eq) => {
                     eq = new_eq;
                     if let Some(pw) = &pw_out {
-                        pw.update_dsp(DspParams::build(&eq, volume, muted, pw.sample_rate));
+                        pw.update_dsp(DspParams::build(
+                            &eq,
+                            volume,
+                            muted,
+                            track_loudness_db,
+                            normalize_loudness,
+                            pw.sample_rate,
+                        ));
+                    }
+                }
+                PlayerCmd::SetNormalizeLoudness(enabled) => {
+                    normalize_loudness = enabled;
+                    if let Some(pw) = &pw_out {
+                        pw.update_dsp(DspParams::build(
+                            &eq,
+                            volume,
+                            muted,
+                            track_loudness_db,
+                            normalize_loudness,
+                            pw.sample_rate,
+                        ));
                     }
                 }
                 PlayerCmd::Stop => {
@@ -1509,6 +1579,7 @@ fn run_player_thread(
                     }
                     active = None;
                     paused = true;
+                    track_loudness_db = None;
                     trim_heap();
                     emit_state(evt_tx, &active, &pw_out, paused, false);
                 }
@@ -1618,10 +1689,36 @@ mod tests {
 
     #[test]
     fn dsp_params_flat_by_default() {
-        let p = DspParams::build(&EqConfig::default(), 100, false, 48_000);
+        let p = DspParams::build(&EqConfig::default(), 100, false, None, true, 48_000);
         assert!(!p.eq_enabled);
         assert!(p.band_active.iter().all(|&a| !a));
         assert!((p.target_gain - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn loudness_normalization_attenuates_loud_tracks_only() {
+        // +6 dB above -14 LUFS -> ~0.5012x linear gain
+        assert!((loudness_norm_gain(Some(6.0), true) - 0.501_187_2).abs() < 1e-4);
+        let loud = DspParams::build(&EqConfig::default(), 100, false, Some(6.0), true, 48_000);
+        assert!((loud.target_gain - 0.501_187_2).abs() < 1e-4);
+
+        // Quiet track (-7.7 dB) -> unboosted (1.0)
+        assert!((loudness_norm_gain(Some(-7.7), true) - 1.0).abs() < 1e-6);
+        let quiet = DspParams::build(&EqConfig::default(), 100, false, Some(-7.7), true, 48_000);
+        assert!((quiet.target_gain - 1.0).abs() < 1e-6);
+
+        // Disabled -> 1.0 even for loud track
+        let disabled = DspParams::build(&EqConfig::default(), 100, false, Some(6.0), false, 48_000);
+        assert!((disabled.target_gain - 1.0).abs() < 1e-6);
+
+        // Combines cleanly with volume (50% -> 0.25) and clamps extreme metadata
+        let extreme = DspParams::build(&EqConfig::default(), 50, false, Some(100.0), true, 48_000);
+        let expected_clamped = 10.0_f32.powf(-24.0 / 20.0);
+        assert!((extreme.target_gain - 0.25 * expected_clamped).abs() < 1e-5);
+
+        // Muted always zeroes target_gain
+        let muted = DspParams::build(&EqConfig::default(), 100, true, Some(6.0), true, 48_000);
+        assert!((muted.target_gain - 0.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1636,7 +1733,7 @@ mod tests {
             preamp: -1.5,
             loudness: true,
         };
-        let params = DspParams::build(&eq, 80, false, 48_000);
+        let params = DspParams::build(&eq, 80, false, Some(3.5), true, 48_000);
         assert!(params.band_active[0]);
         assert!(params.band_active[5]);
         assert!(params.band_active[9]);

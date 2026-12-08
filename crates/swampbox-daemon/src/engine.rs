@@ -212,6 +212,9 @@ impl EngineController {
             drop(pb);
             let _ = self.send_player(PlayerCmd::SetVolume(vol)).await;
         }
+        let _ = self
+            .send_player(PlayerCmd::SetNormalizeLoudness(config.normalize_loudness))
+            .await;
         *self.start_cfg.write().await = config;
     }
 
@@ -272,9 +275,11 @@ impl EngineController {
         let initial_vol = self.playback.read().await.volume;
         let initial_muted = self.playback.read().await.muted;
         let initial_eq = self.playback.read().await.eq.clone();
+        let initial_normalize = self.start_cfg.read().await.normalize_loudness;
         let _ = player.send(PlayerCmd::SetVolume(initial_vol));
         let _ = player.send(PlayerCmd::SetMuted(initial_muted));
         let _ = player.send(PlayerCmd::SetEq(initial_eq));
+        let _ = player.send(PlayerCmd::SetNormalizeLoudness(initial_normalize));
 
         let mpris_pair = MprisHandle::start().await;
         let mut tasks = Vec::new();
@@ -957,6 +962,7 @@ impl EngineController {
             user_agent: resolved.user_agent,
             start_paused: false,
             seek_secs: seek_secs.max(0.0),
+            loudness_db: resolved.loudness_db,
         })
         .await?;
         self.playback.write().await.track_loaded = true;

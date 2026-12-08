@@ -117,7 +117,11 @@ impl Default for EqConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StartConfig {
     #[serde(default)]
@@ -128,6 +132,20 @@ pub struct StartConfig {
     pub browser: String,
     #[serde(default)]
     pub idle_stop_minutes: Option<u64>,
+    #[serde(default = "default_true")]
+    pub normalize_loudness: bool,
+}
+
+impl Default for StartConfig {
+    fn default() -> Self {
+        Self {
+            start_paused: false,
+            start_volume: StartVolume::default(),
+            browser: String::new(),
+            idle_stop_minutes: None,
+            normalize_loudness: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

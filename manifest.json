@@ -85,6 +85,12 @@
         "defaultValue": false
       },
       {
+        "key": "normalizeLoudness",
+        "type": "bool",
+        "label": "Normalize track loudness",
+        "defaultValue": true
+      },
+      {
         "key": "startPaused",
         "type": "bool",
         "label": "Resume paused on startup",

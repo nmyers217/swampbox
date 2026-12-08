@@ -389,6 +389,7 @@ Item {
             items: [
               { key: "notify", label: "Notify when track changes", def: true },
               { key: "startPaused", label: "Resume paused on startup", def: false },
+              { key: "normalizeLoudness", label: "Normalize track loudness", def: true },
               { key: "eqEnabled", label: "10-Band Equalizer enabled", def: false },
               { key: "eqLoudness", label: "Even out loudness (compressor)", def: false }
             ]
