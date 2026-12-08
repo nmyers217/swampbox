@@ -17,6 +17,7 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 
 ## Desktop Polish & Power-User Features
 
+- [ ] **Crossfade & silence trimming** — Optional Settings toggles for configurable track crossfade (e.g. 1–12 s overlap) and start/end silence trimming (skipping near-zero PCM below a threshold), kept off by default to preserve album pacing.
 - [ ] **Live audio visualizer** — Subtle spectrum/waveform bar in the mini-player fed directly from `player.rs`'s PCM stream.
 - [ ] **ListenBrainz / Last.fm scrobbling** — Optional toggle in Settings for lightweight native scrobbling.
 - [ ] **Discord Rich Presence** — Optional toggle over local Discord IPC.
