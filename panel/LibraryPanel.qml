@@ -26,6 +26,7 @@ UI.GlassPopup {
   cardHeight: 560
   dismissOnEscape: false
   focusTarget: keyRoot
+  modalFocusRoot: saveDialog
 
   onOpenChanged: {
     if (open) {

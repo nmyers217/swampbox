@@ -18,10 +18,37 @@ Item {
   property bool acceptsKeyboardFocus: true
   property bool calmMotion: false
   property Item focusTarget: null
+  property Item modalFocusRoot: null
   property bool dismissOnEscape: true
   property bool focusPrimed: false
 
   default property alias body: bodyHost.children
+
+  function collectTabStops(item, out) {
+    if (!item || !item.visible || !item.enabled) return
+    if (item.activeFocusOnTab) out.push(item)
+    const kids = item.children
+    if (!kids) return
+    for (let i = 0; i < kids.length; i++) {
+      collectTabStops(kids[i], out)
+    }
+  }
+
+  function stepTabFocus(forward) {
+    const scopeRoot = (modalFocusRoot && modalFocusRoot.visible) ? modalFocusRoot : bodyHost
+    const stops = []
+    collectTabStops(scopeRoot, stops)
+    if (stops.length === 0) return false
+    let curIdx = -1
+    for (let i = 0; i < stops.length; i++) {
+      if (stops[i].activeFocus) { curIdx = i; break }
+    }
+    const nextIdx = curIdx < 0
+      ? (forward ? 0 : stops.length - 1)
+      : ((curIdx + (forward ? 1 : -1) + stops.length) % stops.length)
+    stops[nextIdx].forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+    return true
+  }
 
   Timer {
     id: focusPrimeTimer
@@ -181,6 +208,15 @@ Item {
         id: bodyHost
         anchors.fill: parent
         focus: root.open && root.acceptsKeyboardFocus
+        Keys.priority: Keys.BeforeItem
+        Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+            const forward = event.key === Qt.Key_Tab && !(event.modifiers & Qt.ShiftModifier)
+            if (root.stepTabFocus(forward)) {
+              event.accepted = true
+            }
+          }
+        }
         Keys.onEscapePressed: function(event) {
           if (root.dismissOnEscape) {
             event.accepted = true
