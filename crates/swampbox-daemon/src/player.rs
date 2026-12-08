@@ -187,6 +187,7 @@ pub enum PlayerEvent {
 pub struct AudioPlayer {
     cmd_tx: std_mpsc::Sender<PlayerCmd>,
     cancel_io: Arc<AtomicBool>,
+    seek_epoch: Arc<AtomicU64>,
 }
 
 impl AudioPlayer {
@@ -196,17 +197,34 @@ impl AudioPlayer {
         let (evt_tx, evt_rx) = mpsc::unbounded_channel::<PlayerEvent>();
         let cancel_io = Arc::new(AtomicBool::new(false));
         let cancel_clone = Arc::clone(&cancel_io);
+        let seek_epoch = Arc::new(AtomicU64::new(0));
+        let seek_epoch_clone = Arc::clone(&seek_epoch);
 
         thread::Builder::new()
             .name("swampbox-audio".to_string())
-            .spawn(move || run_player_thread(&cmd_rx, &evt_tx, &rt_handle, &cancel_clone))
+            .spawn(move || {
+                run_player_thread(
+                    &cmd_rx,
+                    &evt_tx,
+                    &rt_handle,
+                    &cancel_clone,
+                    &seek_epoch_clone,
+                );
+            })
             .map_err(|e| {
                 SwampboxError::new(ErrorCode::AudioFailed, format!("audio thread: {e}"))
             })?;
 
         info!("native Rust audio player spawned (symphonia + libopus + PipeWire)");
 
-        Ok((Self { cmd_tx, cancel_io }, evt_rx))
+        Ok((
+            Self {
+                cmd_tx,
+                cancel_io,
+                seek_epoch,
+            },
+            evt_rx,
+        ))
     }
 
     pub fn send(&self, cmd: PlayerCmd) -> Result<()> {
@@ -215,6 +233,9 @@ impl AudioPlayer {
             PlayerCmd::LoadUrl { .. } | PlayerCmd::Stop | PlayerCmd::Shutdown
         ) {
             self.cancel_io.store(true, Ordering::Release);
+        }
+        if matches!(cmd, PlayerCmd::Seek(_) | PlayerCmd::LoadUrl { .. }) {
+            self.seek_epoch.fetch_add(1, Ordering::Release);
         }
         self.cmd_tx.send(cmd).map_err(|_| {
             SwampboxError::new(ErrorCode::AudioFailed, "audio player thread is not running")
@@ -1127,6 +1148,7 @@ fn run_player_thread(
     evt_tx: &mpsc::UnboundedSender<PlayerEvent>,
     rt_handle: &TokioHandle,
     cancel_io: &Arc<AtomicBool>,
+    seek_epoch: &Arc<AtomicU64>,
 ) {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -1142,6 +1164,7 @@ fn run_player_thread(
     let mut muted = false;
     let mut eq = EqConfig::default();
     let mut last_state_emit = Instant::now();
+    let mut applied_seek_epoch: u64 = 0;
 
     let emit_state = |evt_tx: &mpsc::UnboundedSender<PlayerEvent>,
                       active: &Option<ActiveTrack>,
@@ -1193,6 +1216,7 @@ fn run_player_thread(
                     start_paused,
                     seek_secs,
                 } => {
+                    applied_seek_epoch = seek_epoch.load(Ordering::Acquire);
                     cancel_io.store(false, Ordering::Release);
                     if let Some(pw) = &pw_out {
                         pw.clear_ring();
@@ -1283,6 +1307,7 @@ fn run_player_thread(
                     last_state_emit = Instant::now();
                 }
                 PlayerCmd::Seek(secs) => {
+                    applied_seek_epoch = seek_epoch.load(Ordering::Acquire);
                     if let (Some(track), Some(pw)) = (&mut active, &pw_out) {
                         pw.clear_ring();
                         match track.seek(secs) {
@@ -1389,7 +1414,9 @@ fn run_player_thread(
                 paused = true;
             }
 
-            if last_state_emit.elapsed() >= Duration::from_millis(250) {
+            if last_state_emit.elapsed() >= Duration::from_millis(250)
+                && applied_seek_epoch == seek_epoch.load(Ordering::Acquire)
+            {
                 emit_state(evt_tx, &active, &pw_out, paused, false);
                 last_state_emit = Instant::now();
             }

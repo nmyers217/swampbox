@@ -604,7 +604,17 @@ impl EngineController {
             }
             "seek" => {
                 let secs = args.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
+                {
+                    let mut pb = self.playback.write().await;
+                    pb.position = if pb.duration > 0.0 {
+                        secs.clamp(0.0, pb.duration)
+                    } else {
+                        secs.max(0.0)
+                    };
+                    pb.at_ms = now_ms();
+                }
                 self.send_player(PlayerCmd::Seek(secs)).await?;
+                self.broadcast_player().await;
                 Ok(json!({ "seconds": secs }))
             }
             "volume" => {

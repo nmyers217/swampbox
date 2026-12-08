@@ -123,6 +123,9 @@ Item {
   // Live position clock (ticks at 1 Hz only while playing and at least one UI surface observes it)
   property int positionObservers: 0
   property real livePosition: 0
+  property double _seekHoldUntil: 0
+  property real _seekHoldPos: 0
+  property string _seekHoldVid: ""
 
   function refreshPosition() {
     livePosition = Model.positionAt(player, Date.now())
@@ -474,7 +477,18 @@ Item {
       channels = Array.isArray(msg.data) ? msg.data : []
     } else if (msg.event === "player" && msg.data) {
       const prevVid = player.videoId
-      player = msg.data
+      let incoming = msg.data
+      if (_seekHoldUntil > 0 && Date.now() < _seekHoldUntil && incoming.videoId === _seekHoldVid) {
+        const incPos = Number(incoming.position) || 0
+        if (Math.abs(incPos - _seekHoldPos) <= 2.5) {
+          _seekHoldUntil = 0
+        } else {
+          incoming = Object.assign({}, incoming, { position: _seekHoldPos, atMs: Date.now() })
+        }
+      } else if (_seekHoldUntil > 0) {
+        _seekHoldUntil = 0
+      }
+      player = incoming
       if (sleepEndOfTrack && _sleepTrackId && player.videoId && player.videoId !== _sleepTrackId) {
         sleepEndOfTrack = false
         sleepMinutes = 0
@@ -511,7 +525,16 @@ Item {
   }
 
   function transport(action) { rpc("transport", { action: action }) }
-  function seek(seconds) { rpc("seek", { seconds: Math.max(0, Number(seconds) || 0) }) }
+  function seek(seconds) {
+    const raw = Math.max(0, Number(seconds) || 0)
+    const target = duration > 0 ? Math.min(duration, raw) : raw
+    _seekHoldPos = target
+    _seekHoldVid = player.videoId || ""
+    _seekHoldUntil = Date.now() + 1200
+    player = Object.assign({}, player, { position: target, atMs: Date.now() })
+    livePosition = target
+    rpc("seek", { seconds: target })
+  }
   function setVolume(level) { rpc("volume", { level: Model.clamp(Math.round(Number(level) || 0), 0, 100) }) }
   function setMuted(m) { rpc("mute", { muted: !!m }) }
   function cycleRepeat() { rpc("repeat", { mode: Model.nextRepeat(repeatMode) }) }
