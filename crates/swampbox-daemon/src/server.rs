@@ -42,6 +42,7 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
         warn!("initial native engine start failed: {e}");
     }
     let watchdog = engine.spawn_watchdog();
+    let hypr_watcher = spawn_hypr_reload_watcher(events_tx.clone());
 
     let shutdown = Arc::new(Notify::new());
     let sock_display = paths.socket_path.display().to_string();
@@ -86,6 +87,7 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
     }
 
     watchdog.abort();
+    hypr_watcher.abort();
     art_handle.abort();
     let _ = engine.stop().await;
     let _ = std::fs::remove_file(&paths.socket_path);
@@ -281,6 +283,68 @@ async fn dispatch_request(
             ..
         } => engine.page_call(op, &args, timeout_secs, eq_update).await,
     }
+}
+
+fn find_hypr_socket2() -> Option<std::path::PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(
+        || {
+            #[allow(unsafe_code)]
+            let uid = unsafe { libc::getuid() };
+            std::path::PathBuf::from(format!("/run/user/{uid}"))
+        },
+        std::path::PathBuf::from,
+    );
+    let hypr_dir = runtime.join("hypr");
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        && !sig.is_empty()
+    {
+        let p = hypr_dir.join(sig).join(".socket2.sock");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let entries = std::fs::read_dir(&hypr_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let sock = entry.path().join(".socket2.sock");
+        if let Ok(meta) = std::fs::metadata(&sock) {
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, sock));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn spawn_hypr_reload_watcher(
+    events_tx: broadcast::Sender<BroadcastMsg>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Some(sock) = find_hypr_socket2() else {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            };
+            match UnixStream::connect(&sock).await {
+                Ok(stream) => {
+                    let mut lines = BufReader::new(stream).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.starts_with("configreloaded>>") {
+                            let _ = events_tx.send(BroadcastMsg {
+                                event: "hypr.reloaded".to_string(),
+                                data: json!({}),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    debug!("hypr socket2 connect failed: {e}");
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    })
 }
 
 fn acquire_instance_lock(lock_path: &Path) -> Result<File> {

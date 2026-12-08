@@ -1,6 +1,5 @@
 import QtQuick
 import Quickshell
-import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Services.Pipewire
 import qs.Commons
@@ -315,22 +314,12 @@ Item {
 
   onWantGlobalKeysChanged: syncGlobalKeys()
 
-  // Re-apply runtime hotkeys whenever Hyprland reloads its config (theme switch,
-  // monitor change, hyprctl reload, etc.) since reloads clear runtime eval binds.
-  Connections {
-    target: Hyprland
-    function onRawEvent(event) {
-      if (event && String(event.name) === "configreloaded" && root.wantGlobalKeys) {
-        root.syncGlobalKeys()
-      }
-    }
-  }
-
-  // Brief delay on startup avoids racing with the previous instance's
-  // Component.onDestruction KEYS_OFF_LUA during a live plugin reload.
+  // Debounced timer handles both startup (avoids racing with the previous
+  // instance's Component.onDestruction KEYS_OFF_LUA during a live plugin reload)
+  // and Hyprland config reloads (notified by the daemon's socket2 watcher).
   Timer {
-    id: initialKeysTimer
-    interval: 300
+    id: keysSyncTimer
+    interval: 350
     repeat: false
     running: true
     onTriggered: root.syncGlobalKeys()
@@ -341,13 +330,15 @@ Item {
       Quickshell.execDetached(["/usr/bin/hyprctl", "eval", Model.KEYS_OFF_LUA])
       return
     }
-    if (!bindsQuery.running) bindsQuery.running = true
+    bindsQuery.running = false
+    bindsQuery.running = true
   }
 
   Process {
     id: bindsQuery
     command: ["/usr/bin/hyprctl", "-j", "binds"]
     stdout: StdioCollector {
+      waitForEnd: true
       onStreamFinished: {
         let existing = []
         try { existing = JSON.parse(text) } catch (e) { existing = [] }
@@ -534,6 +525,8 @@ Item {
       if (player.videoId !== prevVid || player.playing) {
         maybeNotifyTrack(player)
       }
+    } else if (msg.event === "hypr.reloaded") {
+      if (wantGlobalKeys) keysSyncTimer.restart()
     } else if (msg.event === "queue" && msg.data) {
       queue = msg.data
     }
