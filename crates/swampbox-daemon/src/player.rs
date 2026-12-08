@@ -20,7 +20,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
 const EQ_FREQS: [f64; 10] = [
@@ -180,6 +180,10 @@ pub enum PlayerEvent {
         duration: f64,
     },
     Ended,
+    StreamExpired {
+        position: f64,
+        reason: String,
+    },
     Error(String),
 }
 
@@ -187,6 +191,7 @@ pub enum PlayerEvent {
 pub struct AudioPlayer {
     cmd_tx: std_mpsc::Sender<PlayerCmd>,
     cancel_io: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     seek_epoch: Arc<AtomicU64>,
 }
 
@@ -197,6 +202,8 @@ impl AudioPlayer {
         let (evt_tx, evt_rx) = mpsc::unbounded_channel::<PlayerEvent>();
         let cancel_io = Arc::new(AtomicBool::new(false));
         let cancel_clone = Arc::clone(&cancel_io);
+        let cancel_notify = Arc::new(Notify::new());
+        let cancel_notify_clone = Arc::clone(&cancel_notify);
         let seek_epoch = Arc::new(AtomicU64::new(0));
         let seek_epoch_clone = Arc::clone(&seek_epoch);
 
@@ -208,6 +215,7 @@ impl AudioPlayer {
                     &evt_tx,
                     &rt_handle,
                     &cancel_clone,
+                    &cancel_notify_clone,
                     &seek_epoch_clone,
                 );
             })
@@ -221,6 +229,7 @@ impl AudioPlayer {
             Self {
                 cmd_tx,
                 cancel_io,
+                cancel_notify,
                 seek_epoch,
             },
             evt_rx,
@@ -233,6 +242,7 @@ impl AudioPlayer {
             PlayerCmd::LoadUrl { .. } | PlayerCmd::Stop | PlayerCmd::Shutdown
         ) {
             self.cancel_io.store(true, Ordering::Release);
+            self.cancel_notify.notify_waiters();
         }
         if matches!(cmd, PlayerCmd::Seek(_) | PlayerCmd::LoadUrl { .. }) {
             self.seek_epoch.fetch_add(1, Ordering::Release);
@@ -695,12 +705,36 @@ impl Drop for PipeWireOut {
 // HTTP Range MediaSource for Symphonia
 // ---------------------------------------------------------------------------
 
+fn cancelled_io_err() -> io::Error {
+    // IMPORTANT: Never use `ErrorKind::Interrupted` here — Symphonia's
+    // `MediaSourceStream` treats `Interrupted` as EINTR and retries `read()`
+    // in a tight infinite loop, wedging the audio thread at 100% CPU.
+    io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled")
+}
+
+fn is_expired_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE
+}
+
+async fn wait_cancelled(cancel: &AtomicBool, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 struct HttpRangeSource {
     client: reqwest::Client,
     rt: TokioHandle,
     url: String,
     user_agent: String,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     pos: u64,
     total_len: Option<u64>,
     buf: Vec<u8>,
@@ -714,27 +748,36 @@ impl HttpRangeSource {
         url: String,
         user_agent: String,
         cancel: Arc<AtomicBool>,
-    ) -> Result<Self> {
+        cancel_notify: Arc<Notify>,
+    ) -> std::result::Result<Self, TrackErr> {
         let mut src = Self {
             client,
             rt,
             url,
             user_agent,
             cancel,
+            cancel_notify,
             pos: 0,
             total_len: None,
             buf: Vec::new(),
             buf_start: 0,
         };
         src.fetch_chunk(0).map_err(|e| {
-            SwampboxError::new(ErrorCode::AudioFailed, format!("stream open failed: {e}"))
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                TrackErr::Expired(format!("stream open failed: {e}"))
+            } else {
+                TrackErr::Failed(SwampboxError::new(
+                    ErrorCode::AudioFailed,
+                    format!("stream open failed: {e}"),
+                ))
+            }
         })?;
         Ok(src)
     }
 
     fn fetch_chunk(&mut self, offset: u64) -> io::Result<()> {
         if self.cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            return Err(cancelled_io_err());
         }
         if let Some(total) = self.total_len
             && offset >= total
@@ -753,48 +796,64 @@ impl HttpRangeSource {
         let mut last_err: Option<io::Error> = None;
         for attempt in 0..3u8 {
             if self.cancel.load(Ordering::Acquire) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                return Err(cancelled_io_err());
             }
 
+            let cancel = &self.cancel;
+            let cancel_notify = &self.cancel_notify;
             let res = self.rt.block_on(async {
-                let resp = self
-                    .client
-                    .get(&self.url)
-                    .header(USER_AGENT, &self.user_agent)
-                    .header(RANGE, &range_hdr)
-                    .send()
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let fetch_fut = async {
+                    let resp = self
+                        .client
+                        .get(&self.url)
+                        .header(USER_AGENT, &self.user_agent)
+                        .header(RANGE, &range_hdr)
+                        .send()
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
 
-                let status = resp.status();
-                if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-                    return Ok((Vec::new(), self.total_len));
-                }
-                if !status.is_success() {
-                    return Err(io::Error::other(format!("HTTP {status}")));
-                }
-
-                let total = parse_content_range_total(
-                    resp.headers()
-                        .get(CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok()),
-                )
-                .or_else(|| {
-                    if status == reqwest::StatusCode::OK {
-                        resp.headers()
-                            .get(CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                    } else {
-                        None
+                    let status = resp.status();
+                    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                        return Ok((Vec::new(), self.total_len));
                     }
-                });
+                    if is_expired_status(status) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("HTTP {status}"),
+                        ));
+                    }
+                    if !status.is_success() {
+                        return Err(io::Error::other(format!("HTTP {status}")));
+                    }
 
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                Ok((bytes.to_vec(), total))
+                    let total = parse_content_range_total(
+                        resp.headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok()),
+                    )
+                    .or_else(|| {
+                        if status == reqwest::StatusCode::OK {
+                            resp.headers()
+                                .get(CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.parse::<u64>().ok())
+                        } else {
+                            None
+                        }
+                    });
+
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    Ok((bytes.to_vec(), total))
+                };
+
+                tokio::select! {
+                    biased;
+                    () = wait_cancelled(cancel, cancel_notify) => Err(cancelled_io_err()),
+                    out = fetch_fut => out,
+                }
             });
 
             match res {
@@ -806,10 +865,29 @@ impl HttpRangeSource {
                     self.buf_start = offset;
                     return Ok(());
                 }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
+                    return Err(e);
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    warn!("HTTP range fetch rejected (expired stream URL): {e}");
+                    return Err(e);
+                }
                 Err(e) => {
                     warn!("HTTP range fetch attempt {} failed: {e}", attempt + 1);
                     last_err = Some(e);
-                    thread::sleep(Duration::from_millis(120 * u64::from(attempt + 1)));
+                    if attempt < 2 {
+                        let backoff = Duration::from_millis(120 * u64::from(attempt + 1));
+                        let aborted = self.rt.block_on(async {
+                            tokio::select! {
+                                biased;
+                                () = wait_cancelled(cancel, cancel_notify) => true,
+                                () = tokio::time::sleep(backoff) => false,
+                            }
+                        });
+                        if aborted {
+                            return Err(cancelled_io_err());
+                        }
+                    }
                 }
             }
         }
@@ -830,7 +908,7 @@ impl Read for HttpRangeSource {
             return Ok(0);
         }
         if self.cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            return Err(cancelled_io_err());
         }
 
         let buf_end = self.buf_start + self.buf.len() as u64;
@@ -892,6 +970,23 @@ impl MediaSource for HttpRangeSource {
 // Track Decoder & Playback Thread
 // ---------------------------------------------------------------------------
 
+enum TrackErr {
+    Expired(String),
+    Failed(SwampboxError),
+}
+
+fn symph_to_track_err(ctx: &str, e: &SymphError) -> TrackErr {
+    if let SymphError::IoError(io_e) = e
+        && io_e.kind() == io::ErrorKind::PermissionDenied
+    {
+        return TrackErr::Expired(format!("{ctx}: {io_e}"));
+    }
+    TrackErr::Failed(SwampboxError::new(
+        ErrorCode::AudioFailed,
+        format!("{ctx}: {e}"),
+    ))
+}
+
 enum TrackDecoder {
     Opus(OpusDec),
     Symphonia {
@@ -921,9 +1016,17 @@ impl ActiveTrack {
         url: String,
         user_agent: String,
         cancel: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
         seek_secs: f64,
-    ) -> Result<Self> {
-        let src = HttpRangeSource::open(client.clone(), rt.clone(), url, user_agent, cancel)?;
+    ) -> std::result::Result<Self, TrackErr> {
+        let src = HttpRangeSource::open(
+            client.clone(),
+            rt.clone(),
+            url,
+            user_agent,
+            cancel,
+            cancel_notify,
+        )?;
         let mss = MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default());
 
         let probed = symphonia::default::get_probe()
@@ -936,9 +1039,7 @@ impl ActiveTrack {
                 },
                 &MetadataOptions::default(),
             )
-            .map_err(|e| {
-                SwampboxError::new(ErrorCode::AudioFailed, format!("probe failed: {e}"))
-            })?;
+            .map_err(|e| symph_to_track_err("probe failed", &e))?;
 
         let format = probed.format;
         let track = format
@@ -950,7 +1051,10 @@ impl ActiveTrack {
                     .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
             })
             .ok_or_else(|| {
-                SwampboxError::new(ErrorCode::AudioFailed, "no audio track in stream")
+                TrackErr::Failed(SwampboxError::new(
+                    ErrorCode::AudioFailed,
+                    "no audio track in stream",
+                ))
             })?;
 
         let track_id = track.id;
@@ -969,12 +1073,15 @@ impl ActiveTrack {
             .map_or(0.0, |t| t.seconds as f64 + t.frac);
 
         let decoder = if is_opus {
-            TrackDecoder::Opus(OpusDec::new()?)
+            TrackDecoder::Opus(OpusDec::new().map_err(TrackErr::Failed)?)
         } else {
             let dec = symphonia::default::get_codecs()
                 .make(&params, &DecoderOptions::default())
                 .map_err(|e| {
-                    SwampboxError::new(ErrorCode::AudioFailed, format!("codec init failed: {e}"))
+                    TrackErr::Failed(SwampboxError::new(
+                        ErrorCode::AudioFailed,
+                        format!("codec init failed: {e}"),
+                    ))
                 })?;
             TrackDecoder::Symphonia {
                 decoder: dec,
@@ -996,14 +1103,16 @@ impl ActiveTrack {
             pending_offset: 0,
         };
 
-        if seek_secs > 0.25 {
-            let _ = active.seek(seek_secs);
+        if seek_secs > 0.25
+            && let Err(TrackErr::Expired(msg)) = active.seek(seek_secs)
+        {
+            return Err(TrackErr::Expired(msg));
         }
 
         Ok(active)
     }
 
-    fn seek(&mut self, secs: f64) -> Result<f64> {
+    fn seek(&mut self, secs: f64) -> std::result::Result<f64, TrackErr> {
         let clamped = if self.duration_secs > 0.0 {
             secs.clamp(0.0, self.duration_secs)
         } else {
@@ -1020,7 +1129,7 @@ impl ActiveTrack {
                     track_id: Some(self.track_id),
                 },
             )
-            .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("seek failed: {e}")))?;
+            .map_err(|e| symph_to_track_err("seek failed", &e))?;
 
         if let TrackDecoder::Symphonia { decoder, .. } = &mut self.decoder {
             decoder.reset();
@@ -1046,7 +1155,7 @@ impl ActiveTrack {
     }
 
     /// Decode the next audio packet into `self.pending_pcm`. Returns `Ok(false)` on EOF.
-    fn decode_next_packet(&mut self) -> Result<bool> {
+    fn decode_next_packet(&mut self) -> std::result::Result<bool, TrackErr> {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
@@ -1054,7 +1163,7 @@ impl ActiveTrack {
                     self.decoder_eof = true;
                     return Ok(false);
                 }
-                Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::ConnectionAborted => {
                     return Ok(false);
                 }
                 Err(SymphError::ResetRequired) => {
@@ -1064,10 +1173,7 @@ impl ActiveTrack {
                     continue;
                 }
                 Err(e) => {
-                    return Err(SwampboxError::new(
-                        ErrorCode::AudioFailed,
-                        format!("demux error: {e}"),
-                    ));
+                    return Err(symph_to_track_err("demux error", &e));
                 }
             };
 
@@ -1077,7 +1183,7 @@ impl ActiveTrack {
 
             match &mut self.decoder {
                 TrackDecoder::Opus(dec) => {
-                    let pcm = dec.decode(packet.buf())?;
+                    let pcm = dec.decode(packet.buf()).map_err(TrackErr::Failed)?;
                     if !pcm.is_empty() {
                         self.pending_pcm.clear();
                         self.pending_pcm.extend_from_slice(pcm);
@@ -1097,10 +1203,10 @@ impl ActiveTrack {
                             continue;
                         }
                         Err(e) => {
-                            return Err(SwampboxError::new(
+                            return Err(TrackErr::Failed(SwampboxError::new(
                                 ErrorCode::AudioFailed,
                                 format!("decode error: {e}"),
-                            ));
+                            )));
                         }
                     };
                     let spec = *decoded.spec();
@@ -1143,17 +1249,39 @@ impl ActiveTrack {
     }
 }
 
+fn track_pos_dur(t: &ActiveTrack, pw: &PipeWireOut) -> (f64, f64) {
+    let played = pw.shared.played_frames.load(Ordering::Relaxed) as f64 / f64::from(t.sample_rate);
+    let p = t.seek_base_secs + played;
+    let clamped = if t.duration_secs > 0.0 {
+        p.min(t.duration_secs)
+    } else {
+        p
+    };
+    (clamped, t.duration_secs)
+}
+
+fn current_pos_dur(active: Option<&ActiveTrack>, pw_out: Option<&PipeWireOut>) -> (f64, f64) {
+    match (active, pw_out) {
+        (Some(t), Some(pw)) => track_pos_dur(t, pw),
+        (Some(t), None) => (t.seek_base_secs, t.duration_secs),
+        (None, _) => (0.0, 0.0),
+    }
+}
+
 fn run_player_thread(
     cmd_rx: &std_mpsc::Receiver<PlayerCmd>,
     evt_tx: &mpsc::UnboundedSender<PlayerEvent>,
     rt_handle: &TokioHandle,
     cancel_io: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
     seek_epoch: &Arc<AtomicU64>,
 ) {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -1171,21 +1299,7 @@ fn run_player_thread(
                       pw_out: &Option<PipeWireOut>,
                       paused: bool,
                       buffering: bool| {
-        let (pos, dur) = match (active, pw_out) {
-            (Some(t), Some(pw)) => {
-                let played = pw.shared.played_frames.load(Ordering::Relaxed) as f64
-                    / f64::from(t.sample_rate);
-                let p = t.seek_base_secs + played;
-                let clamped = if t.duration_secs > 0.0 {
-                    p.min(t.duration_secs)
-                } else {
-                    p
-                };
-                (clamped, t.duration_secs)
-            }
-            (Some(t), None) => (t.seek_base_secs, t.duration_secs),
-            (None, _) => (0.0, 0.0),
-        };
+        let (pos, dur) = current_pos_dur(active.as_ref(), pw_out.as_ref());
         let _ = evt_tx.send(PlayerEvent::State {
             playing: active.is_some() && !paused && !buffering,
             buffering,
@@ -1232,6 +1346,7 @@ fn run_player_thread(
                         url,
                         user_agent,
                         Arc::clone(cancel_io),
+                        Arc::clone(cancel_notify),
                         seek_secs,
                     ) {
                         Ok(mut track) => {
@@ -1255,6 +1370,7 @@ fn run_player_thread(
                             }
 
                             // Pre-fill a small cushion (~80 ms) before activating PipeWire
+                            let mut prefill_err: Option<TrackErr> = None;
                             if let Some(pw) = &pw_out {
                                 let target_samples = (sr as usize * 2) / 12;
                                 while pw.shared.ring.available_read() < target_samples
@@ -1275,15 +1391,37 @@ fn run_player_thread(
                                             Ok(true) => {}
                                             Ok(false) => break,
                                             Err(e) => {
-                                                let _ =
-                                                    evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                                prefill_err = Some(e);
                                                 break;
                                             }
                                         }
                                     }
                                 }
-                                pw.shared.played_frames.store(0, Ordering::Relaxed);
-                                pw.set_active(!paused);
+                                if prefill_err.is_none() {
+                                    pw.shared.played_frames.store(0, Ordering::Relaxed);
+                                    pw.set_active(!paused);
+                                }
+                            }
+
+                            if let Some(err) = prefill_err {
+                                if let Some(pw) = &pw_out {
+                                    pw.clear_ring();
+                                }
+                                paused = true;
+                                if !cancel_io.load(Ordering::Acquire) {
+                                    match err {
+                                        TrackErr::Expired(reason) => {
+                                            let _ = evt_tx.send(PlayerEvent::StreamExpired {
+                                                position: seek_secs.max(0.0),
+                                                reason,
+                                            });
+                                        }
+                                        TrackErr::Failed(e) => {
+                                            let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                        }
+                                    }
+                                }
+                                continue;
                             }
 
                             active = Some(track);
@@ -1291,9 +1429,19 @@ fn run_player_thread(
                             emit_state(evt_tx, &active, &pw_out, paused, false);
                             last_state_emit = Instant::now();
                         }
-                        Err(e) => {
+                        Err(err) => {
                             if !cancel_io.load(Ordering::Acquire) {
-                                let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                match err {
+                                    TrackErr::Expired(reason) => {
+                                        let _ = evt_tx.send(PlayerEvent::StreamExpired {
+                                            position: seek_secs.max(0.0),
+                                            reason,
+                                        });
+                                    }
+                                    TrackErr::Failed(e) => {
+                                        let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1317,7 +1465,18 @@ fn run_player_thread(
                                 emit_state(evt_tx, &active, &pw_out, paused, false);
                                 last_state_emit = Instant::now();
                             }
-                            Err(e) => {
+                            Err(TrackErr::Expired(reason)) => {
+                                pw.clear_ring();
+                                active = None;
+                                paused = true;
+                                if !cancel_io.load(Ordering::Acquire) {
+                                    let _ = evt_tx.send(PlayerEvent::StreamExpired {
+                                        position: secs.max(0.0),
+                                        reason,
+                                    });
+                                }
+                            }
+                            Err(TrackErr::Failed(e)) => {
                                 warn!("audio seek failed: {e}");
                                 pw.set_active(!paused);
                             }
@@ -1390,9 +1549,20 @@ fn run_player_thread(
                     Ok(false) => {
                         break;
                     }
-                    Err(e) => {
+                    Err(err) => {
+                        let (pos, _) = track_pos_dur(track, pw);
                         if !cancel_io.load(Ordering::Acquire) {
-                            let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                            match err {
+                                TrackErr::Expired(reason) => {
+                                    let _ = evt_tx.send(PlayerEvent::StreamExpired {
+                                        position: pos,
+                                        reason,
+                                    });
+                                }
+                                TrackErr::Failed(e) => {
+                                    let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                }
+                            }
                         }
                         pw.clear_ring();
                         active = None;
@@ -1487,5 +1657,46 @@ mod tests {
         assert_eq!(ring.pop(&mut dst), 1000);
         assert_eq!(src, dst);
         assert_eq!(ring.available_read(), 0);
+    }
+
+    #[test]
+    fn cancelled_io_err_is_not_interrupted() {
+        let err = cancelled_io_err();
+        assert_ne!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn expired_http_status_matches_403_and_410() {
+        assert!(is_expired_status(reqwest::StatusCode::FORBIDDEN));
+        assert!(is_expired_status(reqwest::StatusCode::GONE));
+        assert!(!is_expired_status(reqwest::StatusCode::OK));
+        assert!(!is_expired_status(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+    }
+
+    #[test]
+    fn cancelled_media_source_stream_exits_without_spinning() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let src = HttpRangeSource {
+            client: reqwest::Client::new(),
+            rt: rt.handle().clone(),
+            url: "http://127.0.0.1:1/unused".to_string(),
+            user_agent: "test".to_string(),
+            cancel,
+            cancel_notify: Arc::new(Notify::new()),
+            pos: 0,
+            total_len: Some(1024),
+            buf: Vec::new(),
+            buf_start: 0,
+        };
+        let mut mss = MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default());
+        let err = symphonia::core::io::ReadBytes::read_byte(&mut mss).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
     }
 }

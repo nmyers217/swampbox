@@ -30,6 +30,7 @@ use crate::stream::StreamResolver;
 const ENGINE_VERSION: &str = "3.0.0-native";
 const LIBRARY_PAGING_BUDGET: Duration = Duration::from_secs(30);
 const STATE_SAVE_INTERVAL_MS: u64 = 5_000;
+const STREAM_HEAL_COOLDOWN_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedPlayback {
@@ -89,6 +90,8 @@ struct PlaybackState {
     like_cache: HashMap<String, String>,
     eq: EqConfig,
     last_saved_ms: u64,
+    last_heal_vid: String,
+    last_heal_ms: u64,
 }
 
 impl Default for PlaybackState {
@@ -109,6 +112,8 @@ impl Default for PlaybackState {
             like_cache: HashMap::new(),
             eq: EqConfig::default(),
             last_saved_ms: 0,
+            last_heal_vid: String::new(),
+            last_heal_ms: 0,
         }
     }
 }
@@ -1045,6 +1050,58 @@ impl EngineController {
                 } else {
                     let _ = self.advance_queue(1).await;
                 }
+            }
+            PlayerEvent::StreamExpired { position, reason } => {
+                warn!("stream URL expired at {position:.1}s ({reason}); attempting auto-heal");
+                let (cur_idx, vid) = {
+                    let q = self.queue.read().await;
+                    let idx = usize::try_from(q.index).ok();
+                    let vid = idx
+                        .and_then(|i| q.items.get(i))
+                        .and_then(|t| t.get("videoId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    (idx, vid)
+                };
+
+                if let (Some(idx), Some(vid)) = (cur_idx, vid) {
+                    self.streams.invalidate(&vid).await;
+                    let now = now_ms();
+                    let can_heal = {
+                        let mut pb = self.playback.write().await;
+                        let allowed = pb.last_heal_vid != vid
+                            || now.saturating_sub(pb.last_heal_ms) >= STREAM_HEAL_COOLDOWN_MS;
+                        if allowed {
+                            pb.last_heal_vid.clone_from(&vid);
+                            pb.last_heal_ms = now;
+                        }
+                        allowed
+                    };
+
+                    if can_heal {
+                        info!(
+                            "re-resolving expired stream for {vid} and resuming at {position:.1}s"
+                        );
+                        if let Err(e) = self.play_index_at(idx, position).await {
+                            warn!("stream auto-heal failed for {vid}: {e}");
+                            let mut pb = self.playback.write().await;
+                            pb.track_loaded = false;
+                            pb.playing = false;
+                            pb.buffering = false;
+                            drop(pb);
+                            self.broadcast_player().await;
+                        }
+                        return;
+                    }
+                    warn!("skipping stream auto-heal for {vid} (cooldown active)");
+                }
+
+                let mut pb = self.playback.write().await;
+                pb.track_loaded = false;
+                pb.playing = false;
+                pb.buffering = false;
+                drop(pb);
+                self.broadcast_player().await;
             }
             PlayerEvent::Error(msg) => {
                 warn!("audio playback error: {msg}");
