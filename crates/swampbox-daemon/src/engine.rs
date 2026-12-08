@@ -31,6 +31,7 @@ const ENGINE_VERSION: &str = "3.0.0-native";
 const LIBRARY_PAGING_BUDGET: Duration = Duration::from_secs(30);
 const STATE_SAVE_INTERVAL_MS: u64 = 5_000;
 const STREAM_HEAL_COOLDOWN_MS: u64 = 15_000;
+const PREFETCH_LEAD_SECS: f64 = 15.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedPlayback {
@@ -92,6 +93,7 @@ struct PlaybackState {
     last_saved_ms: u64,
     last_heal_vid: String,
     last_heal_ms: u64,
+    prefetched_next: Option<(usize, String)>,
 }
 
 impl Default for PlaybackState {
@@ -114,8 +116,31 @@ impl Default for PlaybackState {
             last_saved_ms: 0,
             last_heal_vid: String::new(),
             last_heal_ms: 0,
+            prefetched_next: None,
         }
     }
+}
+
+fn next_track_target(q: &QueueState, repeat: RepeatMode) -> Option<(usize, String)> {
+    if q.items.is_empty() || q.index < 0 {
+        return None;
+    }
+    let idx = match repeat {
+        RepeatMode::One => Some(q.index as usize),
+        RepeatMode::All => Some(((q.index + 1) as usize) % q.items.len()),
+        RepeatMode::None => {
+            let next = (q.index + 1) as usize;
+            (next < q.items.len()).then_some(next)
+        }
+    }?;
+    let vid = q
+        .items
+        .get(idx)?
+        .get("videoId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    Some((idx, vid))
 }
 
 #[derive(Default)]
@@ -633,6 +658,7 @@ impl EngineController {
             }
             Command::Repeat { mode } => {
                 self.playback.write().await.repeat = mode;
+                self.invalidate_prefetch().await;
                 self.broadcast_player().await;
                 json!({ "repeat": mode })
             }
@@ -769,6 +795,7 @@ impl EngineController {
         }
         drop(q);
         self.playback.write().await.shuffled = true;
+        self.invalidate_prefetch().await;
         self.broadcast_queue().await;
         self.broadcast_player().await;
         Ok(())
@@ -914,6 +941,7 @@ impl EngineController {
             pb.ended = false;
             pb.position = seek_secs.max(0.0);
             pb.at_ms = now_ms();
+            pb.prefetched_next = None;
         }
         self.broadcast_queue().await;
         self.broadcast_player().await;
@@ -958,6 +986,7 @@ impl EngineController {
         }
 
         self.send_player(PlayerCmd::LoadUrl {
+            video_id,
             url: resolved.url,
             user_agent: resolved.user_agent,
             start_paused: false,
@@ -1016,6 +1045,59 @@ impl EngineController {
         Ok(())
     }
 
+    async fn invalidate_prefetch(&self) {
+        self.playback.write().await.prefetched_next = None;
+        let _ = self.send_player(PlayerCmd::ClearPrefetch).await;
+    }
+
+    async fn maybe_prefetch_next(&self, position: f64, duration: f64) {
+        if duration <= 0.0 || (duration - position) > PREFETCH_LEAD_SECS {
+            return;
+        }
+        let target = {
+            let q = self.queue.read().await;
+            let repeat = self.playback.read().await.repeat;
+            next_track_target(&q, repeat)
+        };
+        let Some((next_idx, next_vid)) = target else {
+            return;
+        };
+        {
+            let mut pb = self.playback.write().await;
+            if pb.prefetched_next.as_ref() == Some(&(next_idx, next_vid.clone())) {
+                return;
+            }
+            pb.prefetched_next = Some((next_idx, next_vid.clone()));
+        }
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            match this.streams.resolve(&next_vid).await {
+                Ok(resolved) => {
+                    let still_target = this.playback.read().await.prefetched_next.as_ref()
+                        == Some(&(next_idx, next_vid.clone()));
+                    if still_target {
+                        let _ = this
+                            .send_player(PlayerCmd::PrefetchNext {
+                                video_id: next_vid,
+                                url: resolved.url,
+                                user_agent: resolved.user_agent,
+                                loudness_db: resolved.loudness_db,
+                            })
+                            .await;
+                    }
+                }
+                Err(e) => {
+                    warn!("stream prefetch resolve failed for {next_vid}: {e}");
+                    let mut pb = this.playback.write().await;
+                    if pb.prefetched_next.as_ref() == Some(&(next_idx, next_vid)) {
+                        pb.prefetched_next = None;
+                    }
+                }
+            }
+        });
+    }
+
     async fn handle_player_event(&self, ev: PlayerEvent) {
         match ev {
             PlayerEvent::State {
@@ -1024,7 +1106,7 @@ impl EngineController {
                 position,
                 duration,
             } => {
-                let should_save = {
+                let (should_save, effective_dur) = {
                     let mut pb = self.playback.write().await;
                     let now = now_ms();
                     pb.playing = playing;
@@ -1034,16 +1116,83 @@ impl EngineController {
                         pb.duration = duration;
                     }
                     pb.at_ms = now;
-                    if playing && now.saturating_sub(pb.last_saved_ms) >= STATE_SAVE_INTERVAL_MS {
+                    let save = if playing
+                        && now.saturating_sub(pb.last_saved_ms) >= STATE_SAVE_INTERVAL_MS
+                    {
                         pb.last_saved_ms = now;
                         true
                     } else {
                         false
-                    }
+                    };
+                    (save, pb.duration)
                 };
+                if playing && !buffering {
+                    self.maybe_prefetch_next(position, effective_dur).await;
+                }
                 self.broadcast_player().await;
                 if should_save {
                     self.save_playback_state().await;
+                }
+            }
+            PlayerEvent::GaplessTransition { video_id, duration } => {
+                let (next_idx, need_more, following_vid) = {
+                    let mut q = self.queue.write().await;
+                    let repeat = self.playback.read().await.repeat;
+                    let expected = next_track_target(&q, repeat);
+                    let target_idx = match expected {
+                        Some((idx, vid)) if vid == video_id => Some(idx),
+                        _ => q.items.iter().position(|t| {
+                            t.get("videoId").and_then(Value::as_str) == Some(video_id.as_str())
+                        }),
+                    };
+                    if let Some(idx) = target_idx {
+                        q.index = idx as i64;
+                        if let Some(slot) = q.items.get_mut(idx)
+                            && slot.get("duration").and_then(Value::as_f64).unwrap_or(0.0) <= 0.0
+                            && duration > 0.0
+                        {
+                            slot["duration"] = json!(duration);
+                        }
+                        let len = q.items.len() as i64;
+                        let near_end = (idx as i64 + 1) >= len - 2 && !q.continuation.is_empty();
+                        let next_after = next_track_target(&q, repeat).map(|(_, v)| v);
+                        (Some(idx), near_end, next_after)
+                    } else {
+                        (None, false, None)
+                    }
+                };
+
+                {
+                    let mut pb = self.playback.write().await;
+                    pb.position = 0.0;
+                    if duration > 0.0 {
+                        pb.duration = duration;
+                    }
+                    pb.playing = true;
+                    pb.buffering = false;
+                    pb.ended = false;
+                    pb.track_loaded = true;
+                    pb.at_ms = now_ms();
+                    pb.prefetched_next = None;
+                }
+
+                if next_idx.is_some() {
+                    self.save_playback_state().await;
+                    self.broadcast_queue().await;
+                    self.broadcast_player().await;
+                }
+
+                if need_more {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        let _ = this.handle_queue_more().await;
+                    });
+                }
+                if let Some(fvid) = following_vid {
+                    let streams = self.streams.clone();
+                    tokio::spawn(async move {
+                        let _ = streams.resolve(&fvid).await;
+                    });
                 }
             }
             PlayerEvent::Ended => {
@@ -1306,6 +1455,7 @@ impl EngineController {
             }
             q.version += 1;
             drop(q);
+            self.invalidate_prefetch().await;
             self.broadcast_queue().await;
             self.broadcast_player().await;
         }
@@ -1338,6 +1488,7 @@ impl EngineController {
         }
         q.version += 1;
         drop(q);
+        self.invalidate_prefetch().await;
         self.broadcast_queue().await;
         self.broadcast_player().await;
         Ok(json!({ "moved": true }))
@@ -1357,6 +1508,7 @@ impl EngineController {
         }
         q.version += 1;
         drop(q);
+        self.invalidate_prefetch().await;
         self.broadcast_queue().await;
         self.broadcast_player().await;
         Ok(json!({ "removed": true }))
@@ -1818,4 +1970,52 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_queue(index: i64) -> QueueState {
+        QueueState {
+            items: vec![
+                json!({"videoId": "aaa"}),
+                json!({"videoId": "bbb"}),
+                json!({"videoId": "ccc"}),
+            ],
+            index,
+            ..QueueState::default()
+        }
+    }
+
+    #[test]
+    fn next_track_target_respects_repeat_modes() {
+        let mid = sample_queue(1);
+        assert_eq!(
+            next_track_target(&mid, RepeatMode::None),
+            Some((2, "ccc".to_string()))
+        );
+        assert_eq!(
+            next_track_target(&mid, RepeatMode::All),
+            Some((2, "ccc".to_string()))
+        );
+        assert_eq!(
+            next_track_target(&mid, RepeatMode::One),
+            Some((1, "bbb".to_string()))
+        );
+
+        let last = sample_queue(2);
+        assert_eq!(next_track_target(&last, RepeatMode::None), None);
+        assert_eq!(
+            next_track_target(&last, RepeatMode::All),
+            Some((0, "aaa".to_string()))
+        );
+        assert_eq!(
+            next_track_target(&last, RepeatMode::One),
+            Some((2, "ccc".to_string()))
+        );
+
+        let empty = QueueState::default();
+        assert_eq!(next_track_target(&empty, RepeatMode::All), None);
+    }
 }
