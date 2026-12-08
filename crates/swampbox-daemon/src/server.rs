@@ -38,7 +38,7 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
 
     let (events_tx, _) = broadcast::channel::<BroadcastMsg>(256);
     let engine = EngineController::new(paths.clone(), tuning, art_cache, events_tx.clone());
-    if let Err(e) = engine.start(None, None).await {
+    if let Err(e) = engine.start().await {
         warn!("initial native engine start failed: {e}");
     }
     let watchdog = engine.spawn_watchdog();
@@ -198,37 +198,13 @@ async fn dispatch_request(
             shutdown.notify_one();
             Ok(json!({ "quitting": true }))
         }
-        Command::EngineStart {
-            browser,
-            brave_ad_block,
-        } => {
-            let snap = engine.start(browser, brave_ad_block).await?;
-            Ok(serde_json::to_value(snap)?)
-        }
+        Command::EngineStart => Ok(serde_json::to_value(engine.start().await?)?),
         Command::EngineStop => {
             engine.stop().await?;
             Ok(json!({ "stopped": true }))
         }
-        Command::EngineRestart {
-            browser,
-            brave_ad_block,
-        } => {
-            let snap = engine.restart(browser, brave_ad_block).await?;
-            Ok(serde_json::to_value(snap)?)
-        }
+        Command::EngineRestart => Ok(serde_json::to_value(engine.restart().await?)?),
         Command::EngineVersion => Ok(engine.engine_version()),
-        Command::ConsentAnswer { decision } => {
-            engine.answer_consent(decision);
-            Ok(json!({ "ok": true }))
-        }
-        Command::WindowShow => {
-            engine.show_window();
-            Ok(json!({ "visible": true }))
-        }
-        Command::WindowHide => {
-            engine.hide_window();
-            Ok(json!({ "visible": false }))
-        }
         Command::SigninBegin => {
             engine.begin_signin().await?;
             Ok(json!({ "started": true }))
@@ -238,13 +214,9 @@ async fn dispatch_request(
             Ok(json!({ "cancelled": true }))
         }
         Command::AccountSwitch => engine.switch_brand_account().await,
-        Command::AccountList => {
-            let accounts = engine.list_accounts().await?;
-            Ok(json!({ "accounts": accounts }))
-        }
+        Command::AccountList => Ok(json!({ "accounts": engine.list_accounts().await? })),
         Command::AccountSelect { page_id } => {
-            let snap = engine.select_account(page_id).await?;
-            Ok(serde_json::to_value(snap)?)
+            Ok(serde_json::to_value(engine.select_account(page_id).await?)?)
         }
         Command::Signout => {
             engine.signout().await?;
@@ -257,11 +229,7 @@ async fn dispatch_request(
                 "url": format!("file://{}", path.display()),
             }))
         }
-        Command::Rules => Ok(json!({ "registered": false })),
-        Command::CacheClear => {
-            let removed = engine.art_cache().clear().await?;
-            Ok(json!({ "removed": removed }))
-        }
+        Command::CacheClear => Ok(json!({ "removed": engine.art_cache().clear().await? })),
         Command::ProfileErase => {
             engine.erase_profile().await?;
             Ok(json!({ "erased": true }))
@@ -271,17 +239,10 @@ async fn dispatch_request(
             Ok(json!({ "saved": true }))
         }
         Command::AudioMove { sink } => {
-            let pid = engine.current_pid();
-            let moved = audio::move_engine_streams(pid, &sink).await?;
+            let moved = audio::move_engine_streams(engine.current_pid(), &sink).await?;
             Ok(json!({ "moved": moved, "sink": sink }))
         }
-        Command::Page {
-            op,
-            args,
-            timeout_secs,
-            eq_update,
-            ..
-        } => engine.page_call(op, &args, timeout_secs, eq_update).await,
+        other => engine.execute(other).await,
     }
 }
 

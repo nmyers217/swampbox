@@ -122,6 +122,22 @@ BarWidget {
     Behavior on color { ColorAnimation { duration: Style.duration(110) } }
   }
 
+  function handleWheel(wheel) {
+    if (!root.svc) return
+    const dir = wheel.angleDelta.y > 0 ? 1 : -1
+    if (wheel.modifiers & Qt.ShiftModifier) root.svc.seek(root.svc.livePosition + dir * 10)
+    else root.svc.setVolume(Model.volumeAfter(root.svc.volume, dir))
+  }
+
+  function bindPopup(item, surface) {
+    if (!item) return
+    item.anchorItem = root
+    item.bar = Qt.binding(function() { return root.bar })
+    item.svc = Qt.binding(function() { return root.svc })
+    item.owner = root
+    item.open = Qt.binding(function() { return root.openSurface === surface })
+  }
+
   // Base click/wheel surface for opening the player, adjusting volume, and seeking.
   MouseArea {
     id: barMouse
@@ -129,26 +145,15 @@ BarWidget {
     hoverEnabled: true
     acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
     cursorShape: Qt.PointingHandCursor
+    onContainsMouseChanged: if (!containsMouse) hoverCard.open = false
 
     onClicked: function(mouse) {
-      if (mouse.button === Qt.LeftButton) {
-        root.toggle()
-      } else if (mouse.button === Qt.MiddleButton && root.svc) {
-        root.svc.transport("toggle")
-      } else if (mouse.button === Qt.RightButton && root.svc) {
-        root.svc.transport("next")
-      }
+      if (mouse.button === Qt.LeftButton) root.toggle()
+      else if (mouse.button === Qt.MiddleButton && root.svc) root.svc.transport("toggle")
+      else if (mouse.button === Qt.RightButton && root.svc) root.svc.transport("next")
     }
 
-    onWheel: function(wheel) {
-      if (!root.svc) return
-      const dir = wheel.angleDelta.y > 0 ? 1 : -1
-      if (wheel.modifiers & Qt.ShiftModifier) {
-        root.svc.seek(root.svc.livePosition + dir * 10)
-      } else {
-        root.svc.setVolume(Model.volumeAfter(root.svc.volume, dir))
-      }
-    }
+    onWheel: function(wheel) { root.handleWheel(wheel) }
   }
 
   Row {
@@ -161,10 +166,11 @@ BarWidget {
       height: root.coverSize
       anchors.verticalCenter: parent.verticalCenter
 
-      UI.RoundArt {
+      UI.RoundedArt {
         anchors.centerIn: parent
         width: root.coverSize - 4
         height: root.coverSize - 4
+        circle: true
         source: root.svc ? root.svc.trackThumb : ""
         glyph: "note"
         fill: SwampTheme.Palette.bubble
@@ -242,15 +248,7 @@ BarWidget {
               mouse.accepted = true
               if (root.svc) root.svc.transport(modelData.action)
             }
-            onWheel: function(wheel) {
-              if (!root.svc) return
-              const dir = wheel.angleDelta.y > 0 ? 1 : -1
-              if (wheel.modifiers & Qt.ShiftModifier) {
-                root.svc.seek(root.svc.livePosition + dir * 10)
-              } else {
-                root.svc.setVolume(Model.volumeAfter(root.svc.volume, dir))
-              }
-            }
+            onWheel: function(wheel) { root.handleWheel(wheel) }
           }
         }
       }
@@ -263,13 +261,6 @@ BarWidget {
     interval: 420
     running: barMouse.containsMouse && root.openSurface === "none" && root.hasTrack
     onTriggered: hoverCard.open = true
-  }
-
-  Connections {
-    target: barMouse
-    function onContainsMouseChanged() {
-      if (!barMouse.containsMouse) hoverCard.open = false
-    }
   }
 
   PopupCard {
@@ -372,36 +363,26 @@ BarWidget {
     onTriggered: if (root.openSurface !== "library") root._libraryWarm = false
   }
 
-  // Lazy-loaded Mini-Player surface (Slice 4)
   Loader {
     id: miniLoader
     active: root.openSurface === "mini" || root._miniWarm
     source: Qt.resolvedUrl("player/MiniPlayer.qml")
     onLoaded: {
-      if (!item) return
-      item.anchorItem = root
-      item.bar = Qt.binding(function() { return root.bar })
-      item.svc = Qt.binding(function() { return root.svc })
-      item.owner = root
-      item.open = Qt.binding(function() { return root.openSurface === "mini" })
-      item.openLibraryRequested.connect(function(tab) { root.openLibrary(tab) })
+      root.bindPopup(item, "mini")
+      if (item) item.openLibraryRequested.connect(function(tab) { root.openLibrary(tab) })
     }
   }
 
-  // Lazy-loaded Library Panel surface (Slice 5)
   Loader {
     id: libraryLoader
     active: root.openSurface === "library" || root._libraryWarm
     source: Qt.resolvedUrl("panel/LibraryPanel.qml")
     onLoaded: {
-      if (!item) return
-      item.anchorItem = root
-      item.bar = Qt.binding(function() { return root.bar })
-      item.svc = Qt.binding(function() { return root.svc })
-      item.owner = root
-      item.open = Qt.binding(function() { return root.openSurface === "library" })
-      item.initialTab = Qt.binding(function() { return root.requestedTab })
-      item.backToMiniRequested.connect(function() { root.openMini() })
+      root.bindPopup(item, "library")
+      if (item) {
+        item.initialTab = Qt.binding(function() { return root.requestedTab })
+        item.backToMiniRequested.connect(function() { root.openMini() })
+      }
     }
   }
 }

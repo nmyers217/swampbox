@@ -25,7 +25,13 @@ UI.GlassPopup {
   readonly property bool compositorBlur: !!svc && !!svc.glass && svc.glass.compositor
   readonly property bool calmMotionSetting: !!svc && String(svc.setting("motion", "full")) === "reduced"
 
+  readonly property real progress: (svc && svc.duration > 0) ? Math.min(1, svc.livePosition / svc.duration) : 0
   property string activeDrawer: ""
+
+  component IconBtn: UI.HitButton {
+    glyphSize: 15
+    circular: true
+  }
 
   calmMotion: calmMotionSetting
   cardWidth: small ? 324 : 364
@@ -105,38 +111,19 @@ UI.GlassPopup {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 4
 
-        UI.HitButton {
-          visible: !root.compact
+        IconBtn {
+          visible: !root.compact; glyphSize: 14
           glyph: root.artworkStyle === "dial" ? "grid" : "radio"
-          glyphSize: 14
-          circular: true
           tooltip: root.artworkStyle === "dial" ? "Switch to Cover Flow" : "Switch to CD Wheel"
           onClicked: root.toggleArtworkStyle()
         }
-
-        UI.HitButton {
-          glyph: root.compact ? "expand" : "shrink"
-          glyphSize: 14
-          circular: true
+        IconBtn {
+          glyphSize: 14; glyph: root.compact ? "expand" : "shrink"
           tooltip: root.compact ? "Expand player" : "Compact player"
           onClicked: root.toggleSize()
         }
-
-        UI.HitButton {
-          glyph: "search"
-          glyphSize: 14
-          circular: true
-          tooltip: "Open Library & Search"
-          onClicked: root.openLibraryRequested("home")
-        }
-
-        UI.HitButton {
-          glyph: "gear"
-          glyphSize: 14
-          circular: true
-          tooltip: "Settings"
-          onClicked: root.openLibraryRequested("settings")
-        }
+        IconBtn { glyphSize: 14; glyph: "search"; tooltip: "Open Library & Search"; onClicked: root.openLibraryRequested("home") }
+        IconBtn { glyphSize: 14; glyph: "gear"; tooltip: "Settings"; onClicked: root.openLibraryRequested("settings") }
       }
     }
 
@@ -195,7 +182,7 @@ UI.GlassPopup {
         svc: root.svc
         compact: false
         calmMotion: root.calmMotionSetting
-        progress: (root.svc && root.svc.duration > 0) ? Math.min(1, root.svc.livePosition / root.svc.duration) : 0
+        progress: root.progress
         onSwitchStyleRequested: root.toggleArtworkStyle()
       }
 
@@ -215,7 +202,7 @@ UI.GlassPopup {
       svc: root.svc
       compact: true
       calmMotion: root.calmMotionSetting
-      progress: (root.svc && root.svc.duration > 0) ? Math.min(1, root.svc.livePosition / root.svc.duration) : 0
+      progress: root.progress
       onSwitchStyleRequested: root.toggleArtworkStyle()
     }
 
@@ -286,57 +273,22 @@ UI.GlassPopup {
       anchors.horizontalCenter: parent.horizontalCenter
       spacing: 6
 
-      UI.HitButton {
-        glyph: "list"
-        glyphSize: 15
-        circular: true
-        tooltip: "Library"
-        onClicked: root.openLibraryRequested("library")
-      }
-
-      UI.HitButton {
-        glyph: "queue"
-        glyphSize: 15
-        circular: true
-        active: root.activeDrawer === "queue"
-        tooltip: "Quick Queue"
-        onClicked: root.toggleDrawer("queue")
-      }
-
-      UI.HitButton {
-        glyph: "lyrics"
-        glyphSize: 15
-        circular: true
-        tooltip: "Lyrics"
-        onClicked: root.openLibraryRequested("lyrics")
-      }
-
-      UI.HitButton {
+      IconBtn { glyph: "list"; tooltip: "Library"; onClicked: root.openLibraryRequested("library") }
+      IconBtn { glyph: "queue"; active: root.activeDrawer === "queue"; tooltip: "Quick Queue"; onClicked: root.toggleDrawer("queue") }
+      IconBtn { glyph: "lyrics"; tooltip: "Lyrics"; onClicked: root.openLibraryRequested("lyrics") }
+      IconBtn {
         glyph: "more"
-        glyphSize: 15
-        circular: true
         active: root.activeDrawer === "eq" || (!!root.svc && String(root.svc.setting("eqEnabled", false)) === "true")
         tooltip: "10-Band Equalizer"
         onClicked: root.toggleDrawer("eq")
       }
-
-      UI.HitButton {
+      IconBtn {
         glyph: "sleep"
-        glyphSize: 15
-        circular: true
         active: root.activeDrawer === "sleep" || (!!root.svc && (root.svc.sleepEndOfTrack || root.svc.sleepRemainingSec > 0))
         tooltip: "Sleep Timer"
         onClicked: root.toggleDrawer("sleep")
       }
-
-      UI.HitButton {
-        glyph: "output"
-        glyphSize: 15
-        circular: true
-        active: root.activeDrawer === "output"
-        tooltip: "PipeWire Audio Output"
-        onClicked: root.toggleDrawer("output")
-      }
+      IconBtn { glyph: "output"; active: root.activeDrawer === "output"; tooltip: "PipeWire Audio Output"; onClicked: root.toggleDrawer("output") }
     }
 
     // ---- Expandable Inline Drawers ----

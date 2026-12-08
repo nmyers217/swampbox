@@ -176,6 +176,41 @@ impl StreamResolver {
         );
     }
 
+    async fn send_player_request(
+        &self,
+        req: reqwest::RequestBuilder,
+        body: &Value,
+        label: &str,
+    ) -> Result<Value> {
+        let resp = req.json(body).send().await.map_err(|e| {
+            SwampboxError::new(ErrorCode::AudioFailed, format!("{label} http: {e}"))
+        })?;
+        if !resp.status().is_success() {
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("{label} HTTP {}", resp.status().as_u16()),
+            ));
+        }
+        let val: Value = resp.json().await.map_err(|e| {
+            SwampboxError::new(ErrorCode::AudioFailed, format!("{label} json: {e}"))
+        })?;
+        let status = val
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN");
+        if status != "OK" {
+            let reason = val
+                .pointer("/playabilityStatus/reason")
+                .and_then(Value::as_str)
+                .unwrap_or(status);
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("{label} unplayable ({status}): {reason}"),
+            ));
+        }
+        Ok(val)
+    }
+
     async fn fetch_web_remix_ejs(&self, video_id: &str) -> Result<ResolvedStream> {
         let cookies = self.auth.cookie_header_for("music.youtube.com").await;
         let meta = self.ejs.ensure_player(&self.http, &cookies).await?;
@@ -211,59 +246,24 @@ impl StreamResolver {
                 }
             },
             "videoId": video_id,
-            "playbackContext": {
-                "contentPlaybackContext": {
-                    "signatureTimestamp": meta.sts
-                }
-            },
+            "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": meta.sts } },
             "contentCheckOk": true,
             "racyCheckOk": true
         });
 
-        let resp =
-            req.json(&body).send().await.map_err(|e| {
-                SwampboxError::new(ErrorCode::AudioFailed, format!("web player: {e}"))
-            })?;
-
-        if !resp.status().is_success() {
-            return Err(SwampboxError::new(
-                ErrorCode::AudioFailed,
-                format!("web player HTTP {}", resp.status().as_u16()),
-            ));
-        }
-
-        let val: Value = resp.json().await.map_err(|e| {
-            SwampboxError::new(ErrorCode::AudioFailed, format!("web player json: {e}"))
-        })?;
-
-        let status = val
-            .pointer("/playabilityStatus/status")
-            .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN");
-        if status != "OK" {
-            let reason = val
-                .pointer("/playabilityStatus/reason")
-                .and_then(Value::as_str)
-                .unwrap_or(status);
-            return Err(SwampboxError::new(
-                ErrorCode::AudioFailed,
-                format!("web unplayable ({status}): {reason}"),
-            ));
-        }
-
+        let val = self.send_player_request(req, &body, "web player").await?;
         let formats = val
             .pointer("/streamingData/adaptiveFormats")
             .and_then(Value::as_array)
             .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "missing adaptiveFormats"))?;
-
         let best = pick_best_audio_format(formats, false)
             .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "no audio formats"))?;
 
         let (raw_url, sig_val, sp_name) = extract_cipher_or_url(best)?;
-        let parsed = Url::parse(&raw_url).map_err(|e| {
+        let mut final_url = Url::parse(&raw_url).map_err(|e| {
             SwampboxError::new(ErrorCode::AudioFailed, format!("invalid stream url: {e}"))
         })?;
-        let n_val = parsed
+        let n_val = final_url
             .query_pairs()
             .find(|(k, _)| k == "n")
             .map(|(_, v)| v.into_owned());
@@ -273,7 +273,6 @@ impl StreamResolver {
             .solve(&meta, n_val.as_deref(), sig_val.as_deref())
             .await?;
 
-        let mut final_url = parsed;
         if let Some(new_n) = solved_n {
             let pairs: Vec<(String, String)> = final_url
                 .query_pairs()
@@ -310,53 +309,20 @@ impl StreamResolver {
             "contentCheckOk": true,
             "racyCheckOk": true,
         });
-
-        let resp = self
+        let req = self
             .http
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .timeout(Duration::from_secs(12))
             .header(header::USER_AGENT, profile.user_agent)
-            .header(header::CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("player http: {e}")))?;
+            .header(header::CONTENT_TYPE, "application/json");
 
-        if !resp.status().is_success() {
-            return Err(SwampboxError::new(
-                ErrorCode::AudioFailed,
-                format!("player HTTP {}", resp.status().as_u16()),
-            ));
-        }
-
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("player json: {e}")))?;
-
-        let status = val
-            .pointer("/playabilityStatus/status")
-            .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN");
-        if status != "OK" {
-            let reason = val
-                .pointer("/playabilityStatus/reason")
-                .and_then(Value::as_str)
-                .unwrap_or(status);
-            return Err(SwampboxError::new(
-                ErrorCode::AudioFailed,
-                format!("unplayable ({status}): {reason}"),
-            ));
-        }
-
+        let val = self.send_player_request(req, &body, "player").await?;
         let formats = val
             .pointer("/streamingData/adaptiveFormats")
             .and_then(Value::as_array)
             .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "missing adaptiveFormats"))?;
-
         let best = pick_best_audio_format(formats, true)
             .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "no direct audio URL"))?;
-
         let url = best
             .get("url")
             .and_then(Value::as_str)

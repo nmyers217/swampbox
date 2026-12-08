@@ -27,30 +27,12 @@ pub fn is_radio_id(id: &str) -> bool {
     id.starts_with("RD")
 }
 
-pub fn text(node: Option<&Value>) -> String {
-    let Some(node) = node else {
-        return String::new();
-    };
-    if let Some(s) = node.as_str() {
-        return s.to_string();
-    }
-    if let Some(s) = node.get("simpleText").and_then(Value::as_str) {
-        return s.to_string();
-    }
-    if let Some(s) = node.get("content").and_then(Value::as_str) {
-        return s.to_string();
-    }
-    if let Some(runs) = node.get("runs").and_then(Value::as_array) {
-        return runs
-            .iter()
-            .filter_map(|r| r.get("text").and_then(Value::as_str))
-            .collect::<String>();
-    }
-    String::new()
+fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn runs(node: Option<&Value>) -> &[Value] {
-    node.and_then(|n| n.get("runs"))
+fn arr<'a>(v: Option<&'a Value>, key: &str) -> &'a [Value] {
+    v.and_then(|o| o.get(key))
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
@@ -62,36 +44,56 @@ fn dig<'a>(mut cur: &'a Value, path: &[&str]) -> Option<&'a Value> {
     Some(cur)
 }
 
+pub fn text(node: Option<&Value>) -> String {
+    let Some(node) = node else {
+        return String::new();
+    };
+    if let Some(v) = node
+        .as_str()
+        .or_else(|| node.get("simpleText").and_then(Value::as_str))
+        .or_else(|| node.get("content").and_then(Value::as_str))
+    {
+        return v.to_string();
+    }
+    arr(Some(node), "runs")
+        .iter()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect()
+}
+
+fn runs(node: Option<&Value>) -> &[Value] {
+    arr(node, "runs")
+}
+
 pub fn collect<'a>(obj: &'a Value, key: &str) -> Vec<&'a Value> {
+    fn rec<'a>(obj: &'a Value, key: &str, out: &mut Vec<&'a Value>, depth: usize) {
+        if depth > 18 {
+            return;
+        }
+        match obj {
+            Value::Array(a) => a.iter().for_each(|it| rec(it, key, out, depth + 1)),
+            Value::Object(map) => {
+                if let Some(v) = map.get(key)
+                    && !v.is_null()
+                {
+                    out.push(v);
+                }
+                for val in map.values() {
+                    if val.is_object() || val.is_array() {
+                        rec(val, key, out, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let mut out = Vec::new();
-    collect_rec(obj, key, &mut out, 0);
+    rec(obj, key, &mut out, 0);
     out
 }
 
-fn collect_rec<'a>(obj: &'a Value, key: &str, out: &mut Vec<&'a Value>, depth: usize) {
-    if depth > 18 {
-        return;
-    }
-    match obj {
-        Value::Array(arr) => {
-            for item in arr {
-                collect_rec(item, key, out, depth + 1);
-            }
-        }
-        Value::Object(map) => {
-            if let Some(v) = map.get(key)
-                && !v.is_null()
-            {
-                out.push(v);
-            }
-            for val in map.values() {
-                if val.is_object() || val.is_array() {
-                    collect_rec(val, key, out, depth + 1);
-                }
-            }
-        }
-        _ => {}
-    }
+fn first<'a>(obj: &'a Value, key: &str) -> Option<&'a Value> {
+    collect(obj, key).into_iter().next()
 }
 
 fn page_type(be: &Value) -> &str {
@@ -141,35 +143,38 @@ fn kind_of_video(vt: &str) -> &'static str {
 }
 
 pub fn sized_image(raw_url: &str, px: u32) -> String {
-    if raw_url.is_empty() {
-        return String::new();
-    }
-    if !(raw_url.contains("googleusercontent.com") || raw_url.contains("ggpht.com")) {
+    if raw_url.is_empty()
+        || !(raw_url.contains("googleusercontent.com") || raw_url.contains("ggpht.com"))
+    {
         return raw_url.to_string();
     }
     if let Some(pos) = raw_url.find("=w") {
         let rest = &raw_url[pos + 2..];
-        let digits_w: usize = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits_w > 0 && rest[digits_w..].starts_with("-h") {
-            let after_h = &rest[digits_w + 2..];
-            let digits_h: usize = after_h.bytes().take_while(u8::is_ascii_digit).count();
-            if digits_h > 0 {
-                let tail_start = pos + 2 + digits_w + 2 + digits_h;
-                let end = raw_url[tail_start..]
+        let dw = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if dw > 0 && rest[dw..].starts_with("-h") {
+            let dh = rest[dw + 2..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            if dh > 0 {
+                let tail = pos + 2 + dw + 2 + dh;
+                let end = raw_url[tail..]
                     .find('&')
-                    .map_or(raw_url.len(), |i| tail_start + i);
+                    .map_or(raw_url.len(), |i| tail + i);
                 return format!("{}=w{px}-h{px}-l90-rj{}", &raw_url[..pos], &raw_url[end..]);
             }
         }
     }
     if let Some(pos) = raw_url.find("=s") {
-        let rest = &raw_url[pos + 2..];
-        let digits: usize = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            let tail_start = pos + 2 + digits;
-            let end = raw_url[tail_start..]
+        let d = raw_url[pos + 2..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if d > 0 {
+            let tail = pos + 2 + d;
+            let end = raw_url[tail..]
                 .find('&')
-                .map_or(raw_url.len(), |i| tail_start + i);
+                .map_or(raw_url.len(), |i| tail + i);
             return format!(
                 "{}=s{px}-c-k-c0x00ffffff-no-rj{}",
                 &raw_url[..pos],
@@ -184,12 +189,13 @@ pub fn best_thumb(thumbs: &[Value], px: u32) -> String {
     let mut list: Vec<(&str, u32)> = thumbs
         .iter()
         .filter_map(|t| {
-            let url = t.get("url").and_then(Value::as_str)?;
-            if url.is_empty() {
-                return None;
-            }
-            let w = t.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-            Some((url, w))
+            let url = s(t, "url");
+            (!url.is_empty()).then(|| {
+                (
+                    url,
+                    t.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+                )
+            })
         })
         .collect();
     if list.is_empty() {
@@ -221,8 +227,7 @@ fn thumbs_of(holder: Option<&Value>) -> &[Value] {
 }
 
 pub fn parse_seconds(raw: &str) -> u64 {
-    let s = raw.trim();
-    let parts: Vec<&str> = s.split(':').collect();
+    let parts: Vec<&str> = raw.trim().split(':').collect();
     if !(2..=3).contains(&parts.len()) {
         return 0;
     }
@@ -239,20 +244,14 @@ pub fn parse_seconds(raw: &str) -> u64 {
     acc
 }
 
-fn is_bullet_separator(s: &str) -> bool {
-    let t = s.trim();
-    t == "•" || t == "·"
-}
-
 fn segments(run_list: &[Value]) -> Vec<Vec<&Value>> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
     for r in run_list {
-        let t = r.get("text").and_then(Value::as_str).unwrap_or("");
-        if is_bullet_separator(t) {
+        let t = s(r, "text").trim();
+        if t == "•" || t == "·" {
             if !cur.is_empty() {
-                out.push(cur);
-                cur = Vec::new();
+                out.push(std::mem::take(&mut cur));
             }
         } else {
             cur.push(r);
@@ -272,6 +271,15 @@ fn seg_text(seg: &[&Value]) -> String {
         .to_string()
 }
 
+fn join_segments(run_list: &[Value]) -> String {
+    segments(run_list)
+        .iter()
+        .map(|seg| seg_text(seg))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn linked(run_list: &[Value], want_kind: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -279,14 +287,13 @@ fn linked(run_list: &[Value], want_kind: &str) -> Vec<Value> {
         let Some(be) = dig(r, &["navigationEndpoint", "browseEndpoint"]) else {
             continue;
         };
-        let Some(id) = be.get("browseId").and_then(Value::as_str) else {
-            continue;
-        };
-        if kind_of_page(page_type(be)) != want_kind {
-            continue;
-        }
-        let name = r.get("text").and_then(Value::as_str).unwrap_or("").trim();
-        if name.is_empty() || !seen.insert(id.to_string()) {
+        let id = s(be, "browseId");
+        let name = s(r, "text").trim();
+        if id.is_empty()
+            || name.is_empty()
+            || kind_of_page(page_type(be)) != want_kind
+            || !seen.insert(id.to_string())
+        {
             continue;
         }
         out.push(json!({ "name": name, "id": id }));
@@ -295,12 +302,9 @@ fn linked(run_list: &[Value], want_kind: &str) -> Vec<Value> {
 }
 
 fn first_watch_endpoint(obj: Option<&Value>) -> Option<&Value> {
-    let obj = obj?;
-    collect(obj, "watchEndpoint").into_iter().find(|ep| {
-        ep.get("videoId")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    })
+    collect(obj?, "watchEndpoint")
+        .into_iter()
+        .find(|ep| !s(ep, "videoId").is_empty())
 }
 
 fn first_playlist_play(obj: Option<&Value>) -> Option<&Value> {
@@ -309,29 +313,21 @@ fn first_playlist_play(obj: Option<&Value>) -> Option<&Value> {
     eps.extend(collect(obj, "watchEndpoint"));
     let mut radio_fallback = None;
     for ep in eps {
-        let Some(pl) = ep.get("playlistId").and_then(Value::as_str) else {
-            continue;
-        };
+        let pl = s(ep, "playlistId");
         if pl.is_empty() {
             continue;
         }
         if !is_radio_id(pl) {
             return Some(ep);
         }
-        if radio_fallback.is_none() {
-            radio_fallback = Some(ep);
-        }
+        radio_fallback.get_or_insert(ep);
     }
     radio_fallback
 }
 
 pub fn resolve_playlist_id(kind: &str, browse_id: &str, play_ep: Option<&Value>) -> String {
-    if let Some(pl) = play_ep
-        .and_then(|e| e.get("playlistId"))
-        .and_then(Value::as_str)
-        && !pl.is_empty()
-        && !is_radio_id(pl)
-    {
+    let pl = play_ep.map_or("", |e| s(e, "playlistId"));
+    if !pl.is_empty() && !is_radio_id(pl) {
         return pl.to_string();
     }
     if kind == "playlist"
@@ -339,66 +335,105 @@ pub fn resolve_playlist_id(kind: &str, browse_id: &str, play_ep: Option<&Value>)
     {
         return stripped.to_string();
     }
-    play_ep
-        .and_then(|e| e.get("playlistId"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+    pl.to_string()
 }
 
-fn menu_radio(obj: &Value) -> Value {
-    let Some(menu) = obj.get("menu") else {
+fn endpoint_ref(ep: &Value) -> Option<Value> {
+    let pl = s(ep, "playlistId");
+    (!pl.is_empty()).then(|| {
+        json!({
+            "videoId": s(ep, "videoId"),
+            "playlistId": pl,
+            "params": s(ep, "params"),
+        })
+    })
+}
+
+fn find_radio_ref(container: Option<&Value>) -> Value {
+    let Some(obj) = container else {
         return Value::Null;
     };
-    for ep in collect(menu, "watchEndpoint") {
-        if let Some(pl) = ep.get("playlistId").and_then(Value::as_str)
-            && is_radio_id(pl)
-        {
-            return json!({
-                "videoId": ep.get("videoId").and_then(Value::as_str).unwrap_or(""),
-                "playlistId": pl,
-                "params": ep.get("params").and_then(Value::as_str).unwrap_or(""),
-            });
+    for ep in collect(obj, "watchEndpoint") {
+        if is_radio_id(s(ep, "playlistId")) {
+            return endpoint_ref(ep).unwrap_or(Value::Null);
         }
     }
-    for ep in collect(menu, "watchPlaylistEndpoint") {
-        if let Some(pl) = ep.get("playlistId").and_then(Value::as_str)
-            && is_radio_id(pl)
-        {
-            return json!({
-                "playlistId": pl,
-                "params": ep.get("params").and_then(Value::as_str).unwrap_or(""),
-            });
+    for ep in collect(obj, "watchPlaylistEndpoint") {
+        let pl = s(ep, "playlistId");
+        if is_radio_id(pl) {
+            return json!({ "playlistId": pl, "params": s(ep, "params") });
         }
     }
     Value::Null
 }
 
+fn make_browse_item(
+    be: &Value,
+    title: &str,
+    sub_runs: &[Value],
+    thumb: &str,
+    play_ep: Option<&Value>,
+) -> Option<Value> {
+    let bid = s(be, "browseId");
+    if bid.is_empty() {
+        return None;
+    }
+    let pt = kind_of_page(page_type(be));
+    let kind = if pt.is_empty() { "playlist" } else { pt };
+    Some(json!({
+        "kind": kind,
+        "browseId": bid,
+        "title": title,
+        "subtitle": join_segments(sub_runs),
+        "artists": linked(sub_runs, "artist"),
+        "thumb": thumb,
+        "playlistId": resolve_playlist_id(kind, bid, play_ep),
+    }))
+}
+
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn make_track(
-    kind: &str,
+    we: Option<&Value>,
     video_id: &str,
     title: String,
     artists: Vec<Value>,
     album: Value,
     duration: u64,
     thumb: String,
-    playlist_id: &str,
-    params: &str,
     radio: Value,
 ) -> Value {
     json!({
-        "kind": kind,
+        "kind": kind_of_video(video_type(we)),
         "videoId": video_id,
         "title": title,
         "artists": artists,
         "album": album,
         "duration": duration,
         "thumb": thumb,
-        "playlistId": playlist_id,
-        "params": params,
+        "playlistId": we.map_or("", |w| s(w, "playlistId")),
+        "params": we.map_or("", |w| s(w, "params")),
         "radio": radio,
     })
+}
+
+fn fallback_first_artist(run_list: &[Value]) -> Vec<Value> {
+    let mut artists = linked(run_list, "artist");
+    if artists.is_empty()
+        && let Some(first_seg) = segments(run_list)
+            .iter()
+            .map(|seg| seg_text(seg))
+            .find(|t| !t.is_empty())
+    {
+        artists.push(json!({ "name": first_seg, "id": "" }));
+    }
+    artists
+}
+
+fn first_album(run_list: &[Value]) -> Value {
+    linked(run_list, "album")
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null)
 }
 
 pub fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
@@ -412,119 +447,78 @@ pub fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
         return None;
     }
 
-    let mut rest: Vec<Value> = Vec::new();
+    let mut rest = Vec::new();
     for col in cols.iter().skip(1) {
         let col_runs = runs(*col);
         if !rest.is_empty() && !col_runs.is_empty() {
             rest.push(json!({ "text": " • " }));
         }
-        rest.extend(col_runs.iter().cloned());
+        rest.extend_from_slice(col_runs);
     }
 
     let thumb = best_thumb(thumbs_of(r.get("thumbnail")), thumb_px);
     if let Some(be) = dig(r, &["navigationEndpoint", "browseEndpoint"])
-        && let Some(bid) = be.get("browseId").and_then(Value::as_str)
-        && !bid.is_empty()
+        && let Some(item) = make_browse_item(
+            be,
+            &title,
+            &rest,
+            &thumb,
+            first_playlist_play(r.get("overlay")).or_else(|| first_playlist_play(r.get("menu"))),
+        )
     {
-        let pt = kind_of_page(page_type(be));
-        let kind = if pt.is_empty() { "playlist" } else { pt };
-        let segs = segments(&rest);
-        let play =
-            first_playlist_play(r.get("overlay")).or_else(|| first_playlist_play(r.get("menu")));
-        let subtitle = segs
-            .iter()
-            .map(|s| seg_text(s))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        return Some(json!({
-            "kind": kind,
-            "browseId": bid,
-            "title": title,
-            "subtitle": subtitle,
-            "artists": linked(&rest, "artist"),
-            "thumb": thumb,
-            "playlistId": resolve_playlist_id(kind, bid, play),
-        }));
+        return Some(item);
     }
 
     let we = first_watch_endpoint(cols.first().copied().flatten())
         .or_else(|| first_watch_endpoint(r.get("overlay")));
     let video_id = dig(r, &["playlistItemData", "videoId"])
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| we.and_then(|w| w.get("videoId")).and_then(Value::as_str))?;
-    if video_id.is_empty() {
-        return None;
-    }
+        .filter(|v| !v.is_empty())
+        .or_else(|| we.map(|w| s(w, "videoId")).filter(|v| !v.is_empty()))?;
 
     let mut artists = linked(&rest, "artist");
-    let album = linked(&rest, "album")
-        .into_iter()
-        .next()
-        .unwrap_or(Value::Null);
-    let mut dur = 0u64;
-    if let Some(fixed) = r.get("fixedColumns").and_then(Value::as_array) {
-        for fc in fixed {
-            let s = parse_seconds(&text(dig(
+    let mut dur = arr(Some(r), "fixedColumns")
+        .iter()
+        .map(|fc| {
+            parse_seconds(&text(dig(
                 fc,
                 &["musicResponsiveListItemFixedColumnRenderer", "text"],
-            )));
-            if s > 0 {
-                dur = s;
-                break;
-            }
-        }
-    }
-    let segs2 = segments(&rest);
+            )))
+        })
+        .find(|&d| d > 0)
+        .unwrap_or(0);
     if dur == 0 {
-        for seg in &segs2 {
-            let s = parse_seconds(&seg_text(seg));
-            if s > 0 {
-                dur = s;
-                break;
-            }
-        }
+        dur = segments(&rest)
+            .iter()
+            .map(|seg| parse_seconds(&seg_text(seg)))
+            .find(|&d| d > 0)
+            .unwrap_or(0);
     }
 
     if artists.is_empty() {
-        let col1_runs = runs(cols.get(1).copied().flatten());
-        let line = segments(col1_runs);
+        let line = segments(runs(cols.get(1).copied().flatten()));
         let start = usize::from(flat && line.len() > 1);
         for seg in line.iter().skip(start) {
-            let s = seg_text(seg);
-            if s.is_empty()
-                || parse_seconds(&s) > 0
-                || (s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
-                || s.bytes().any(|b| b.is_ascii_digit())
+            let txt = seg_text(seg);
+            if !txt.is_empty()
+                && parse_seconds(&txt) == 0
+                && !txt.bytes().any(|b| b.is_ascii_digit())
             {
-                continue;
+                artists.push(json!({ "name": txt, "id": "" }));
+                break;
             }
-            artists.push(json!({ "name": s, "id": "" }));
-            break;
         }
     }
 
-    let raw_pl = we
-        .and_then(|w| w.get("playlistId"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let raw_params = we
-        .and_then(|w| w.get("params"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-
     Some(make_track(
-        kind_of_video(video_type(we)),
+        we,
         video_id,
         title,
         artists,
-        album,
+        first_album(&rest),
         dur,
         thumb,
-        raw_pl,
-        raw_params,
-        menu_radio(r),
+        find_radio_ref(r.get("menu")),
     ))
 }
 
@@ -538,83 +532,50 @@ pub fn two_row(r: &Value, thumb_px: u32) -> Option<Value> {
     let nav = r.get("navigationEndpoint");
 
     if let Some(be) = nav.and_then(|n| n.get("browseEndpoint"))
-        && let Some(bid) = be.get("browseId").and_then(Value::as_str)
-        && !bid.is_empty()
+        && let Some(item) = make_browse_item(
+            be,
+            &title,
+            sub_runs,
+            &thumb,
+            first_playlist_play(r.get("thumbnailOverlay"))
+                .or_else(|| first_playlist_play(r.get("menu"))),
+        )
     {
-        let pt = kind_of_page(page_type(be));
-        let kind = if pt.is_empty() { "playlist" } else { pt };
-        let play = first_playlist_play(r.get("thumbnailOverlay"))
-            .or_else(|| first_playlist_play(r.get("menu")));
-        let subtitle = segments(sub_runs)
-            .iter()
-            .map(|s| seg_text(s))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        return Some(json!({
-            "kind": kind,
-            "browseId": bid,
-            "title": title,
-            "subtitle": subtitle,
-            "artists": linked(sub_runs, "artist"),
-            "thumb": thumb,
-            "playlistId": resolve_playlist_id(kind, bid, play),
-        }));
+        return Some(item);
     }
 
     let we = nav
         .and_then(|n| n.get("watchEndpoint"))
         .or_else(|| first_watch_endpoint(r.get("thumbnailOverlay")));
-    if let Some(we) = we
-        && let Some(vid) = we.get("videoId").and_then(Value::as_str)
-        && !vid.is_empty()
-    {
-        let mut artists = linked(sub_runs, "artist");
-        if artists.is_empty()
-            && !sub_runs.is_empty()
-            && let Some(first) = segments(sub_runs)
-                .iter()
-                .map(|s| seg_text(s))
-                .find(|s| !s.is_empty())
-        {
-            artists.push(json!({ "name": first, "id": "" }));
+    if let Some(we) = we {
+        let vid = s(we, "videoId");
+        if !vid.is_empty() {
+            return Some(make_track(
+                Some(we),
+                vid,
+                title,
+                fallback_first_artist(sub_runs),
+                first_album(sub_runs),
+                0,
+                thumb,
+                Value::Null,
+            ));
         }
-        return Some(make_track(
-            kind_of_video(video_type(Some(we))),
-            vid,
-            title,
-            artists,
-            linked(sub_runs, "album")
-                .into_iter()
-                .next()
-                .unwrap_or(Value::Null),
-            0,
-            thumb,
-            we.get("playlistId").and_then(Value::as_str).unwrap_or(""),
-            we.get("params").and_then(Value::as_str).unwrap_or(""),
-            Value::Null,
-        ));
     }
 
-    if let Some(wpe) = nav.and_then(|n| n.get("watchPlaylistEndpoint"))
-        && let Some(pl) = wpe.get("playlistId").and_then(Value::as_str)
-        && !pl.is_empty()
-    {
-        let subtitle = segments(sub_runs)
-            .iter()
-            .map(|s| seg_text(s))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        return Some(json!({
-            "kind": "playlist",
-            "browseId": format!("VL{pl}"),
-            "title": title,
-            "subtitle": subtitle,
-            "artists": [],
-            "thumb": thumb,
-            "playlistId": pl,
-        }));
+    if let Some(wpe) = nav.and_then(|n| n.get("watchPlaylistEndpoint")) {
+        let pl = s(wpe, "playlistId");
+        if !pl.is_empty() {
+            return Some(json!({
+                "kind": "playlist",
+                "browseId": format!("VL{pl}"),
+                "title": title,
+                "subtitle": join_segments(sub_runs),
+                "artists": [],
+                "thumb": thumb,
+                "playlistId": pl,
+            }));
+        }
     }
     None
 }
@@ -633,7 +594,7 @@ pub fn panel_video(raw: &Value, thumb_px: u32) -> Option<Value> {
             )
         })
         .or_else(|| raw.get("videoId").map(|_| raw))?;
-    let vid = r.get("videoId").and_then(Value::as_str)?;
+    let vid = s(r, "videoId");
     if vid.is_empty() {
         return None;
     }
@@ -644,86 +605,57 @@ pub fn panel_video(raw: &Value, thumb_px: u32) -> Option<Value> {
     } else {
         long_by
     };
-    let mut artists = linked(by, "artist");
-    if artists.is_empty()
-        && let Some(first) = segments(by)
-            .iter()
-            .map(|s| seg_text(s))
-            .find(|s| !s.is_empty())
-    {
-        artists.push(json!({ "name": first, "id": "" }));
-    }
     let we = dig(r, &["navigationEndpoint", "watchEndpoint"]);
     Some(make_track(
-        kind_of_video(video_type(we)),
+        we,
         vid,
         text(r.get("title")),
-        artists,
-        linked(by, "album")
-            .into_iter()
-            .next()
-            .unwrap_or(Value::Null),
+        fallback_first_artist(by),
+        first_album(by),
         parse_seconds(&text(r.get("lengthText"))),
         best_thumb(thumbs_of(r.get("thumbnail")), thumb_px),
-        we.and_then(|w| w.get("playlistId"))
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        we.and_then(|w| w.get("params"))
-            .and_then(Value::as_str)
-            .unwrap_or(""),
         Value::Null,
     ))
 }
 
 pub fn items(raw_list: &[Value], thumb_px: u32, flat: bool) -> Vec<Value> {
-    let mut out = Vec::new();
-    for row in raw_list {
-        let parsed = if let Some(r) = row.get("musicResponsiveListItemRenderer") {
-            list_item(r, thumb_px, flat)
-        } else if let Some(r) = row.get("musicTwoRowItemRenderer") {
-            two_row(r, thumb_px)
-        } else if row.get("playlistPanelVideoRenderer").is_some()
-            || row.get("playlistPanelVideoWrapperRenderer").is_some()
-        {
-            panel_video(row, thumb_px)
-        } else {
-            None
-        };
-        if let Some(p) = parsed {
-            out.push(p);
-        }
-    }
-    out
+    raw_list
+        .iter()
+        .filter_map(|row| {
+            if let Some(r) = row.get("musicResponsiveListItemRenderer") {
+                list_item(r, thumb_px, flat)
+            } else if let Some(r) = row.get("musicTwoRowItemRenderer") {
+                two_row(r, thumb_px)
+            } else if row.get("playlistPanelVideoRenderer").is_some()
+                || row.get("playlistPanelVideoWrapperRenderer").is_some()
+            {
+                panel_video(row, thumb_px)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 pub fn continuation_of(obj: &Value) -> String {
-    if let Some(c) = collect(obj, "nextContinuationData")
-        .first()
-        .and_then(|v| v.get("continuation"))
-        .and_then(Value::as_str)
-        && !c.is_empty()
-    {
-        return c.to_string();
-    }
-    if let Some(t) = collect(obj, "continuationCommand")
-        .first()
-        .and_then(|v| v.get("token"))
-        .and_then(Value::as_str)
-        && !t.is_empty()
-    {
-        return t.to_string();
-    }
-    String::new()
+    first(obj, "nextContinuationData")
+        .map(|v| s(v, "continuation"))
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            first(obj, "continuationCommand")
+                .map(|v| s(v, "token"))
+                .filter(|t| !t.is_empty())
+        })
+        .unwrap_or("")
+        .to_string()
 }
 
 pub fn grid_token(data: &Value) -> String {
-    for grid in collect(data, "gridRenderer") {
-        let tok = continuation_of(grid);
-        if !tok.is_empty() {
-            return tok;
-        }
-    }
-    continuation_of(data)
+    collect(data, "gridRenderer")
+        .into_iter()
+        .map(continuation_of)
+        .find(|t| !t.is_empty())
+        .unwrap_or_else(|| continuation_of(data))
 }
 
 pub fn grid_page(data: &Value, thumb_px: u32) -> (Vec<Value>, String) {
@@ -733,12 +665,11 @@ pub fn grid_page(data: &Value, thumb_px: u32) -> (Vec<Value>, String) {
         .and_then(|v| v.get("contents").or_else(|| v.get("items")))
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let parsed = items(raw, thumb_px, false);
     let cont = g
         .map(continuation_of)
-        .filter(|s| !s.is_empty())
+        .filter(|c| !c.is_empty())
         .unwrap_or_else(|| continuation_of(data));
-    (parsed, cont)
+    (items(raw, thumb_px, false), cont)
 }
 
 fn top_card(card: &Value) -> Option<Value> {
@@ -749,75 +680,53 @@ fn top_card(card: &Value) -> Option<Value> {
         .or_else(|| card.pointer("/title/runs/0/navigationEndpoint"));
 
     if let Some(be) = nav.and_then(|n| n.get("browseEndpoint"))
-        && let Some(bid) = be.get("browseId").and_then(Value::as_str)
-        && !bid.is_empty()
+        && let Some(item) = make_browse_item(
+            be,
+            &text(card.get("title")),
+            sub,
+            &thumb,
+            first_playlist_play(card.get("buttons")),
+        )
     {
-        let pt = kind_of_page(page_type(be));
-        let kind = if pt.is_empty() { "playlist" } else { pt };
-        let play = first_playlist_play(card.get("buttons"));
-        let subtitle = segments(sub)
-            .iter()
-            .map(|s| seg_text(s))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        return Some(json!({
-            "kind": kind,
-            "browseId": bid,
-            "title": text(card.get("title")),
-            "subtitle": subtitle,
-            "artists": linked(sub, "artist"),
-            "thumb": thumb,
-            "playlistId": resolve_playlist_id(kind, bid, play),
-        }));
+        return Some(item);
     }
     let we = nav
         .and_then(|n| n.get("watchEndpoint"))
-        .or_else(|| first_watch_endpoint(card.get("buttons")));
-    if let Some(we) = we
-        && let Some(vid) = we.get("videoId").and_then(Value::as_str)
-        && !vid.is_empty()
-    {
-        return Some(make_track(
-            kind_of_video(video_type(Some(we))),
+        .or_else(|| first_watch_endpoint(card.get("buttons")))?;
+    let vid = s(we, "videoId");
+    (!vid.is_empty()).then(|| {
+        make_track(
+            Some(we),
             vid,
             text(card.get("title")),
             linked(sub, "artist"),
-            linked(sub, "album")
-                .into_iter()
-                .next()
-                .unwrap_or(Value::Null),
+            first_album(sub),
             0,
             thumb,
-            we.get("playlistId").and_then(Value::as_str).unwrap_or(""),
-            "",
             Value::Null,
-        ));
-    }
-    None
+        )
+    })
 }
 
 pub fn parse_search(data: &Value, has_filter: bool) -> Value {
     let mut top = Value::Null;
-    let mut songs = Vec::new();
-    let mut videos = Vec::new();
-    let mut albums = Vec::new();
-    let mut artists = Vec::new();
-    let mut playlists = Vec::new();
-    let mut all = Vec::new();
+    let (mut songs, mut videos, mut albums, mut artists, mut playlists, mut all) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     let mut seen = HashSet::new();
     let mut continuation = String::new();
 
     let mut push = |item: Value| {
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-        let id = item
-            .get("videoId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| item.get("browseId").and_then(Value::as_str))
-            .unwrap_or("");
-        let key = format!("{kind}:{id}");
-        if !seen.insert(key) {
+        let kind = s(&item, "kind");
+        let id = Some(s(&item, "videoId"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| s(&item, "browseId"));
+        if !seen.insert(format!("{kind}:{id}")) {
             return;
         }
         all.push(item.clone());
@@ -838,37 +747,20 @@ pub fn parse_search(data: &Value, has_filter: bool) -> Value {
         {
             top = t.clone();
         }
-        let raw = card
-            .get("contents")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        for mut item in items(raw, 120, true) {
+        for mut item in items(arr(Some(card), "contents"), 120, true) {
             if let Some(ref t) = maybe_top
-                && t.get("kind").and_then(Value::as_str) == Some("artist")
-                && item
-                    .get("videoId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                && item
-                    .get("artists")
-                    .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty)
+                && s(t, "kind") == "artist"
+                && !s(&item, "videoId").is_empty()
+                && arr(Some(&item), "artists").is_empty()
             {
-                item["artists"] = json!([{
-                    "name": t.get("title").and_then(Value::as_str).unwrap_or(""),
-                    "id": t.get("browseId").and_then(Value::as_str).unwrap_or(""),
-                }]);
+                item["artists"] = json!([{ "name": s(t, "title"), "id": s(t, "browseId") }]);
             }
             push(item);
         }
     }
 
     for shelf in collect(data, "musicShelfRenderer") {
-        let raw = shelf
-            .get("contents")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        for item in items(raw, 120, !has_filter) {
+        for item in items(arr(Some(shelf), "contents"), 120, !has_filter) {
             push(item);
         }
         if continuation.is_empty() {
@@ -894,10 +786,10 @@ pub fn parse_search(data: &Value, has_filter: bool) -> Value {
 pub fn parse_suggestions(data: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for s in collect(data, "searchSuggestionRenderer") {
-        let mut q = text(s.get("suggestion"));
+    for item in collect(data, "searchSuggestionRenderer") {
+        let mut q = text(item.get("suggestion"));
         if q.is_empty() {
-            q = dig(s, &["navigationEndpoint", "searchEndpoint", "query"])
+            q = dig(item, &["navigationEndpoint", "searchEndpoint", "query"])
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -933,80 +825,58 @@ fn more_endpoint(obj: &Value) -> Value {
             ],
         )
     });
-    match be.and_then(|b| b.get("browseId")).and_then(Value::as_str) {
-        Some(bid) if !bid.is_empty() => json!({
-            "browseId": bid,
-            "params": be.and_then(|b| b.get("params")).and_then(Value::as_str).unwrap_or(""),
-        }),
-        _ => Value::Null,
-    }
+    be.map(|b| s(b, "browseId"))
+        .filter(|bid| !bid.is_empty())
+        .map_or(
+            Value::Null,
+            |bid| json!({ "browseId": bid, "params": be.map_or("", |b| s(b, "params")) }),
+        )
 }
 
 pub fn sections(data: &Value, thumb_px: u32) -> Vec<Value> {
-    let mut out = Vec::new();
-    let list = collect(data, "sectionListRenderer")
-        .into_iter()
-        .next()
+    let list = first(data, "sectionListRenderer")
         .or_else(|| dig(data, &["continuationContents", "sectionListContinuation"]));
-    let contents = list
-        .and_then(|l| l.get("contents"))
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-
-    for c in contents {
-        if let Some(sh) = c.get("musicCarouselShelfRenderer") {
-            let title = text(dig(
-                sh,
-                &["header", "musicCarouselShelfBasicHeaderRenderer", "title"],
-            ));
-            let raw = sh
-                .get("contents")
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice);
-            let rows = items(raw, thumb_px, false);
-            if !rows.is_empty() {
-                out.push(json!({ "title": title, "items": rows, "more": more_endpoint(sh) }));
-            }
+    let mut out = Vec::new();
+    for c in arr(list, "contents") {
+        let (title, raw, more) = if let Some(sh) = c.get("musicCarouselShelfRenderer") {
+            (
+                text(dig(
+                    sh,
+                    &["header", "musicCarouselShelfBasicHeaderRenderer", "title"],
+                )),
+                arr(Some(sh), "contents"),
+                more_endpoint(sh),
+            )
         } else if let Some(sh) = c.get("musicShelfRenderer") {
-            let title = text(sh.get("title"));
-            let raw = sh
-                .get("contents")
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice);
-            let rows = items(raw, thumb_px, false);
-            if !rows.is_empty() {
-                out.push(json!({ "title": title, "items": rows, "more": more_endpoint(sh) }));
-            }
+            (
+                text(sh.get("title")),
+                arr(Some(sh), "contents"),
+                more_endpoint(sh),
+            )
         } else if let Some(g) = c.get("gridRenderer") {
-            let title = text(dig(g, &["header", "gridHeaderRenderer", "title"]));
-            let raw = g
-                .get("items")
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice);
-            let rows = items(raw, thumb_px, false);
-            if !rows.is_empty() {
-                out.push(json!({ "title": title, "items": rows, "more": Value::Null }));
-            }
+            (
+                text(dig(g, &["header", "gridHeaderRenderer", "title"])),
+                arr(Some(g), "items"),
+                Value::Null,
+            )
+        } else {
+            continue;
+        };
+        let rows = items(raw, thumb_px, false);
+        if !rows.is_empty() {
+            out.push(json!({ "title": title, "items": rows, "more": more }));
         }
     }
     out
 }
 
 fn responsive_header(data: &Value) -> Option<&Value> {
-    collect(data, "musicResponsiveHeaderRenderer")
-        .into_iter()
-        .next()
+    first(data, "musicResponsiveHeaderRenderer")
         .or_else(|| {
-            collect(data, "musicEditablePlaylistDetailHeaderRenderer")
-                .into_iter()
-                .next()
+            first(data, "musicEditablePlaylistDetailHeaderRenderer")
                 .and_then(|e| dig(e, &["header", "musicResponsiveHeaderRenderer"]))
         })
-        .or_else(|| {
-            collect(data, "musicDetailHeaderRenderer")
-                .into_iter()
-                .next()
-        })
+        .or_else(|| first(data, "musicDetailHeaderRenderer"))
 }
 
 pub fn parse_album(data: &Value) -> Value {
@@ -1018,68 +888,41 @@ pub fn parse_album(data: &Value) -> Value {
     }
     let play = first_playlist_play(h.and_then(|v| v.get("buttons")));
     let thumb = best_thumb(thumbs_of(h.and_then(|v| v.get("thumbnail"))), 544);
-    let shelf = collect(data, "musicShelfRenderer")
-        .into_iter()
-        .next()
-        .or_else(|| {
-            collect(data, "musicPlaylistShelfRenderer")
-                .into_iter()
-                .next()
-        });
-    let raw = shelf
-        .and_then(|s| s.get("contents"))
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let mut tracks = items(raw, 120, false);
+    let shelf =
+        first(data, "musicShelfRenderer").or_else(|| first(data, "musicPlaylistShelfRenderer"));
+    let mut tracks = items(arr(shelf, "contents"), 120, false);
     let mut playlist_id = play
-        .and_then(|p| p.get("playlistId"))
-        .and_then(Value::as_str)
-        .filter(|s| !is_radio_id(s))
+        .map(|p| s(p, "playlistId"))
+        .filter(|pl| !is_radio_id(pl))
         .unwrap_or("")
         .to_string();
     let title = text(h.and_then(|v| v.get("title")));
+
     for t in &mut tracks {
-        if t.get("artists")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-        {
+        if arr(Some(t), "artists").is_empty() {
             t["artists"] = Value::Array(artists.clone());
         }
-        if t.get("thumb")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-        {
+        if s(t, "thumb").is_empty() {
             t["thumb"] = Value::String(sized_image(&thumb, 120));
         }
         if t.get("album").is_none_or(Value::is_null) {
             t["album"] = json!({ "name": title, "id": "" });
         }
-        if playlist_id.is_empty()
-            && let Some(pl) = t.get("playlistId").and_then(Value::as_str)
-            && !pl.is_empty()
-            && !is_radio_id(pl)
-        {
-            playlist_id = pl.to_string();
+        if playlist_id.is_empty() {
+            let pl = s(t, "playlistId");
+            if !pl.is_empty() && !is_radio_id(pl) {
+                playlist_id = pl.to_string();
+            }
         }
     }
-    if playlist_id.is_empty()
-        && let Some(pl) = play
-            .and_then(|p| p.get("playlistId"))
-            .and_then(Value::as_str)
-    {
-        playlist_id = pl.to_string();
+    if playlist_id.is_empty() {
+        playlist_id = play.map_or("", |p| s(p, "playlistId")).to_string();
     }
-    let subtitle = segments(runs(h.and_then(|v| v.get("subtitle"))))
-        .iter()
-        .map(|s| seg_text(s))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+
     json!({
         "kind": "album",
         "title": title,
-        "subtitle": subtitle,
+        "subtitle": join_segments(runs(h.and_then(|v| v.get("subtitle")))),
         "artists": artists,
         "thumb": thumb,
         "playlistId": playlist_id,
@@ -1087,21 +930,18 @@ pub fn parse_album(data: &Value) -> Value {
     })
 }
 
+fn non_radio(cand: Option<&str>) -> Option<&str> {
+    cand.filter(|p| !p.is_empty() && !is_radio_id(p))
+}
+
 pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
     let h = responsive_header(data);
-    let shelf = collect(data, "musicPlaylistShelfRenderer")
-        .into_iter()
-        .next()
-        .or_else(|| collect(data, "musicShelfRenderer").into_iter().next());
-
-    let raw = if let Some(s) = shelf {
-        s.get("contents")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice)
+    let shelf =
+        first(data, "musicPlaylistShelfRenderer").or_else(|| first(data, "musicShelfRenderer"));
+    let raw = if shelf.is_some() {
+        arr(shelf, "contents")
     } else {
-        collect(data, "continuationItems")
-            .into_iter()
-            .next()
+        first(data, "continuationItems")
             .or_else(|| {
                 dig(
                     data,
@@ -1117,64 +957,23 @@ pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
     };
     let mut tracks = items(raw, 120, false);
     let play = first_playlist_play(h.and_then(|v| v.get("buttons")));
+    let radio = find_radio_ref(h.and_then(|v| v.get("buttons")));
 
-    let mut radio = Value::Null;
-    if let Some(btns) = h.and_then(|v| v.get("buttons")) {
-        let mut eps = collect(btns, "watchPlaylistEndpoint");
-        eps.extend(collect(btns, "watchEndpoint"));
-        for ep in eps {
-            if let Some(pl) = ep.get("playlistId").and_then(Value::as_str)
-                && is_radio_id(pl)
-            {
-                radio = json!({
-                    "videoId": ep.get("videoId").and_then(Value::as_str).unwrap_or(""),
-                    "playlistId": pl,
-                    "params": ep.get("params").and_then(Value::as_str).unwrap_or(""),
-                });
-                break;
-            }
-        }
-    }
-
-    let mut playlist_id = play
-        .and_then(|p| p.get("playlistId"))
-        .and_then(Value::as_str)
-        .filter(|s| !is_radio_id(s))
+    let playlist_id = non_radio(play.map(|p| s(p, "playlistId")))
+        .or_else(|| non_radio(shelf.map(|sh| s(sh, "playlistId"))))
+        .or_else(|| {
+            tracks
+                .iter()
+                .find_map(|t| non_radio(Some(s(t, "playlistId"))))
+        })
+        .or_else(|| browse_id.strip_prefix("VL"))
+        .or_else(|| play.map(|p| s(p, "playlistId")).filter(|p| !p.is_empty()))
         .unwrap_or("")
         .to_string();
-    if playlist_id.is_empty()
-        && let Some(pl) = shelf
-            .and_then(|s| s.get("playlistId"))
-            .and_then(Value::as_str)
-        && !is_radio_id(pl)
-    {
-        playlist_id = pl.to_string();
-    }
-    if playlist_id.is_empty()
-        && let Some(found) = tracks.iter().find_map(|t| {
-            t.get("playlistId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && !is_radio_id(s))
-        })
-    {
-        playlist_id = found.to_string();
-    }
-    if playlist_id.is_empty()
-        && let Some(stripped) = browse_id.strip_prefix("VL")
-    {
-        playlist_id = stripped.to_string();
-    }
-    if playlist_id.is_empty()
-        && let Some(pl) = play
-            .and_then(|p| p.get("playlistId"))
-            .and_then(Value::as_str)
-    {
-        playlist_id = pl.to_string();
-    }
 
     if !playlist_id.is_empty() && !is_radio_id(&playlist_id) {
         for t in &mut tracks {
-            let cur = t.get("playlistId").and_then(Value::as_str).unwrap_or("");
+            let cur = s(t, "playlistId");
             if cur.is_empty() || is_radio_id(cur) {
                 t["playlistId"] = Value::String(playlist_id.clone());
             }
@@ -1189,20 +988,11 @@ pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
             .unwrap_or("")
             .to_string();
     }
-    let subtitle =
-        segments(runs(h.and_then(|v| {
-            v.get("secondSubtitle").or_else(|| v.get("subtitle"))
-        })))
-        .iter()
-        .map(|s| seg_text(s))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
 
     json!({
         "kind": "playlist",
         "title": text(h.and_then(|v| v.get("title"))),
-        "subtitle": subtitle,
+        "subtitle": join_segments(runs(h.and_then(|v| v.get("secondSubtitle").or_else(|| v.get("subtitle"))))),
         "author": author,
         "thumb": best_thumb(thumbs_of(h.and_then(|v| v.get("thumbnail"))), 544),
         "playlistId": playlist_id,
@@ -1213,69 +1003,19 @@ pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
 }
 
 pub fn parse_artist(data: &Value) -> Value {
-    let h = collect(data, "musicImmersiveHeaderRenderer")
-        .into_iter()
-        .next()
-        .or_else(|| {
-            collect(data, "musicVisualHeaderRenderer")
-                .into_iter()
-                .next()
-        })
+    let h = first(data, "musicImmersiveHeaderRenderer")
+        .or_else(|| first(data, "musicVisualHeaderRenderer"))
         .or_else(|| responsive_header(data));
 
-    let shuffle = h
-        .and_then(|v| {
-            dig(
-                v,
-                &[
-                    "playButton",
-                    "buttonRenderer",
-                    "navigationEndpoint",
-                    "watchEndpoint",
-                ],
-            )
-        })
-        .and_then(|ep| {
-            let pl = ep.get("playlistId").and_then(Value::as_str)?;
-            Some(json!({
-                "videoId": ep.get("videoId").and_then(Value::as_str).unwrap_or(""),
-                "playlistId": pl,
-                "params": ep.get("params").and_then(Value::as_str).unwrap_or(""),
-            }))
-        })
+    let btn_ep = |btn: &str, key: &str| {
+        h.and_then(|v| dig(v, &[btn, "buttonRenderer", "navigationEndpoint", key]))
+    };
+    let shuffle = btn_ep("playButton", "watchEndpoint")
+        .and_then(endpoint_ref)
         .unwrap_or(Value::Null);
-
-    let radio = h
-        .and_then(|v| {
-            dig(
-                v,
-                &[
-                    "startRadioButton",
-                    "buttonRenderer",
-                    "navigationEndpoint",
-                    "watchEndpoint",
-                ],
-            )
-            .or_else(|| {
-                dig(
-                    v,
-                    &[
-                        "startRadioButton",
-                        "buttonRenderer",
-                        "navigationEndpoint",
-                        "watchPlaylistEndpoint",
-                    ],
-                )
-            })
-        })
-        .and_then(|ep| {
-            let pl = ep.get("playlistId").and_then(Value::as_str)?;
-            Some(json!({
-                "videoId": ep.get("videoId").and_then(Value::as_str).unwrap_or(""),
-                "playlistId": pl,
-                "params": ep.get("params").and_then(Value::as_str).unwrap_or(""),
-            }))
-        })
+    let radio = btn_ep("startRadioButton", "watchEndpoint")
+        .or_else(|| btn_ep("startRadioButton", "watchPlaylistEndpoint"))
+        .and_then(endpoint_ref)
         .unwrap_or(Value::Null);
 
     let mut subtitle = text(h.and_then(|v| v.get("monthlyListenerCount")));
@@ -1314,11 +1054,7 @@ pub fn parse_browse(id: &str, data: &Value) -> Value {
         return parse_playlist(data, id);
     }
     let title = responsive_header(data).map_or_default(|h| text(h.get("title")));
-    json!({
-        "kind": "page",
-        "title": title,
-        "sections": sections(data, 240),
-    })
+    json!({ "kind": "page", "title": title, "sections": sections(data, 240) })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1330,101 +1066,76 @@ pub struct WatchInfo {
 }
 
 pub fn parse_watch_info(data: &Value) -> WatchInfo {
-    let mut lyrics_id = String::new();
-    for tab in collect(data, "tabRenderer") {
-        if tab.get("unselectable").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if let Some(bid) =
+    let lyrics_id = collect(data, "tabRenderer")
+        .into_iter()
+        .filter(|tab| tab.get("unselectable").and_then(Value::as_bool) != Some(true))
+        .filter_map(|tab| {
             dig(tab, &["endpoint", "browseEndpoint", "browseId"]).and_then(Value::as_str)
-            && bid.starts_with("MPLYt")
-        {
-            lyrics_id = bid.to_string();
-            break;
-        }
-    }
-    let like_status = collect(data, "likeButtonRenderer")
-        .first()
-        .and_then(|l| l.get("likeStatus"))
-        .and_then(Value::as_str)
+        })
+        .find(|bid| bid.starts_with("MPLYt"))
         .unwrap_or("")
         .to_string();
-    let panel = collect(data, "playlistPanelRenderer").into_iter().next();
-    let queue = panel
-        .and_then(|p| p.get("contents"))
-        .and_then(Value::as_array)
-        .map_or_default(|raw| items(raw, 120, false));
-    let continuation = panel.map_or_default(continuation_of);
+    let like_status = first(data, "likeButtonRenderer")
+        .map_or("", |l| s(l, "likeStatus"))
+        .to_string();
+    let panel = first(data, "playlistPanelRenderer");
     WatchInfo {
         lyrics_id,
         like_status,
-        queue,
-        continuation,
+        queue: items(arr(panel, "contents"), 120, false),
+        continuation: panel.map_or_default(continuation_of),
     }
 }
 
 pub fn parse_queue_page(data: &Value) -> (Vec<Value>, String) {
     let c = dig(data, &["continuationContents", "playlistPanelContinuation"]);
-    let raw = c
-        .and_then(|v| v.get("contents"))
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let tracks = items(raw, 120, false);
-    let cont = c.map_or_default(continuation_of);
-    (tracks, cont)
+    (
+        items(arr(c, "contents"), 120, false),
+        c.map_or_default(continuation_of),
+    )
 }
 
 pub fn parse_queue_entries(data: &Value) -> Vec<Value> {
-    let raw: Vec<Value> = data
-        .get("queueDatas")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let raw: Vec<Value> = arr(Some(data), "queueDatas")
+        .iter()
         .filter_map(|qd| qd.get("content").cloned())
         .collect();
     items(&raw, 120, false)
 }
 
 pub fn parse_lyrics(timed_data: Option<&Value>, plain_data: Option<&Value>) -> Value {
-    if let Some(td) = timed_data
-        && let Some(timed) = collect(td, "timedLyricsData").into_iter().next()
-        && let Some(rows) = timed.get("timedLyricsData").and_then(Value::as_array)
-        && !rows.is_empty()
-    {
-        let mut lines: Vec<(u64, u64, String)> = rows
-            .iter()
-            .map(|row| {
-                let t = dig(row, &["cueRange", "startTimeMilliseconds"])
+    if let Some(timed) = timed_data.and_then(|td| first(td, "timedLyricsData")) {
+        let rows = arr(Some(timed), "timedLyricsData");
+        if !rows.is_empty() {
+            let ms = |row: &Value, key: &str| {
+                dig(row, &["cueRange", key])
                     .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(0);
-                let end = dig(row, &["cueRange", "endTimeMilliseconds"])
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(0);
-                let line = row
-                    .get("lyricLine")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                (t, end, line)
-            })
-            .collect();
-        lines.sort_by_key(|(t, _, _)| *t);
-        let json_lines: Vec<Value> = lines
-            .into_iter()
-            .map(|(t, end, line)| json!({ "t": t, "end": end, "text": line }))
-            .collect();
-        return json!({
-            "kind": "timed",
-            "lines": json_lines,
-            "text": "",
-            "source": timed.get("sourceMessage").and_then(Value::as_str).unwrap_or(""),
-        });
+                    .unwrap_or(0)
+            };
+            let mut lines: Vec<(u64, u64, &str)> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        ms(row, "startTimeMilliseconds"),
+                        ms(row, "endTimeMilliseconds"),
+                        s(row, "lyricLine"),
+                    )
+                })
+                .collect();
+            lines.sort_by_key(|(t, _, _)| *t);
+            let json_lines: Vec<Value> = lines
+                .into_iter()
+                .map(|(t, end, line)| json!({ "t": t, "end": end, "text": line }))
+                .collect();
+            return json!({
+                "kind": "timed",
+                "lines": json_lines,
+                "text": "",
+                "source": s(timed, "sourceMessage"),
+            });
+        }
     }
-    if let Some(pd) = plain_data
-        && let Some(plain) = collect(pd, "musicDescriptionShelfRenderer")
-            .into_iter()
-            .next()
-    {
+    if let Some(plain) = plain_data.and_then(|pd| first(pd, "musicDescriptionShelfRenderer")) {
         let body = text(plain.get("description"));
         if !body.is_empty() {
             return json!({
@@ -1439,19 +1150,15 @@ pub fn parse_lyrics(timed_data: Option<&Value>, plain_data: Option<&Value>) -> V
 }
 
 pub fn parse_account_info(data: &Value) -> Value {
-    let header = collect(data, "activeAccountHeaderRenderer")
-        .into_iter()
-        .next();
-    let name = text(header.and_then(|h| h.get("accountName")));
+    let header = first(data, "activeAccountHeaderRenderer");
     let mut email = text(header.and_then(|h| h.get("email")));
     if email.is_empty() {
         email = text(header.and_then(|h| h.get("channelHandle")));
     }
-    let avatar = best_thumb(thumbs_of(header.and_then(|h| h.get("accountPhoto"))), 64);
     json!({
-        "name": name,
+        "name": text(header.and_then(|h| h.get("accountName"))),
         "email": email,
-        "avatar": avatar,
+        "avatar": best_thumb(thumbs_of(header.and_then(|h| h.get("accountPhoto"))), 64),
     })
 }
 
@@ -1464,12 +1171,6 @@ pub fn parse_account_channels(data: &Value) -> Vec<AccountChannel> {
         if name.is_empty() {
             continue;
         }
-        let handle = text(item.get("channelHandle"));
-        let avatar = best_thumb(thumbs_of(item.get("accountPhoto")), 64);
-        let selected = item
-            .get("isSelected")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let page_id = dig(
             item,
             &[
@@ -1486,14 +1187,16 @@ pub fn parse_account_channels(data: &Value) -> Vec<AccountChannel> {
         })
         .unwrap_or("")
         .to_string();
-        let key = format!("{name}:{page_id}");
-        if seen.insert(key) {
+        if seen.insert(format!("{name}:{page_id}")) {
             out.push(AccountChannel {
                 name,
-                handle,
-                avatar,
+                handle: text(item.get("channelHandle")),
+                avatar: best_thumb(thumbs_of(item.get("accountPhoto")), 64),
                 page_id,
-                selected,
+                selected: item
+                    .get("isSelected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             });
         }
     }
@@ -1501,11 +1204,10 @@ pub fn parse_account_channels(data: &Value) -> Vec<AccountChannel> {
 }
 
 pub fn parse_add_to_playlist(data: &Value) -> Value {
-    let mut recent = Vec::new();
-    let mut rest = Vec::new();
+    let mut playlists = Vec::new();
     let mut seen = HashSet::new();
     for opt in collect(data, "playlistAddToOptionRenderer") {
-        let id = opt.get("playlistId").and_then(Value::as_str).unwrap_or("");
+        let id = s(opt, "playlistId");
         if id.is_empty() || !seen.insert(id.to_string()) {
             continue;
         }
@@ -1514,21 +1216,16 @@ pub fn parse_add_to_playlist(data: &Value) -> Value {
             "title": text(opt.get("title")),
             "count": text(opt.get("shortBylineText")),
         });
-        if opt.get("containsSelectedVideos").and_then(Value::as_str) == Some("ALL") {
+        if s(opt, "containsSelectedVideos") == "ALL" {
             entry["hasTrack"] = Value::Bool(true);
         }
-        if recent.len() < 4 {
-            recent.push(entry);
-        } else {
-            rest.push(entry);
-        }
+        playlists.push(entry);
     }
-    recent.extend(rest);
-    json!({ "playlists": recent })
+    json!({ "playlists": playlists })
 }
 
 pub fn parse_playlist_edit_result(res: &Value) -> &'static str {
-    let status = res.get("status").and_then(Value::as_str).unwrap_or("");
+    let status = s(res, "status");
     if status == "STATUS_SUCCEEDED" {
         return "added";
     }

@@ -64,7 +64,7 @@ Item {
   // ---- Connection & daemon state -----------------------------------------
   readonly property bool connected: bridge.connected
   property string artBaseUrl: ""
-  property var engine: ({ status: "stopped", error: "", pid: 0, browser: "", version: "", heapMb: 0, visible: false, browsers: [] })
+  property var engine: ({ status: "stopped", error: "", pid: 0, version: "" })
   property var account: ({ signedIn: false, premium: false, name: "", email: "", avatar: "", delegatedSessionId: "" })
   property var accountDetails: ({ name: "", email: "", avatar: "" })
   property var channels: []
@@ -82,10 +82,6 @@ Item {
     playing: false,
     buffering: false,
     ended: false,
-    ad: false,
-    adPosition: 0,
-    adDuration: 0,
-    adSkippable: false,
     volume: 100,
     muted: false,
     repeat: "NONE",
@@ -100,7 +96,7 @@ Item {
   property var queue: ({ items: [], automix: [], index: -1, more: false, version: 0 })
 
   readonly property bool engineReady: engine.status === "ready"
-  readonly property bool engineStarting: engine.status === "starting" || engine.status === "recycling"
+  readonly property bool engineStarting: engine.status === "starting"
   readonly property bool signingIn: engine.status === "signin"
   readonly property bool signedIn: account.signedIn === true
   readonly property string accountKey: (signedIn ? "1" : "0") + ":" + String(account.delegatedSessionId || "")
@@ -108,7 +104,6 @@ Item {
   readonly property bool hasTrack: !!player.videoId
   readonly property bool playing: player.playing === true
   readonly property bool buffering: player.buffering === true
-  readonly property bool adPlaying: player.ad === true
   readonly property string trackTitle: player.title || ""
   readonly property string trackArtist: player.artist || Model.artistsText(player.artists)
   readonly property string trackThumb: player.thumb || ""
@@ -137,7 +132,7 @@ Item {
     id: clockTimer
     interval: 1000
     repeat: true
-    running: root.playing && !root.buffering && !root.adPlaying && root.positionObservers > 0
+    running: root.playing && !root.buffering && root.positionObservers > 0
     onTriggered: root.refreshPosition()
   }
 
@@ -467,6 +462,17 @@ Item {
     rpc("eq.set", { enabled: enabled, bands: bands, preamp: preamp, loudness: loudness })
   }
 
+  function applyEqPreset(key) {
+    const p = Model.EQ_PRESETS[key]
+    if (!p) return
+    writeSettings({
+      eqEnabled: true,
+      eqPreset: key,
+      eqBands: JSON.stringify(p.bands),
+      eqPreamp: p.preamp
+    })
+  }
+
   function handleBridgeLine(raw) {
     let msg = null
     try { msg = JSON.parse(raw) } catch (e) { return }
@@ -572,7 +578,6 @@ Item {
   function setMuted(m) { rpc("mute", { muted: !!m }) }
   function cycleRepeat() { rpc("repeat", { mode: Model.nextRepeat(repeatMode) }) }
   function toggleShuffle() { rpc("shuffle", {}) }
-  function skipAd() { rpc("ad.skip", {}) }
 
   function toggleLike() {
     if (!player.videoId) return
@@ -631,13 +636,8 @@ Item {
       if (cb) cb(ok, data, err)
     })
   }
-  function selectAccount(pageId, cb) {
-    rpc("account.select", { pageId: pageId || "" }, cb)
-  }
-  function switchBrandAccount(cb) { listAccounts(cb) }
+  function selectAccount(pageId, cb) { rpc("account.select", { pageId: pageId || "" }, cb) }
   function signOut(cb) { rpc("signout", {}, cb) }
-  function showWindow(cb) { rpc("window.show", {}, cb) }
-  function hideWindow(cb) { rpc("window.hide", {}, cb) }
   function clearArtCache(cb) { rpc("cache.clear", {}, cb) }
   function eraseProfile(cb) { rpc("profile.erase", {}, cb) }
 

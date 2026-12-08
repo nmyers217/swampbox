@@ -23,13 +23,71 @@ Item {
   ]
 
   function settingBool(key, fallback) {
-    if (!svc) return fallback
-    const v = svc.setting(key, fallback)
-    return String(v) === "true"
+    return svc ? String(svc.setting(key, fallback)) === "true" : fallback
   }
 
   function settingStr(key, fallback) {
     return svc ? String(svc.setting(key, fallback)) : fallback
+  }
+
+  component ToggleList: Column {
+    property var items: []
+    width: parent.width
+    spacing: 4
+
+    Repeater {
+      model: parent.items
+      delegate: Item {
+        required property var modelData
+        readonly property bool val: root.settingBool(modelData.key, modelData.def)
+        width: parent.width
+        height: 32
+
+        UI.CrispText {
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          width: parent.width - sw.implicitWidth - 10
+          text: modelData.label
+          role: "body"
+        }
+
+        Ui.ToggleSwitch {
+          id: sw
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          checked: val
+          onToggled: if (root.svc) root.svc.saveSetting(modelData.key, !val)
+        }
+      }
+    }
+  }
+
+  component ChoiceGroup: Column {
+    property string heading: ""
+    property string settingKey: ""
+    property string fallback: ""
+    property var options: []
+    width: parent.width
+    spacing: 4
+
+    UI.CrispText { text: parent.heading; role: "body"; font.weight: Font.Bold }
+
+    Flow {
+      width: parent.width
+      spacing: 6
+
+      Repeater {
+        model: parent.parent.options
+        delegate: UI.HitButton {
+          required property var modelData
+          readonly property var grp: parent.parent
+          label: modelData.l
+          active: root.settingStr(grp.settingKey, grp.fallback) === modelData.k
+          solid: active
+          onClicked: if (root.svc) root.svc.saveSetting(grp.settingKey, modelData.k)
+        }
+      }
+    }
   }
 
   Timer {
@@ -94,14 +152,12 @@ Item {
       }
     }
 
-    // Divider
     Rectangle {
       width: 1
       height: parent.height
       color: SwampTheme.Palette.hairline
     }
 
-    // Right scrollable settings content
     Flickable {
       width: Math.max(200, parent.width - 178)
       height: parent.height
@@ -136,13 +192,13 @@ Item {
               anchors.margins: 12
               spacing: 12
 
-              UI.RoundArt {
+              UI.RoundedArt {
                 width: 50
                 height: 50
+                circle: true
                 anchors.verticalCenter: parent.verticalCenter
                 source: (root.svc && root.svc.accountDetails.avatar) ? root.svc.accountDetails.avatar : ""
                 glyph: "artist"
-                fill: SwampTheme.Palette.bubble
                 foreground: SwampTheme.Palette.secondary
               }
 
@@ -249,21 +305,15 @@ Item {
             color: SwampTheme.Palette.accent
           }
 
-          // Native in-popout Brand Account / Channel picker
           Column {
             visible: !!root.svc && root.svc.signedIn && root.svc.channels && root.svc.channels.length > 1
             width: parent.width
             spacing: 6
 
-            UI.CrispText {
-              width: parent.width
-              text: "ACTIVE CHANNEL"
-              role: "section"
-            }
+            UI.CrispText { width: parent.width; text: "ACTIVE CHANNEL"; role: "section" }
 
             Repeater {
               model: (root.svc && root.svc.channels) ? root.svc.channels : []
-
               delegate: UI.HitButton {
                 required property var modelData
                 width: parent ? parent.width : 240
@@ -279,14 +329,6 @@ Item {
               }
             }
           }
-
-          UI.CrispText {
-            visible: root.actionNote !== ""
-            width: parent.width
-            text: root.actionNote
-            role: "caption"
-            color: SwampTheme.Palette.accent
-          }
         }
 
         // ========================================================= APPEARANCE
@@ -297,126 +339,41 @@ Item {
 
           UI.CrispText { text: "Appearance & Layout"; role: "heading" }
 
-          // Bar style
-          Column {
-            width: parent.width
-            spacing: 4
-            UI.CrispText { text: "Bar appearance"; role: "body"; font.weight: Font.Bold }
-            Row {
-              spacing: 6
-              UI.HitButton {
-                label: "Cover only"
-                active: root.settingStr("barStyle", "cover") === "cover"
-                solid: active
-                onClicked: if (root.svc) root.svc.saveSetting("barStyle", "cover")
-              }
-              UI.HitButton {
-                label: "Cover + Title"
-                active: root.settingStr("barStyle", "cover") === "text"
-                solid: active
-                onClicked: if (root.svc) root.svc.saveSetting("barStyle", "text")
-              }
-            }
+          ChoiceGroup {
+            heading: "Bar appearance"
+            settingKey: "barStyle"
+            fallback: "cover"
+            options: [{ k: "cover", l: "Cover only" }, { k: "text", l: "Cover + Title" }]
           }
 
-          // Artwork style
-          Column {
-            width: parent.width
-            spacing: 4
-            UI.CrispText { text: "Artwork style"; role: "body"; font.weight: Font.Bold }
-            Row {
-              spacing: 6
-              UI.HitButton {
-                label: "CD Wheel"
-                active: root.settingStr("artwork", "dial") === "dial"
-                solid: active
-                onClicked: if (root.svc) root.svc.saveSetting("artwork", "dial")
-              }
-              UI.HitButton {
-                label: "Cover Flow"
-                active: root.settingStr("artwork", "dial") === "flow"
-                solid: active
-                onClicked: if (root.svc) root.svc.saveSetting("artwork", "flow")
-              }
-            }
+          ChoiceGroup {
+            heading: "Artwork style"
+            settingKey: "artwork"
+            fallback: "dial"
+            options: [{ k: "dial", l: "CD Wheel" }, { k: "flow", l: "Cover Flow" }]
           }
 
-          // Player size
-          Column {
-            width: parent.width
-            spacing: 4
-            UI.CrispText { text: "Mini-Player size"; role: "body"; font.weight: Font.Bold }
-            Row {
-              spacing: 6
-              Repeater {
-                model: [
-                  { k: "full", l: "Full" },
-                  { k: "compact", l: "Compact" },
-                  { k: "small", l: "Small" }
-                ]
-                delegate: UI.HitButton {
-                  required property var modelData
-                  label: modelData.l
-                  active: root.settingStr("playerSize", "full") === modelData.k
-                  solid: active
-                  onClicked: if (root.svc) root.svc.saveSetting("playerSize", modelData.k)
-                }
-              }
-            }
+          ChoiceGroup {
+            heading: "Mini-Player size"
+            settingKey: "playerSize"
+            fallback: "full"
+            options: [{ k: "full", l: "Full" }, { k: "compact", l: "Compact" }, { k: "small", l: "Small" }]
           }
 
-          // Toggle rows
-          Repeater {
-            model: [
+          ToggleList {
+            items: [
               { key: "albumColors", label: "Colour bloom from album artwork", def: true },
               { key: "desktopBlur", label: "Desktop frosted-glass blur (Hyprland)", def: true },
               { key: "showWhenIdle", label: "Show in bar when nothing is loaded", def: true },
               { key: "compactWheel", label: "Show CD wheel in Compact & Small sizes", def: false }
             ]
-            delegate: Item {
-              required property var modelData
-              readonly property bool val: root.settingBool(modelData.key, modelData.def)
-              width: parent.width
-              height: 32
-
-              UI.CrispText {
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                width: parent.width - sw.implicitWidth - 10
-                text: modelData.label
-                role: "body"
-              }
-
-              Ui.ToggleSwitch {
-                id: sw
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                checked: val
-                onToggled: if (root.svc) root.svc.saveSetting(modelData.key, !val)
-              }
-            }
           }
 
-          // Motion
-          Column {
-            width: parent.width
-            spacing: 4
-            UI.CrispText { text: "Motion"; role: "body"; font.weight: Font.Bold }
-            Row {
-              spacing: 6
-              UI.HitButton {
-                label: "Full"
-                active: root.settingStr("motion", "full") === "full"
-                solid: active
-                onClicked: if (root.svc) root.svc.saveSetting("motion", "full")
-              }
-              UI.HitButton {
-                label: "Calm (reduced)"
-                active: root.settingStr("motion", "full") === "reduced"
-                solid: active
-                onClicked: if (root.svc) root.svc.saveSetting("motion", "reduced")
-              }
-            }
+          ChoiceGroup {
+            heading: "Motion"
+            settingKey: "motion"
+            fallback: "full"
+            options: [{ k: "full", l: "Full" }, { k: "reduced", l: "Calm (reduced)" }]
           }
         }
 
@@ -428,55 +385,23 @@ Item {
 
           UI.CrispText { text: "Playback & Sound"; role: "heading" }
 
-          Repeater {
-            model: [
+          ToggleList {
+            items: [
               { key: "notify", label: "Notify when track changes", def: true },
               { key: "startPaused", label: "Resume paused on startup", def: false },
               { key: "eqEnabled", label: "10-Band Equalizer enabled", def: false },
               { key: "eqLoudness", label: "Even out loudness (compressor)", def: false }
             ]
-            delegate: Item {
-              required property var modelData
-              readonly property bool val: root.settingBool(modelData.key, modelData.def)
-              width: parent.width
-              height: 32
-
-              UI.CrispText {
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                width: parent.width - sw2.implicitWidth - 10
-                text: modelData.label
-                role: "body"
-              }
-
-              Ui.ToggleSwitch {
-                id: sw2
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                checked: val
-                onToggled: if (root.svc) root.svc.saveSetting(modelData.key, !val)
-              }
-            }
           }
 
-          Column {
-            width: parent.width
-            spacing: 4
-            UI.CrispText { text: "Startup volume"; role: "body"; font.weight: Font.Bold }
-            Flow {
-              width: parent.width
-              spacing: 6
-              Repeater {
-                model: ["last", "25", "50", "75", "100"]
-                delegate: UI.HitButton {
-                  required property string modelData
-                  label: modelData === "last" ? "Last" : modelData + "%"
-                  active: root.settingStr("startVolume", "last") === modelData
-                  solid: active
-                  onClicked: if (root.svc) root.svc.saveSetting("startVolume", modelData)
-                }
-              }
-            }
+          ChoiceGroup {
+            heading: "Startup volume"
+            settingKey: "startVolume"
+            fallback: "last"
+            options: [
+              { k: "last", l: "Last" }, { k: "25", l: "25%" }, { k: "50", l: "50%" },
+              { k: "75", l: "75%" }, { k: "100", l: "100%" }
+            ]
           }
 
           Column {
@@ -493,16 +418,7 @@ Item {
                   label: Model.EQ_PRESETS[modelData].label
                   active: root.settingBool("eqEnabled", false) && root.settingStr("eqPreset", "flat") === modelData
                   solid: active
-                  onClicked: {
-                    if (!root.svc) return
-                    const p = Model.EQ_PRESETS[modelData]
-                    root.svc.writeSettings({
-                      eqEnabled: true,
-                      eqPreset: modelData,
-                      eqBands: JSON.stringify(p.bands),
-                      eqPreamp: p.preamp
-                    })
-                  }
+                  onClicked: if (root.svc) root.svc.applyEqPreset(modelData)
                 }
               }
             }
@@ -516,10 +432,11 @@ Item {
               model: root.svc ? root.svc.audioSinks : []
               delegate: UI.HitButton {
                 required property var modelData
+                readonly property bool chosen: !!root.svc && ((root.svc.selectedSink && root.svc.selectedSink === modelData.name) || (!root.svc.selectedSink && modelData.isDefault))
                 width: parent.width
-                glyph: (root.svc && ((root.svc.selectedSink && root.svc.selectedSink === modelData.name) || (!root.svc.selectedSink && modelData.isDefault))) ? "check" : "output"
+                glyph: chosen ? "check" : "output"
                 label: modelData.label + (modelData.isDefault ? " (Default)" : "")
-                active: !!root.svc && ((root.svc.selectedSink && root.svc.selectedSink === modelData.name) || (!root.svc.selectedSink && modelData.isDefault))
+                active: chosen
                 onClicked: if (root.svc) root.svc.moveAudioToSink(modelData.name)
               }
             }
@@ -534,35 +451,10 @@ Item {
 
           UI.CrispText { text: "Engine, Shortcuts & Diagnostics"; role: "heading" }
 
-          Repeater {
-            model: [
-              { key: "globalKeys", label: "Global shortcuts (Super+Alt+M/P/N/B/L)", def: true }
-            ]
-            delegate: Item {
-              required property var modelData
-              readonly property bool val: root.settingBool(modelData.key, modelData.def)
-              width: parent.width
-              height: 32
-
-              UI.CrispText {
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                width: parent.width - sw3.implicitWidth - 10
-                text: modelData.label
-                role: "body"
-              }
-
-              Ui.ToggleSwitch {
-                id: sw3
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                checked: val
-                onToggled: if (root.svc) root.svc.saveSetting(modelData.key, !val)
-              }
-            }
+          ToggleList {
+            items: [{ key: "globalKeys", label: "Global shortcuts (Super+Alt+M/P/N/B/L)", def: true }]
           }
 
-          // Engine control buttons
           Flow {
             width: parent.width
             spacing: 6
@@ -609,7 +501,6 @@ Item {
             }
           }
 
-          // Diagnostics card
           Rectangle {
             width: parent.width
             height: diagCol.implicitHeight + 16
@@ -632,9 +523,8 @@ Item {
               }
               UI.CrispText {
                 width: parent.width
-                text: "Browser: " + (root.svc && root.svc.engine.version ? root.svc.engine.version : "—") +
-                  " · PID: " + (root.svc ? root.svc.engine.pid : 0) +
-                  " · JS Heap: " + (root.svc ? root.svc.engine.heapMb : 0) + " MB"
+                text: "Engine: " + (root.svc && root.svc.engine.version ? root.svc.engine.version : "—") +
+                  " · PID: " + (root.svc ? root.svc.engine.pid : 0)
                 role: "caption"
               }
               UI.CrispText {
@@ -644,14 +534,14 @@ Item {
               }
             }
           }
+        }
 
-          UI.CrispText {
-            visible: root.actionNote !== ""
-            width: parent.width
-            text: root.actionNote
-            role: "caption"
-            color: SwampTheme.Palette.accent
-          }
+        UI.CrispText {
+          visible: root.actionNote !== ""
+          width: parent.width
+          text: root.actionNote
+          role: "caption"
+          color: SwampTheme.Palette.accent
         }
       }
     }

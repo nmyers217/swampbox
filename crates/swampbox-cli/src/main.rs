@@ -84,158 +84,138 @@ async fn main() -> ExitCode {
 
 async fn run(cmd: Sub, paths: Paths) -> Result<(), String> {
     match cmd {
-        Sub::Daemon => {
-            let tuning = DaemonTuning::from_env();
-            swampbox_daemon::run_daemon(paths, tuning)
-                .await
-                .map_err(|e| e.to_string())
-        }
+        Sub::Daemon => swampbox_daemon::run_daemon(paths, DaemonTuning::from_env())
+            .await
+            .map_err(|e| e.to_string()),
         Sub::Toggle => shell_ipc("toggle").await,
         Sub::Open => shell_ipc("open").await,
         Sub::Close => shell_ipc("close").await,
-        Sub::PlayPause => {
-            let _ = rpc_call(&paths, "transport", json!({ "action": "toggle" })).await?;
-            Ok(())
-        }
-        Sub::Next => {
-            let _ = rpc_call(&paths, "transport", json!({ "action": "next" })).await?;
-            Ok(())
-        }
-        Sub::Prev => {
-            let _ = rpc_call(&paths, "transport", json!({ "action": "previous" })).await?;
-            Ok(())
-        }
+        Sub::PlayPause => rpc_call(&paths, "transport", json!({ "action": "toggle" }))
+            .await
+            .map(|_| ()),
+        Sub::Next => rpc_call(&paths, "transport", json!({ "action": "next" }))
+            .await
+            .map(|_| ()),
+        Sub::Prev => rpc_call(&paths, "transport", json!({ "action": "previous" }))
+            .await
+            .map(|_| ()),
         Sub::Like => {
             let hello = rpc_call(&paths, "hello", json!({})).await?;
-            let player = hello.get("data").and_then(|d| d.get("player"));
-            let vid = player
-                .and_then(|p| p.get("videoId"))
+            let vid = hello
+                .pointer("/data/player/videoId")
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if vid.is_empty() {
                 return Err("no track loaded".into());
             }
-            let cur = player
-                .and_then(|p| p.get("likeStatus"))
+            let cur = hello
+                .pointer("/data/player/like")
+                .or_else(|| hello.pointer("/data/player/likeStatus"))
                 .and_then(Value::as_str)
                 .unwrap_or("INDIFFERENT");
             let next = if cur == "LIKE" { "INDIFFERENT" } else { "LIKE" };
-            let _ = rpc_call(&paths, "like", json!({ "videoId": vid, "status": next })).await?;
-            Ok(())
+            rpc_call(&paths, "like", json!({ "videoId": vid, "status": next }))
+                .await
+                .map(|_| ())
         }
         Sub::Volume { level } => {
-            let target: i64 = if let Some(delta) = level.strip_prefix('+') {
-                let d: i64 = delta.parse().map_err(|_| "invalid volume delta")?;
-                current_volume(&paths).await? + d
-            } else if let Some(delta) = level.strip_prefix('-') {
-                let d: i64 = delta.parse().map_err(|_| "invalid volume delta")?;
-                current_volume(&paths).await? - d
+            let target: i64 = if let Some(d) = level.strip_prefix('+') {
+                current_volume(&paths).await?
+                    + d.parse::<i64>().map_err(|_| "invalid volume delta")?
+            } else if let Some(d) = level.strip_prefix('-') {
+                current_volume(&paths).await?
+                    - d.parse::<i64>().map_err(|_| "invalid volume delta")?
             } else {
                 level.parse().map_err(|_| "invalid volume percent")?
             };
-            let clamped = target.clamp(0, 100);
-            let _ = rpc_call(&paths, "volume", json!({ "level": clamped })).await?;
-            Ok(())
+            rpc_call(&paths, "volume", json!({ "level": target.clamp(0, 100) }))
+                .await
+                .map(|_| ())
         }
         Sub::Status => {
             let resp = rpc_call(&paths, "hello", json!({})).await?;
-            let data = resp.get("data").unwrap_or(&Value::Null);
-            let eng_status = data
-                .get("engine")
-                .and_then(|e| e.get("status"))
+            let eng = resp
+                .pointer("/data/engine/status")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let signed_in = data
-                .get("account")
-                .and_then(|a| a.get("signedIn"))
+            let signed_in = resp
+                .pointer("/data/account/signedIn")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let acct = if signed_in { "signed in" } else { "signed out" };
-            let player = data.get("player");
-            let pstate = player
-                .and_then(|p| p.get("state"))
+            let pstate = resp
+                .pointer("/data/player/state")
                 .and_then(Value::as_str)
                 .unwrap_or("idle");
-            let title = player
-                .and_then(|p| p.get("title"))
+            let title = resp
+                .pointer("/data/player/title")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let artist = player
-                .and_then(|p| p.get("artist"))
+            let artist = resp
+                .pointer("/data/player/artist")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-
             if title.is_empty() {
-                println!("engine {eng_status} · {acct} · {pstate}");
+                println!("engine {eng} · {acct} · {pstate}");
             } else {
-                println!("engine {eng_status} · {acct} · {pstate}: {title} — {artist}");
+                println!("engine {eng} · {acct} · {pstate}: {title} — {artist}");
             }
             Ok(())
         }
-        Sub::Quit => {
-            let _ = rpc_call(&paths, "bridge.quit", json!({})).await?;
-            Ok(())
-        }
+        Sub::Quit => rpc_call(&paths, "bridge.quit", json!({})).await.map(|_| ()),
         Sub::Call { op, args } => {
             let parsed: Value =
                 serde_json::from_str(&args).map_err(|e| format!("invalid JSON args: {e}"))?;
-            let resp = rpc_call(&paths, &op, parsed).await?;
-            let pretty = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-            println!("{pretty}");
-            Ok(())
+            print_json(&rpc_call(&paths, &op, parsed).await?)
         }
         Sub::Events => stream_events(&paths).await,
         Sub::AudioMove { sink } => {
-            let resp = rpc_call(&paths, "audio.move", json!({ "sink": sink })).await?;
-            let pretty = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-            println!("{pretty}");
-            Ok(())
+            print_json(&rpc_call(&paths, "audio.move", json!({ "sink": sink })).await?)
         }
         Sub::Uninstall => run_uninstall(&paths).await,
     }
 }
 
+fn print_json(val: &Value) -> Result<(), String> {
+    let pretty = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
+    println!("{pretty}");
+    Ok(())
+}
+
 async fn run_uninstall(paths: &Paths) -> Result<(), String> {
     let _ = rpc_call(paths, "bridge.quit", json!({})).await;
-    let _ = Command::new("systemctl")
-        .args(["--user", "stop", "ogremagi-swampbox-engine"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    let _ = Command::new("systemctl")
-        .args(["--user", "reset-failed", "ogremagi-swampbox-engine"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+    for action in ["stop", "reset-failed"] {
+        let _ = Command::new("systemctl")
+            .args(["--user", action, "ogremagi-swampbox-engine"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
 
     for dir in [&paths.data_dir, &paths.cache_dir, &paths.runtime_dir] {
         if dir.exists() {
-            if let Err(e) = std::fs::remove_dir_all(dir) {
-                eprintln!("warning: could not remove {}: {e}", dir.display());
-            } else {
-                println!("removed {}", dir.display());
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => println!("removed {}", dir.display()),
+                Err(e) => eprintln!("warning: could not remove {}: {e}", dir.display()),
             }
         }
     }
 
-    println!();
-    println!("Swampbox daemon stopped and local data/caches removed.");
-    println!("To finish removing the Omarchy plugin, run:");
-    println!("  omarchy plugin remove {PLUGIN_ID}");
-    println!("  omarchy restart shell");
+    println!(
+        "\nSwampbox daemon stopped and local data/caches removed.\n\
+         To finish removing the Omarchy plugin, run:\n  \
+         omarchy plugin remove {PLUGIN_ID}\n  \
+         omarchy restart shell"
+    );
     Ok(())
 }
 
 async fn current_volume(paths: &Paths) -> Result<i64, String> {
     let resp = rpc_call(paths, "hello", json!({})).await?;
     Ok(resp
-        .get("data")
-        .and_then(|d| d.get("player"))
-        .and_then(|p| p.get("volume"))
+        .pointer("/data/player/volume")
         .and_then(Value::as_i64)
         .unwrap_or(50))
 }

@@ -11,11 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{RwLock, oneshot};
 use tracing::{debug, info, warn};
-
-use crate::cdp::CdpClient;
 
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
 const GOOGLE_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F";
@@ -372,12 +371,13 @@ async fn extract_cookies_headless(browser_path: &Path, profile_dir: &Path) -> Re
 
     let std_reader = unsafe { fs::File::from_raw_fd(from_chrome_r) };
     let std_writer = unsafe { fs::File::from_raw_fd(to_chrome_w) };
-    let (cdp, _events) = CdpClient::from_streams(
+    let res = cdp_send_one(
         tokio::fs::File::from_std(std_reader),
         tokio::fs::File::from_std(std_writer),
-    );
-
-    let res = cdp.send("Storage.getCookies", json!({}), None, 8).await;
+        "Storage.getCookies",
+        Duration::from_secs(8),
+    )
+    .await;
 
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -415,6 +415,48 @@ async fn extract_cookies_headless(browser_path: &Path, profile_dir: &Path) -> Re
         auth_user: "0".to_string(),
         visitor_data: None,
     })
+}
+
+async fn cdp_send_one(
+    reader: tokio::fs::File,
+    mut writer: tokio::fs::File,
+    method: &str,
+    limit: Duration,
+) -> Result<Value> {
+    let mut frame = serde_json::to_vec(&json!({ "id": 1, "method": method, "params": {} }))?;
+    frame.push(0);
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+
+    let mut buf_reader = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(8192);
+    tokio::time::timeout(limit, async {
+        loop {
+            buf.clear();
+            if buf_reader.read_until(0, &mut buf).await? == 0 {
+                return Err(SwampboxError::new(ErrorCode::CdpError, "CDP pipe closed"));
+            }
+            if buf.last() == Some(&0) {
+                buf.pop();
+            }
+            let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_u64) != Some(1) {
+                continue;
+            }
+            if let Some(err) = msg.get("error") {
+                let message = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cdp error");
+                return Err(SwampboxError::new(ErrorCode::CdpError, message));
+            }
+            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+        }
+    })
+    .await
+    .map_err(|_| SwampboxError::new(ErrorCode::Timeout, format!("CDP timeout on {method}")))?
 }
 
 /// Detect when the `--app=ServiceLogin` popup has redirected onto `music.youtube.com`

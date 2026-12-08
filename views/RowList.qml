@@ -49,6 +49,62 @@ Item {
     }
   }
 
+  component ArtCard: Item {
+    required property var modelData
+    property real artRadius: 10
+    property color idleColor: "transparent"
+
+    Rectangle {
+      anchors.fill: parent
+      radius: 10
+      color: cardMouse.containsMouse ? SwampTheme.Palette.fillHover : parent.idleColor
+      Behavior on color { ColorAnimation { duration: Style.duration(110) } }
+    }
+
+    Column {
+      anchors.fill: parent
+      anchors.margins: 6
+      spacing: 5
+
+      UI.RoundedArt {
+        width: parent.width
+        height: parent.width
+        radius: parent.parent.artRadius
+        circle: modelData.kind === "artist"
+        source: modelData.thumb || ""
+        glyph: modelData.kind === "artist" ? "artist" : "note"
+      }
+
+      UI.CrispText {
+        width: parent.width
+        text: modelData.title || ""
+        role: "body"
+        font.weight: Font.Bold
+        horizontalAlignment: modelData.kind === "artist" ? Text.AlignHCenter : Text.AlignLeft
+      }
+
+      UI.CrispText {
+        width: parent.width
+        text: Model.rowSubtitle(modelData)
+        role: "caption"
+        horizontalAlignment: modelData.kind === "artist" ? Text.AlignHCenter : Text.AlignLeft
+      }
+    }
+
+    MouseArea {
+      id: cardMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.activateItem({ item: modelData })
+    }
+  }
+
+  component RowBtn: UI.HitButton {
+    glyphSize: 13
+    circular: true
+  }
+
   ListView {
     id: listView
     anchors.fill: parent
@@ -111,58 +167,7 @@ Item {
         spacing: 12
         clip: true
         model: rowDelegate.isShelf ? (rowDelegate.modelData.items || []) : []
-
-        delegate: Item {
-          id: shelfCard
-          required property var modelData
-          width: 120
-          height: 162
-
-          Rectangle {
-            anchors.fill: parent
-            radius: 10
-            color: shelfMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent"
-            Behavior on color { ColorAnimation { duration: Style.duration(110) } }
-          }
-
-          Column {
-            anchors.fill: parent
-            anchors.margins: 6
-            spacing: 6
-
-            UI.RoundedArt {
-              width: 108
-              height: 108
-              radius: 10
-              circle: shelfCard.modelData.kind === "artist"
-              source: shelfCard.modelData.thumb || ""
-              glyph: shelfCard.modelData.kind === "artist" ? "artist" : "note"
-            }
-
-            UI.CrispText {
-              width: parent.width
-              text: shelfCard.modelData.title || ""
-              role: "body"
-              font.weight: Font.Bold
-              horizontalAlignment: shelfCard.modelData.kind === "artist" ? Text.AlignHCenter : Text.AlignLeft
-            }
-
-            UI.CrispText {
-              width: parent.width
-              text: Model.rowSubtitle(shelfCard.modelData)
-              role: "caption"
-              horizontalAlignment: shelfCard.modelData.kind === "artist" ? Text.AlignHCenter : Text.AlignLeft
-            }
-          }
-
-          MouseArea {
-            id: shelfMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.activateItem({ item: shelfCard.modelData })
-          }
-        }
+        delegate: ArtCard { width: 120; height: 162; artRadius: 10; idleColor: "transparent" }
       }
 
       // ---- Wrapping Artwork Grid (Library) ----
@@ -180,57 +185,7 @@ Item {
 
         Repeater {
           model: rowDelegate.isGrid ? (rowDelegate.modelData.items || []) : []
-          delegate: Item {
-            id: gridCard
-            required property var modelData
-            width: gridFlow.cellW
-            height: gridFlow.cellW + 44
-
-            Rectangle {
-              anchors.fill: parent
-              radius: 10
-              color: gridMouse.containsMouse ? SwampTheme.Palette.fillHover : SwampTheme.Palette.fill
-              Behavior on color { ColorAnimation { duration: Style.duration(110) } }
-            }
-
-            Column {
-              anchors.fill: parent
-              anchors.margins: 6
-              spacing: 5
-
-              UI.RoundedArt {
-                width: parent.width
-                height: parent.width
-                radius: 8
-                circle: gridCard.modelData.kind === "artist"
-                source: gridCard.modelData.thumb || ""
-                glyph: gridCard.modelData.kind === "artist" ? "artist" : "note"
-              }
-
-              UI.CrispText {
-                width: parent.width
-                text: gridCard.modelData.title || ""
-                role: "body"
-                font.weight: Font.Bold
-                horizontalAlignment: gridCard.modelData.kind === "artist" ? Text.AlignHCenter : Text.AlignLeft
-              }
-
-              UI.CrispText {
-                width: parent.width
-                text: Model.rowSubtitle(gridCard.modelData)
-                role: "caption"
-                horizontalAlignment: gridCard.modelData.kind === "artist" ? Text.AlignHCenter : Text.AlignLeft
-              }
-            }
-
-            MouseArea {
-              id: gridMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.activateItem({ item: gridCard.modelData })
-            }
-          }
+          delegate: ArtCard { width: gridFlow.cellW; height: gridFlow.cellW + 44; artRadius: 8; idleColor: SwampTheme.Palette.fill }
         }
       }
 
@@ -336,63 +291,39 @@ Item {
               anchors.verticalCenter: parent.verticalCenter
               spacing: 2
 
-              // Queue reorder & remove buttons
-              UI.HitButton {
+              RowBtn {
                 visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.automix && !rowDelegate.modelData.current && rowDelegate.modelData.queueIndex > 0
-                glyph: "up"
-                glyphSize: 13
-                circular: true
-                tooltip: "Move up"
+                glyph: "up"; tooltip: "Move up"
                 onClicked: root.moveQueueItem(rowDelegate.modelData.queueIndex, rowDelegate.modelData.queueIndex - 1)
               }
-              UI.HitButton {
+              RowBtn {
                 visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.automix && !rowDelegate.modelData.current
-                glyph: "down"
-                glyphSize: 13
-                circular: true
-                tooltip: "Move down"
+                glyph: "down"; tooltip: "Move down"
                 onClicked: root.moveQueueItem(rowDelegate.modelData.queueIndex, rowDelegate.modelData.queueIndex + 1)
               }
-              UI.HitButton {
+              RowBtn {
                 visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.current
-                glyph: "close"
-                glyphSize: 13
-                circular: true
-                tooltip: "Remove from queue"
+                glyph: "close"; tooltip: "Remove from queue"
                 onClicked: root.removeQueueItem(rowDelegate.modelData.queueIndex, !!rowDelegate.modelData.automix)
               }
-
-              // Track actions (outside queue mode)
-              UI.HitButton {
+              RowBtn {
                 visible: !root.queueMode && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "play-next"
-                glyphSize: 13
-                circular: true
-                tooltip: "Play next"
+                glyph: "play-next"; tooltip: "Play next"
                 onClicked: root.playNextItem(rowDelegate.modelData.item)
               }
-              UI.HitButton {
+              RowBtn {
                 visible: !root.queueMode && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "plus"
-                glyphSize: 13
-                circular: true
-                tooltip: "Add to queue"
+                glyph: "plus"; tooltip: "Add to queue"
                 onClicked: root.addToQueueItem(rowDelegate.modelData.item)
               }
-              UI.HitButton {
+              RowBtn {
                 visible: rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "playlist-add"
-                glyphSize: 13
-                circular: true
-                tooltip: "Save to playlist"
+                glyph: "playlist-add"; tooltip: "Save to playlist"
                 onClicked: root.saveToPlaylistItem(rowDelegate.modelData.item)
               }
-              UI.HitButton {
+              RowBtn {
                 visible: !root.queueMode && rowDelegate.isItem && (!!rowDelegate.modelData.item.videoId || !!rowDelegate.modelData.item.radio)
-                glyph: "radio"
-                glyphSize: 13
-                circular: true
-                tooltip: "Start radio"
+                glyph: "radio"; tooltip: "Start radio"
                 onClicked: root.radioItem(rowDelegate.modelData.item)
               }
             }

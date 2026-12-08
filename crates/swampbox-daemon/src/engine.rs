@@ -7,13 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use swampbox_core::config::{DaemonTuning, Paths, installed_browsers, pick_browser};
+use swampbox_core::config::{DaemonTuning, Paths, pick_browser};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::{
-    AccountChannel, AccountSnapshot, ConsentDecision, EngineSnapshot, EngineStatus, EqConfig,
-    LibrarySection, LikeStatus, QueueAddMode, RepeatMode, SearchFilter, StartConfig,
-    TransportAction,
+    AccountChannel, AccountSnapshot, EngineSnapshot, EngineStatus, EqConfig, LibrarySection,
+    LikeStatus, QueueAddMode, RepeatMode, SearchFilter, StartConfig, TransportAction,
 };
+use swampbox_core::protocol::{Command, PlayArgs, QueueAddArgs};
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -170,13 +170,8 @@ impl EngineController {
             status: EngineStatus::Stopped,
             error: String::new(),
             pid: std::process::id(),
-            browser: "native-rust".to_string(),
             version: ENGINE_VERSION.to_string(),
-            heap_mb: 0.0,
-            renderer_mb: 0.0,
-            visible: false,
             art_base_url: art.base_url().to_string(),
-            browsers: installed_browsers(),
         };
 
         Self {
@@ -258,11 +253,7 @@ impl EngineController {
         })
     }
 
-    pub async fn start(
-        &self,
-        _browser: Option<String>,
-        _brave_ad_block: Option<bool>,
-    ) -> Result<EngineSnapshot> {
+    pub async fn start(&self) -> Result<EngineSnapshot> {
         {
             let rt = self.runtime.lock().await;
             if rt.player.is_some() {
@@ -352,20 +343,10 @@ impl EngineController {
         Ok(())
     }
 
-    pub async fn restart(
-        &self,
-        browser: Option<String>,
-        brave_ad_block: Option<bool>,
-    ) -> Result<EngineSnapshot> {
+    pub async fn restart(&self) -> Result<EngineSnapshot> {
         self.stop().await?;
-        self.start(browser, brave_ad_block).await
+        self.start().await
     }
-
-    pub fn answer_consent(&self, _decision: ConsentDecision) {}
-
-    pub fn show_window(&self) {}
-
-    pub fn hide_window(&self) {}
 
     /// Launch OAuth-like auto-closing login popup, capture isolated cookies, and refresh channels.
     pub async fn begin_signin(&self) -> Result<()> {
@@ -597,105 +578,107 @@ impl EngineController {
         self.emit("account", serde_json::to_value(&snap).unwrap_or(json!({})));
     }
 
-    /// Dispatch all "page" operations natively in pure Rust (zero Chromium/CDP).
-    pub async fn page_call(
-        &self,
-        op: &str,
-        args: &Value,
-        timeout_secs: u64,
-        eq_update: Option<EqConfig>,
-    ) -> Result<Value> {
-        if let Some(eq) = eq_update {
-            self.playback.write().await.eq = eq.clone();
-            let _ = self.send_player(PlayerCmd::SetEq(eq)).await;
-            self.save_playback_state().await;
-            return Ok(json!({ "applied": true, "built": true }));
-        }
-
-        let result = match op {
-            "state" => Ok(self.build_player_json().await),
-            "transport" => {
-                let action: TransportAction =
-                    serde_json::from_value(args.get("action").cloned().unwrap_or(Value::Null))
-                        .map_err(|_| SwampboxError::bad_args("action"))?;
-                self.handle_transport(action).await?;
-                Ok(json!({ "ok": true }))
+    /// Dispatch playback and InnerTube operations natively in pure Rust.
+    pub async fn execute(&self, cmd: Command) -> Result<Value> {
+        let mut out = match cmd {
+            Command::EqSet { eq } => {
+                self.playback.write().await.eq = eq.clone();
+                let _ = self.send_player(PlayerCmd::SetEq(eq)).await;
+                self.save_playback_state().await;
+                return Ok(json!({ "applied": true, "built": true }));
             }
-            "seek" => {
-                let secs = args.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
+            Command::State => self.build_player_json().await,
+            Command::Transport { action } => {
+                self.handle_transport(action).await?;
+                json!({ "ok": true })
+            }
+            Command::Seek { seconds } => {
                 {
                     let mut pb = self.playback.write().await;
                     pb.position = if pb.duration > 0.0 {
-                        secs.clamp(0.0, pb.duration)
+                        seconds.clamp(0.0, pb.duration)
                     } else {
-                        secs.max(0.0)
+                        seconds.max(0.0)
                     };
                     pb.at_ms = now_ms();
                 }
-                self.send_player(PlayerCmd::Seek(secs)).await?;
+                self.send_player(PlayerCmd::Seek(seconds)).await?;
                 self.broadcast_player().await;
                 self.save_playback_state().await;
-                Ok(json!({ "seconds": secs }))
+                json!({ "seconds": seconds })
             }
-            "volume" => {
-                let level = args
-                    .get("level")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(100)
-                    .min(100) as u8;
+            Command::Volume { level } => {
                 self.playback.write().await.volume = level;
                 self.send_player(PlayerCmd::SetVolume(level)).await?;
                 self.broadcast_player().await;
                 self.save_playback_state().await;
-                Ok(json!({ "volume": level }))
+                json!({ "volume": level })
             }
-            "mute" => {
-                let muted = args.get("muted").and_then(Value::as_bool).unwrap_or(false);
+            Command::Mute { muted } => {
                 self.playback.write().await.muted = muted;
                 self.send_player(PlayerCmd::SetMuted(muted)).await?;
                 self.broadcast_player().await;
                 self.save_playback_state().await;
-                Ok(json!({ "muted": muted }))
+                json!({ "muted": muted })
             }
-            "repeat" => {
-                let mode: RepeatMode =
-                    serde_json::from_value(args.get("mode").cloned().unwrap_or(Value::Null))
-                        .map_err(|_| SwampboxError::bad_args("mode"))?;
+            Command::Repeat { mode } => {
                 self.playback.write().await.repeat = mode;
                 self.broadcast_player().await;
-                Ok(json!({ "repeat": mode }))
+                json!({ "repeat": mode })
             }
-            "shuffle" => {
+            Command::Shuffle => {
                 self.handle_shuffle().await?;
-                Ok(json!({ "shuffled": true }))
+                json!({ "shuffled": true })
             }
-            "ad.skip" => Ok(json!({ "skipped": false })),
-            "play" => self.handle_play(args, false).await,
-            "radio" => self.handle_play(args, true).await,
-            "search" => self.handle_search(args, timeout_secs).await,
-            "suggest" => self.handle_suggest(args, timeout_secs).await,
-            "browse" => self.handle_browse(args, timeout_secs).await,
-            "home" => self.handle_home(timeout_secs).await,
-            "library" => self.handle_library(args, timeout_secs).await,
-            "queue" => Ok(self.build_queue_json().await),
-            "queue.add" => self.handle_queue_add(args, timeout_secs).await,
-            "queue.move" => self.handle_queue_move(args).await,
-            "queue.remove" => self.handle_queue_remove(args).await,
-            "queue.jump" => self.handle_queue_jump(args).await,
-            "queue.more" => self.handle_queue_more(timeout_secs).await,
-            "like" => self.handle_like(args, timeout_secs).await,
-            "lyrics" => self.handle_lyrics(args, timeout_secs).await,
-            "playlist.create" => self.handle_playlist_create(args, timeout_secs).await,
-            "playlist.options" => self.handle_playlist_options(args, timeout_secs).await,
-            "playlist.add" => self.handle_playlist_add(args, timeout_secs).await,
-            "account.info" => self.handle_account_info(timeout_secs).await,
-            _ => Err(SwampboxError::new(
-                ErrorCode::UnknownOp,
-                format!("unknown op: {op}"),
-            )),
-        }?;
+            Command::Play { args, is_radio } => self.handle_play(args, is_radio).await?,
+            Command::Search {
+                q,
+                filter,
+                continuation,
+            } => {
+                self.handle_search(&q, filter, continuation.as_deref())
+                    .await?
+            }
+            Command::Suggest { q } => self.handle_suggest(&q).await?,
+            Command::Browse { id, continuation } => {
+                self.handle_browse(&id, continuation.as_deref()).await?
+            }
+            Command::Home => self.handle_home().await?,
+            Command::Library { section } => self.handle_library(section).await?,
+            Command::Queue => self.build_queue_json().await,
+            Command::QueueAdd(args) => self.handle_queue_add(args).await?,
+            Command::QueueMove { from, to } => self.handle_queue_move(from, to).await?,
+            Command::QueueRemove { index } => self.handle_queue_remove(index).await?,
+            Command::QueueJump { index } => {
+                self.play_index(index).await?;
+                json!({ "jumped": true })
+            }
+            Command::QueueMore => self.handle_queue_more().await?,
+            Command::Like { video_id, status } => self.handle_like(&video_id, status).await?,
+            Command::Lyrics { video_id } => self.handle_lyrics(&video_id).await?,
+            Command::PlaylistCreate { title, video_ids } => {
+                self.handle_playlist_create(&title, &video_ids).await?
+            }
+            Command::PlaylistOptions { video_id } => {
+                self.handle_playlist_options(&video_id).await?
+            }
+            Command::PlaylistAdd {
+                playlist_id,
+                video_id,
+                force,
+            } => {
+                self.handle_playlist_add(&playlist_id, &video_id, force)
+                    .await?
+            }
+            Command::AccountInfo => self.handle_account_info().await?,
+            _ => {
+                return Err(SwampboxError::new(
+                    ErrorCode::UnknownOp,
+                    "unhandled command",
+                ));
+            }
+        };
 
-        let mut out = result;
         self.art.rewrite_json(&mut out);
         Ok(out)
     }
@@ -781,18 +764,11 @@ impl EngineController {
         Ok(())
     }
 
-    async fn handle_play(&self, args: &Value, is_radio: bool) -> Result<Value> {
-        let video_id = args.get("videoId").and_then(Value::as_str).unwrap_or("");
-        let mut playlist_id = args
-            .get("playlistId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let params = args.get("params").and_then(Value::as_str).unwrap_or("");
-        let shuffle = args
-            .get("shuffle")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    async fn handle_play(&self, args: PlayArgs, is_radio: bool) -> Result<Value> {
+        let video_id = args.video_id.as_deref().unwrap_or("");
+        let mut playlist_id = args.playlist_id.unwrap_or_default();
+        let params = args.params.as_deref().unwrap_or("");
+        let shuffle = args.shuffle;
 
         if is_radio && playlist_id.is_empty() && !video_id.is_empty() {
             playlist_id = format!("RDAMVM{video_id}");
@@ -1018,7 +994,7 @@ impl EngineController {
             if need_more {
                 let this = self.clone();
                 tokio::spawn(async move {
-                    let _ = this.handle_queue_more(12).await;
+                    let _ = this.handle_queue_more().await;
                 });
             }
         } else if delta > 0 {
@@ -1123,81 +1099,69 @@ impl EngineController {
         }
     }
 
-    async fn handle_search(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        let mut body = serde_json::Map::new();
-        if let Some(c) = args.get("continuation").and_then(Value::as_str) {
-            body.insert("continuation".into(), Value::String(c.to_string()));
-        } else {
-            let q = args.get("q").and_then(Value::as_str).unwrap_or("");
-            body.insert("query".into(), Value::String(q.to_string()));
+    async fn require_signed_in(&self, msg: &str) -> Result<()> {
+        if !self.auth.is_signed_in().await {
+            return Err(SwampboxError::new(ErrorCode::NotSignedIn, msg));
         }
-        let mut has_filter = false;
-        if let Some(fval) = args.get("filter")
-            && let Ok(filter) = serde_json::from_value::<SearchFilter>(fval.clone())
-        {
-            body.insert(
-                "params".into(),
-                Value::String(parse::search_filter_params(filter).to_string()),
-            );
-            has_filter = true;
-        }
-        let data = self
-            .innertube
-            .call("search", Value::Object(body), timeout_secs)
-            .await?;
-        Ok(parse::parse_search(&data, has_filter))
+        Ok(())
     }
 
-    async fn handle_suggest(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        let q = args.get("q").and_then(Value::as_str).unwrap_or("");
+    async fn handle_search(
+        &self,
+        q: &str,
+        filter: Option<SearchFilter>,
+        continuation: Option<&str>,
+    ) -> Result<Value> {
+        let mut body = serde_json::Map::new();
+        if let Some(c) = continuation {
+            body.insert("continuation".into(), Value::String(c.to_string()));
+        } else {
+            body.insert("query".into(), Value::String(q.to_string()));
+        }
+        if let Some(f) = filter {
+            body.insert(
+                "params".into(),
+                Value::String(parse::search_filter_params(f).to_string()),
+            );
+        }
         let data = self
             .innertube
-            .call(
-                "music/get_search_suggestions",
-                json!({ "input": q }),
-                timeout_secs,
-            )
+            .call("search", Value::Object(body), 20)
+            .await?;
+        Ok(parse::parse_search(&data, filter.is_some()))
+    }
+
+    async fn handle_suggest(&self, q: &str) -> Result<Value> {
+        let data = self
+            .innertube
+            .call("music/get_search_suggestions", json!({ "input": q }), 8)
             .await?;
         Ok(json!({ "suggestions": parse::parse_suggestions(&data) }))
     }
 
-    async fn handle_browse(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-        let body = if let Some(c) = args.get("continuation").and_then(Value::as_str) {
-            json!({ "continuation": c })
-        } else {
-            json!({ "browseId": id })
-        };
-        let data = self.innertube.call("browse", body, timeout_secs).await?;
+    async fn handle_browse(&self, id: &str, continuation: Option<&str>) -> Result<Value> {
+        let body = continuation.map_or_else(
+            || json!({ "browseId": id }),
+            |c| json!({ "continuation": c }),
+        );
+        let data = self.innertube.call("browse", body, 20).await?;
         Ok(parse::parse_browse(id, &data))
     }
 
-    async fn handle_home(&self, timeout_secs: u64) -> Result<Value> {
+    async fn handle_home(&self) -> Result<Value> {
         let data = self
             .innertube
-            .call(
-                "browse",
-                json!({ "browseId": "FEmusic_home" }),
-                timeout_secs,
-            )
+            .call("browse", json!({ "browseId": "FEmusic_home" }), 20)
             .await?;
         Ok(parse::parse_browse("FEmusic_home", &data))
     }
 
-    async fn handle_library(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        if !self.auth.is_signed_in().await {
-            return Err(SwampboxError::new(
-                ErrorCode::NotSignedIn,
-                "sign in to access library",
-            ));
-        }
-        let section: LibrarySection =
-            serde_json::from_value(args.get("section").cloned().unwrap_or(Value::Null))
-                .map_err(|_| SwampboxError::bad_args("section"))?;
+    async fn handle_library(&self, section: LibrarySection) -> Result<Value> {
+        self.require_signed_in("sign in to access library").await?;
         let id = parse::library_browse_id(section);
         let data = self
             .innertube
-            .call("browse", json!({ "browseId": id }), timeout_secs.min(15))
+            .call("browse", json!({ "browseId": id }), 15)
             .await?;
         let mut out = parse::parse_browse(id, &data);
 
@@ -1249,29 +1213,24 @@ impl EngineController {
         Ok(out)
     }
 
-    async fn handle_queue_add(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
+    async fn handle_queue_add(&self, args: QueueAddArgs) -> Result<Value> {
         let mut body = serde_json::Map::new();
-        if let Some(vid) = args.get("videoId").and_then(Value::as_str) {
+        if let Some(vid) = args.video_id {
             body.insert("videoIds".into(), json!([vid]));
         }
-        if let Some(pid) = args.get("playlistId").and_then(Value::as_str) {
-            body.insert("playlistId".into(), Value::String(pid.to_string()));
+        if let Some(pid) = args.playlist_id {
+            body.insert("playlistId".into(), Value::String(pid));
         }
-        let mode: QueueAddMode = args
-            .get("mode")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or(QueueAddMode::End);
 
         let res = self
             .innertube
-            .call("music/get_queue", Value::Object(body), timeout_secs)
+            .call("music/get_queue", Value::Object(body), 15)
             .await?;
         let entries = parse::parse_queue_entries(&res);
         let added = entries.len();
         if added > 0 {
             let mut q = self.queue.write().await;
-            match mode {
+            match args.mode {
                 QueueAddMode::Next => {
                     let insert_at = ((q.index + 1).max(0) as usize).min(q.items.len());
                     for (offset, item) in entries.into_iter().enumerate() {
@@ -1290,9 +1249,7 @@ impl EngineController {
         Ok(json!({ "added": added }))
     }
 
-    async fn handle_queue_move(&self, args: &Value) -> Result<Value> {
-        let from = args.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let to = args.get("to").and_then(Value::as_u64).unwrap_or(0) as usize;
+    async fn handle_queue_move(&self, from: usize, to: usize) -> Result<Value> {
         let mut q = self.queue.write().await;
         if from >= q.items.len() || to >= q.items.len() {
             return Err(SwampboxError::bad_args("out-of-range"));
@@ -1323,8 +1280,7 @@ impl EngineController {
         Ok(json!({ "moved": true }))
     }
 
-    async fn handle_queue_remove(&self, args: &Value) -> Result<Value> {
-        let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    async fn handle_queue_remove(&self, index: usize) -> Result<Value> {
         let mut q = self.queue.write().await;
         if index >= q.items.len() {
             return Err(SwampboxError::bad_args("out-of-range"));
@@ -1343,13 +1299,7 @@ impl EngineController {
         Ok(json!({ "removed": true }))
     }
 
-    async fn handle_queue_jump(&self, args: &Value) -> Result<Value> {
-        let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-        self.play_index(index).await?;
-        Ok(json!({ "jumped": true }))
-    }
-
-    async fn handle_queue_more(&self, timeout_secs: u64) -> Result<Value> {
+    async fn handle_queue_more(&self) -> Result<Value> {
         let cont = self.queue.read().await.continuation.clone();
         if cont.is_empty() {
             return Ok(json!({ "added": 0 }));
@@ -1359,7 +1309,7 @@ impl EngineController {
             .call(
                 "next",
                 json!({ "continuation": cont, "isAudioOnly": true }),
-                timeout_secs,
+                15,
             )
             .await?;
         let (entries, next_cont) = parse::parse_queue_page(&data);
@@ -1375,24 +1325,15 @@ impl EngineController {
         Ok(json!({ "added": added }))
     }
 
-    async fn handle_like(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        if !self.auth.is_signed_in().await {
-            return Err(SwampboxError::new(
-                ErrorCode::NotSignedIn,
-                "sign in required",
-            ));
-        }
-        let vid = args.get("videoId").and_then(Value::as_str).unwrap_or("");
-        let status: LikeStatus =
-            serde_json::from_value(args.get("status").cloned().unwrap_or(Value::Null))
-                .map_err(|_| SwampboxError::bad_args("status"))?;
+    async fn handle_like(&self, vid: &str, status: LikeStatus) -> Result<Value> {
+        self.require_signed_in("sign in required").await?;
         let (ep, status_str) = match status {
             LikeStatus::Like => ("like/like", "LIKE"),
             LikeStatus::Dislike => ("like/dislike", "DISLIKE"),
             LikeStatus::Indifferent => ("like/removelike", "INDIFFERENT"),
         };
         self.innertube
-            .call(ep, json!({ "target": { "videoId": vid } }), timeout_secs)
+            .call(ep, json!({ "target": { "videoId": vid } }), 10)
             .await?;
         self.playback
             .write()
@@ -1403,15 +1344,10 @@ impl EngineController {
         Ok(json!({ "like": status_str }))
     }
 
-    async fn handle_lyrics(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        let vid = args.get("videoId").and_then(Value::as_str).unwrap_or("");
+    async fn handle_lyrics(&self, vid: &str) -> Result<Value> {
         let next = self
             .innertube
-            .call(
-                "next",
-                json!({ "videoId": vid, "isAudioOnly": true }),
-                timeout_secs,
-            )
+            .call("next", json!({ "videoId": vid, "isAudioOnly": true }), 20)
             .await?;
         let info = parse::parse_watch_info(&next);
         if info.lyrics_id.is_empty() {
@@ -1419,11 +1355,7 @@ impl EngineController {
         }
         if let Ok(timed) = self
             .innertube
-            .call_mobile(
-                "browse",
-                json!({ "browseId": info.lyrics_id }),
-                timeout_secs,
-            )
+            .call_mobile("browse", json!({ "browseId": info.lyrics_id }), 20)
             .await
         {
             let parsed = parse::parse_lyrics(Some(&timed), None);
@@ -1433,33 +1365,18 @@ impl EngineController {
         }
         let plain = self
             .innertube
-            .call(
-                "browse",
-                json!({ "browseId": info.lyrics_id }),
-                timeout_secs,
-            )
+            .call("browse", json!({ "browseId": info.lyrics_id }), 20)
             .await?;
         Ok(parse::parse_lyrics(None, Some(&plain)))
     }
 
-    async fn handle_playlist_create(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        if !self.auth.is_signed_in().await {
-            return Err(SwampboxError::new(
-                ErrorCode::NotSignedIn,
-                "sign in required",
-            ));
-        }
-        let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+    async fn handle_playlist_create(&self, title: &str, video_ids: &[String]) -> Result<Value> {
+        self.require_signed_in("sign in required").await?;
         let mut body = json!({ "title": title, "privacyStatus": "PRIVATE" });
-        if let Some(vids) = args.get("videoIds").and_then(Value::as_array)
-            && !vids.is_empty()
-        {
-            body["videoIds"] = Value::Array(vids.clone());
+        if !video_ids.is_empty() {
+            body["videoIds"] = json!(video_ids);
         }
-        let res = self
-            .innertube
-            .call("playlist/create", body, timeout_secs)
-            .await?;
+        let res = self.innertube.call("playlist/create", body, 15).await?;
         let pid = res
             .get("playlistId")
             .and_then(Value::as_str)
@@ -1467,35 +1384,21 @@ impl EngineController {
         Ok(json!({ "playlistId": pid }))
     }
 
-    async fn handle_playlist_options(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        if !self.auth.is_signed_in().await {
-            return Err(SwampboxError::new(
-                ErrorCode::NotSignedIn,
-                "sign in required",
-            ));
-        }
-        let vid = args.get("videoId").and_then(Value::as_str).unwrap_or("");
+    async fn handle_playlist_options(&self, vid: &str) -> Result<Value> {
+        self.require_signed_in("sign in required").await?;
         let res = self
             .innertube
             .call(
                 "playlist/get_add_to_playlist",
                 json!({ "videoIds": [vid], "excludeWatchLater": false }),
-                timeout_secs,
+                15,
             )
             .await?;
         Ok(parse::parse_add_to_playlist(&res))
     }
 
-    async fn handle_playlist_add(&self, args: &Value, timeout_secs: u64) -> Result<Value> {
-        if !self.auth.is_signed_in().await {
-            return Err(SwampboxError::new(
-                ErrorCode::NotSignedIn,
-                "sign in required",
-            ));
-        }
-        let pid = args.get("playlistId").and_then(Value::as_str).unwrap_or("");
-        let vid = args.get("videoId").and_then(Value::as_str).unwrap_or("");
-        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    async fn handle_playlist_add(&self, pid: &str, vid: &str, force: bool) -> Result<Value> {
+        self.require_signed_in("sign in required").await?;
         let res = self
             .innertube
             .call(
@@ -1508,7 +1411,7 @@ impl EngineController {
                         "dedupeOption": if force { "DEDUPE_OPTION_SKIP" } else { "DEDUPE_OPTION_CHECK" },
                     }]
                 }),
-                timeout_secs,
+                15,
             )
             .await?;
         match parse::parse_playlist_edit_result(&res) {
@@ -1521,16 +1424,11 @@ impl EngineController {
         }
     }
 
-    async fn handle_account_info(&self, timeout_secs: u64) -> Result<Value> {
-        if !self.auth.is_signed_in().await {
-            return Err(SwampboxError::new(
-                ErrorCode::NotSignedIn,
-                "sign in required",
-            ));
-        }
+    async fn handle_account_info(&self) -> Result<Value> {
+        self.require_signed_in("sign in required").await?;
         let res = self
             .innertube
-            .call("account/account_menu", json!({}), timeout_secs)
+            .call("account/account_menu", json!({}), 10)
             .await?;
         Ok(parse::parse_account_info(&res))
     }
@@ -1679,39 +1577,37 @@ impl EngineController {
     }
 
     async fn build_player_json(&self) -> Value {
+        self.build_player_and_mpris().await.0
+    }
+
+    async fn build_player_and_mpris(&self) -> (Value, MprisState) {
         let q = self.queue.read().await;
         let pb = self.playback.read().await;
-        let cur = if q.index >= 0 {
-            q.items.get(q.index as usize)
-        } else {
-            None
+        let cur = (q.index >= 0)
+            .then(|| q.items.get(q.index as usize))
+            .flatten();
+        let str_of = |k: &str| {
+            cur.and_then(|t| t.get(k))
+                .and_then(Value::as_str)
+                .unwrap_or("")
         };
-        let video_id = cur
-            .and_then(|t| t.get("videoId"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let title = cur
-            .and_then(|t| t.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let video_id = str_of("videoId");
+        let title = str_of("title");
         let artists = cur
             .and_then(|t| t.get("artists"))
             .cloned()
             .unwrap_or_else(|| json!([]));
-        let artist = artists.as_array().map_or_default(|arr| {
+        let artist_names: Vec<String> = artists.as_array().map_or_default(|arr| {
             arr.iter()
-                .filter_map(|a| a.get("name").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
         });
+        let artist = artist_names.join(", ");
         let album = cur
             .and_then(|t| t.get("album"))
             .cloned()
             .unwrap_or(Value::Null);
-        let raw_thumb = cur
-            .and_then(|t| t.get("thumb"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let raw_thumb = str_of("thumb");
         let thumb = if raw_thumb.is_empty() {
             String::new()
         } else {
@@ -1746,7 +1642,33 @@ impl EngineController {
             && (q.index + 1 < q.items.len() as i64 || pb.repeat == RepeatMode::All);
         let can_prev = !q.items.is_empty() && (q.index > 0 || pb.position > 3.0);
 
-        json!({
+        let mpris = MprisState {
+            playing: pb.playing,
+            has_track: !video_id.is_empty(),
+            video_id: video_id.to_string(),
+            title: title.to_string(),
+            artists: artist_names,
+            album: album
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            art_url: thumb.clone(),
+            position_secs: pb.position,
+            duration_secs: duration,
+            volume: pb.volume,
+            can_next,
+            can_prev,
+            loop_status: match pb.repeat {
+                RepeatMode::None => "None",
+                RepeatMode::All => "Playlist",
+                RepeatMode::One => "Track",
+            }
+            .to_string(),
+            shuffle: pb.shuffled,
+        };
+
+        let payload = json!({
             "state": state,
             "videoId": video_id,
             "title": title,
@@ -1760,10 +1682,6 @@ impl EngineController {
             "playing": pb.playing,
             "buffering": pb.buffering,
             "ended": pb.ended,
-            "ad": false,
-            "adPosition": 0,
-            "adDuration": 0,
-            "adSkippable": false,
             "volume": pb.volume,
             "muted": pb.muted,
             "repeat": pb.repeat,
@@ -1774,7 +1692,8 @@ impl EngineController {
             "queueLength": q.items.len(),
             "canNext": can_next,
             "canPrev": can_prev,
-        })
+        });
+        (payload, mpris)
     }
 
     async fn build_queue_json(&self) -> Value {
@@ -1791,77 +1710,10 @@ impl EngineController {
     }
 
     async fn broadcast_player(&self) {
-        let payload = self.build_player_json().await;
-        self.emit("player", payload.clone());
-
-        // Mirror state to native MPRIS2 service
-        let mpris = self.runtime.lock().await.mpris.clone();
-        if let Some(handle) = mpris {
-            let vid = payload.get("videoId").and_then(Value::as_str).unwrap_or("");
-            let artists = payload
-                .get("artists")
-                .and_then(Value::as_array)
-                .map_or_default(|arr| {
-                    arr.iter()
-                        .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
-                        .collect()
-                });
-            let album = payload
-                .pointer("/album/name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let loop_status = match self.playback.read().await.repeat {
-                RepeatMode::None => "None",
-                RepeatMode::All => "Playlist",
-                RepeatMode::One => "Track",
-            }
-            .to_string();
-
-            handle
-                .update(MprisState {
-                    playing: payload
-                        .get("playing")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    has_track: !vid.is_empty(),
-                    video_id: vid.to_string(),
-                    title: payload
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    artists,
-                    album,
-                    art_url: payload
-                        .get("thumb")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    position_secs: payload
-                        .get("position")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0),
-                    duration_secs: payload
-                        .get("duration")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0),
-                    volume: payload.get("volume").and_then(Value::as_u64).unwrap_or(100) as u8,
-                    can_next: payload
-                        .get("canNext")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    can_prev: payload
-                        .get("canPrev")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    loop_status,
-                    shuffle: payload
-                        .get("shuffle")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                })
-                .await;
+        let (payload, mpris_state) = self.build_player_and_mpris().await;
+        self.emit("player", payload);
+        if let Some(handle) = self.runtime.lock().await.mpris.clone() {
+            handle.update(mpris_state).await;
         }
     }
 

@@ -23,18 +23,6 @@ Item {
   readonly property real eqPreamp: svc ? (Number(svc.setting("eqPreamp", 0)) || 0) : 0
   readonly property var eqBands: svc ? Model.parseEqBands(svc.setting("eqBands", "[0,0,0,0,0,0,0,0,0,0]")) : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-  function applyEqPreset(key) {
-    if (!svc) return
-    const p = Model.EQ_PRESETS[key]
-    if (!p) return
-    svc.writeSettings({
-      eqEnabled: true,
-      eqPreset: key,
-      eqBands: JSON.stringify(p.bands),
-      eqPreamp: p.preamp
-    })
-  }
-
   function updateBand(idx, val) {
     if (!svc) return
     const next = eqBands.slice()
@@ -103,7 +91,7 @@ Item {
               label: Model.EQ_PRESETS[modelData].label
               active: root.eqEnabled && root.eqPreset === modelData
               solid: root.eqEnabled && root.eqPreset === modelData
-              onClicked: root.applyEqPreset(modelData)
+              onClicked: if (root.svc) root.svc.applyEqPreset(modelData)
             }
           }
         }

@@ -72,6 +72,9 @@ UI.GlassPopup {
     }
   }
 
+  function queueAdd(it, mode) { if (svc) svc.queueAdd({ videoId: it.videoId, mode: mode }) }
+  function startRadio(it) { if (svc) svc.startRadio({ videoId: it.videoId }) }
+
   function activeView() {
     if (showingDetail) return detailView
     switch (tab) {
@@ -107,29 +110,22 @@ UI.GlassPopup {
       }
       if (saveDialog.visible) return
 
+      const tabKeys = [Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6]
+      const tabNames = ["home", "library", "queue", "lyrics", "history", "settings"]
+      const tabIdx = tabKeys.indexOf(event.key)
       if (event.key === Qt.Key_Slash) {
         root.detailStack = []
         root.tab = "home"
         homeView.focusSearch()
         event.accepted = true
-      } else if (event.key === Qt.Key_1) {
-        root.detailStack = []; root.tab = "home"; event.accepted = true
-      } else if (event.key === Qt.Key_2) {
-        root.detailStack = []; root.tab = "library"; event.accepted = true
-      } else if (event.key === Qt.Key_3) {
-        root.detailStack = []; root.tab = "queue"; event.accepted = true
-      } else if (event.key === Qt.Key_4) {
-        root.detailStack = []; root.tab = "lyrics"; event.accepted = true
-      } else if (event.key === Qt.Key_5) {
-        root.detailStack = []; root.tab = "history"; event.accepted = true
-      } else if (event.key === Qt.Key_6) {
-        root.detailStack = []; root.tab = "settings"; event.accepted = true
-      } else if (event.key === Qt.Key_Down || event.key === Qt.Key_J) {
+      } else if (tabIdx >= 0) {
+        root.detailStack = []
+        root.tab = tabNames[tabIdx]
+        event.accepted = true
+      } else if (event.key === Qt.Key_Down || event.key === Qt.Key_J || event.key === Qt.Key_Up || event.key === Qt.Key_K) {
         const v = root.activeView()
-        if (v && typeof v.moveCursor === "function") { v.moveCursor(1); event.accepted = true }
-      } else if (event.key === Qt.Key_Up || event.key === Qt.Key_K) {
-        const v = root.activeView()
-        if (v && typeof v.moveCursor === "function") { v.moveCursor(-1); event.accepted = true }
+        const delta = (event.key === Qt.Key_Down || event.key === Qt.Key_J) ? 1 : -1
+        if (v && typeof v.moveCursor === "function") { v.moveCursor(delta); event.accepted = true }
       } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
         const v = root.activeView()
         if (v && typeof v.activateCurrent === "function") { v.activateCurrent(); event.accepted = true }
@@ -213,10 +209,10 @@ UI.GlassPopup {
           svc: root.svc
           onActivateItem: function(r) { root.handleActivateRow(r) }
           onOpenMore: function(id) { root.openDetail(id) }
-          onPlayNextItem: function(it) { if (root.svc) root.svc.queueAdd({ videoId: it.videoId, mode: "next" }) }
-          onAddToQueueItem: function(it) { if (root.svc) root.svc.queueAdd({ videoId: it.videoId, mode: "end" }) }
+          onPlayNextItem: function(it) { root.queueAdd(it, "next") }
+          onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onRadioItem: function(it) { if (root.svc) root.svc.startRadio({ videoId: it.videoId }) }
+          onRadioItem: function(it) { root.startRadio(it) }
         }
 
         Views.LibraryView {
@@ -226,10 +222,10 @@ UI.GlassPopup {
           active: root.open && visible
           svc: root.svc
           onActivateItem: function(r) { root.handleActivateRow(r) }
-          onPlayNextItem: function(it) { if (root.svc) root.svc.queueAdd({ videoId: it.videoId, mode: "next" }) }
-          onAddToQueueItem: function(it) { if (root.svc) root.svc.queueAdd({ videoId: it.videoId, mode: "end" }) }
+          onPlayNextItem: function(it) { root.queueAdd(it, "next") }
+          onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onRadioItem: function(it) { if (root.svc) root.svc.startRadio({ videoId: it.videoId }) }
+          onRadioItem: function(it) { root.startRadio(it) }
         }
 
         Views.QueueView {
@@ -256,10 +252,10 @@ UI.GlassPopup {
           active: root.open && visible
           svc: root.svc
           onActivateItem: function(r) { root.handleActivateRow(r) }
-          onPlayNextItem: function(it) { if (root.svc) root.svc.queueAdd({ videoId: it.videoId, mode: "next" }) }
-          onAddToQueueItem: function(it) { if (root.svc) root.svc.queueAdd({ videoId: it.videoId, mode: "end" }) }
+          onPlayNextItem: function(it) { root.queueAdd(it, "next") }
+          onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onRadioItem: function(it) { if (root.svc) root.svc.startRadio({ videoId: it.videoId }) }
+          onRadioItem: function(it) { root.startRadio(it) }
         }
 
         Views.SettingsView {
@@ -277,10 +273,10 @@ UI.GlassPopup {
           onBackRequested: root.popDetail()
           onActivateItem: function(r) { root.handleActivateRow(r) }
           onOpenMore: function(id) { root.openDetail(id) }
-          onPlayNextItem: function(it) { if (root.svc) root.svc.queueAdd({ videoId: it.videoId, mode: "next" }) }
-          onAddToQueueItem: function(it) { if (root.svc) root.svc.queueAdd({ videoId: it.videoId, mode: "end" }) }
+          onPlayNextItem: function(it) { root.queueAdd(it, "next") }
+          onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onRadioItem: function(it) { if (root.svc) root.svc.startRadio({ videoId: it.videoId }) }
+          onRadioItem: function(it) { root.startRadio(it) }
         }
       }
 

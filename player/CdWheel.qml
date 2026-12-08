@@ -101,14 +101,13 @@ Item {
             running: slot.isCenter && root.visible && root.playing && !root.calmMotion
           }
 
-          UI.RoundArt {
+          UI.RoundedArt {
             anchors.centerIn: parent
             width: parent.width - (slot.isCenter ? 6 : 2)
             height: parent.height - (slot.isCenter ? 6 : 2)
+            circle: true
             source: slot.itemData ? slot.itemData.thumb : ""
             glyph: "note"
-            fill: SwampTheme.Palette.bubble
-            foreground: SwampTheme.Palette.tertiary
             dim: !slot.isCenter
           }
 

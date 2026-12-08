@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{LEGACY_PLUGIN_ID, PLUGIN_ID};
+use crate::PLUGIN_ID;
 
 const BROWSER_CANDIDATES: &[&str] = &[
     "/usr/bin/chromium",
@@ -16,7 +16,6 @@ const BROWSER_CANDIDATES: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub data_dir: PathBuf,
-    pub legacy_data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub art_cache_dir: PathBuf,
     pub state_dir: PathBuf,
@@ -37,7 +36,6 @@ impl Paths {
             .unwrap_or_else(|| PathBuf::from(format!("/tmp/swampbox-runtime-{}", current_uid())));
 
         let data_dir = xdg_data.join(PLUGIN_ID);
-        let legacy_data_dir = xdg_data.join(LEGACY_PLUGIN_ID);
         let cache_dir = env_path("SWAMPBOX_CACHE_DIR").unwrap_or_else(|| xdg_cache.join(PLUGIN_ID));
         let art_cache_dir = cache_dir.join("art");
         let state_dir = xdg_state.join(PLUGIN_ID);
@@ -50,7 +48,6 @@ impl Paths {
 
         Self {
             data_dir,
-            legacy_data_dir,
             cache_dir,
             art_cache_dir,
             state_dir,
@@ -74,30 +71,11 @@ impl Paths {
         }
         Ok(())
     }
-
-    /// One-time safe copy of v1's Chromium profile into `ogremagi.swampbox`'s isolated profile dir
-    /// if the target profile does not exist yet. Never deletes or modifies v1's profile.
-    pub fn maybe_migrate_legacy_profile(&self) -> std::io::Result<bool> {
-        if self.profile_dir.exists() {
-            return Ok(false);
-        }
-        let legacy_profile = self.legacy_data_dir.join("engine");
-        if !legacy_profile.is_dir() {
-            return Ok(false);
-        }
-
-        // Skip transient Chromium lock/socket files so we never copy active locks.
-        copy_dir_filtered(&legacy_profile, &self.profile_dir)?;
-        Ok(true)
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct DaemonTuning {
-    pub recycle_heap_mb: u64,
-    pub recycle_hours: u64,
     pub idle_stop_minutes: u64,
-    pub orphan_seconds: u64,
     pub signin_max_seconds: u64,
     pub art_cache_max_bytes: u64,
     pub art_fetch_concurrency: usize,
@@ -106,24 +84,12 @@ pub struct DaemonTuning {
 impl DaemonTuning {
     pub fn from_env() -> Self {
         Self {
-            recycle_heap_mb: env_u64("SWAMPBOX_RECYCLE_HEAP_MB", 180, 100, 4000),
-            recycle_hours: env_u64("SWAMPBOX_RECYCLE_HOURS", 12, 1, 168),
             idle_stop_minutes: env_u64("SWAMPBOX_IDLE_STOP_MIN", 10, 0, 1440),
-            orphan_seconds: env_u64("SWAMPBOX_ORPHAN_SECONDS", 0, 0, 3600),
             signin_max_seconds: env_u64("SWAMPBOX_SIGNIN_MAX", 600, 10, 3600),
             art_cache_max_bytes: env_u64("SWAMPBOX_ART_CACHE_MB", 150, 10, 2000) * 1024 * 1024,
             art_fetch_concurrency: env_u64("SWAMPBOX_ART_CONCURRENCY", 4, 1, 16) as usize,
         }
     }
-}
-
-/// Discover all installed Chromium-family browsers on this machine.
-pub fn installed_browsers() -> Vec<String> {
-    BROWSER_CANDIDATES
-        .iter()
-        .filter(|path| is_executable(Path::new(path)))
-        .map(|s| (*s).to_string())
-        .collect()
 }
 
 /// Pick the preferred browser executable: explicit configured path (if executable), else first available.
@@ -140,12 +106,6 @@ pub fn pick_browser(configured: Option<&str>) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
-pub fn is_brave_browser(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().contains("brave"))
-}
-
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
@@ -155,47 +115,6 @@ fn create_dir_0700(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-fn copy_dir_filtered(src: &Path, dst: &Path) -> std::io::Result<()> {
-    const SKIP_NAMES: &[&str] = &[
-        "SingletonLock",
-        "SingletonCookie",
-        "SingletonSocket",
-        "RunningChromeVersion",
-        "LOCK",
-        "Cache",
-        "Code Cache",
-        "GPUCache",
-        "GrShaderCache",
-        "GraphiteDawnCache",
-        "ShaderCache",
-        "Crash Reports",
-    ];
-
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if let Some(name_str) = name.to_str()
-            && SKIP_NAMES.contains(&name_str)
-        {
-            continue;
-        }
-        let file_type = entry.file_type()?;
-        let src_path = entry.path();
-        let dst_path = dst.join(&name);
-
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            copy_dir_filtered(&src_path, &dst_path)?;
-        } else if file_type.is_file() {
-            let _ = fs::copy(&src_path, &dst_path);
-        }
-    }
     Ok(())
 }
 
@@ -217,40 +136,4 @@ fn current_uid() -> u32 {
         use std::os::unix::fs::MetadataExt;
         m.uid()
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn legacy_profile_migration_skips_singleton_locks_and_caches() {
-        let tmp = tempdir().unwrap();
-        let legacy = tmp.path().join("legacy/engine");
-        fs::create_dir_all(legacy.join("Swampbox")).unwrap();
-        fs::create_dir_all(legacy.join("Cache")).unwrap();
-        fs::write(legacy.join("Swampbox/Cookies"), b"cookie-data").unwrap();
-        fs::write(legacy.join("SingletonLock"), b"lock").unwrap();
-        fs::write(legacy.join("Cache/bigfile"), b"cache").unwrap();
-
-        let paths = Paths {
-            data_dir: tmp.path().join("new"),
-            legacy_data_dir: tmp.path().join("legacy"),
-            cache_dir: tmp.path().join("cache"),
-            art_cache_dir: tmp.path().join("cache/art"),
-            state_dir: tmp.path().join("state"),
-            runtime_dir: tmp.path().join("run"),
-            profile_dir: tmp.path().join("new/engine"),
-            socket_path: tmp.path().join("run/bridge.sock"),
-            lock_path: tmp.path().join("run/bridge.lock"),
-        };
-
-        assert!(paths.maybe_migrate_legacy_profile().unwrap());
-        assert!(paths.profile_dir.join("Swampbox/Cookies").is_file());
-        assert!(!paths.profile_dir.join("SingletonLock").exists());
-        assert!(!paths.profile_dir.join("Cache").exists());
-        // Second call is a no-op because destination now exists.
-        assert!(!paths.maybe_migrate_legacy_profile().unwrap());
-    }
 }

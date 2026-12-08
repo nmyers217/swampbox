@@ -229,6 +229,12 @@ impl MediaPlayer2Player {
     }
 }
 
+fn insert_meta<'a>(map: &mut HashMap<String, OwnedValue>, key: &str, val: impl Into<ZValue<'a>>) {
+    if let Ok(v) = OwnedValue::try_from(val.into()) {
+        map.insert(key.to_string(), v);
+    }
+}
+
 fn build_metadata(s: &MprisState) -> HashMap<String, OwnedValue> {
     let mut map = HashMap::new();
     if !s.has_track || s.video_id.is_empty() {
@@ -239,36 +245,28 @@ fn build_metadata(s: &MprisState) -> HashMap<String, OwnedValue> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    let track_path = format!("/org/mpris/MediaPlayer2/Swampbox/Track/{clean_id}");
-    if let Ok(path) = ObjectPath::try_from(track_path)
-        && let Ok(v) = OwnedValue::try_from(ZValue::from(path))
+    if let Ok(path) =
+        ObjectPath::try_from(format!("/org/mpris/MediaPlayer2/Swampbox/Track/{clean_id}"))
     {
-        map.insert("mpris:trackid".to_string(), v);
+        insert_meta(&mut map, "mpris:trackid", path);
     }
-    let len_us = (s.duration_secs.max(0.0) * 1_000_000.0) as i64;
-    if let Ok(v) = OwnedValue::try_from(ZValue::from(len_us)) {
-        map.insert("mpris:length".to_string(), v);
-    }
-    if let Ok(v) = OwnedValue::try_from(ZValue::from(s.title.as_str())) {
-        map.insert("xesam:title".to_string(), v);
-    }
-    let artists: Vec<String> = if s.artists.is_empty() {
+    insert_meta(
+        &mut map,
+        "mpris:length",
+        (s.duration_secs.max(0.0) * 1_000_000.0) as i64,
+    );
+    insert_meta(&mut map, "xesam:title", s.title.as_str());
+    let artists = if s.artists.is_empty() {
         vec!["YouTube Music".to_string()]
     } else {
         s.artists.clone()
     };
-    if let Ok(v) = OwnedValue::try_from(ZValue::from(artists)) {
-        map.insert("xesam:artist".to_string(), v);
+    insert_meta(&mut map, "xesam:artist", artists);
+    if !s.album.is_empty() {
+        insert_meta(&mut map, "xesam:album", s.album.as_str());
     }
-    if !s.album.is_empty()
-        && let Ok(v) = OwnedValue::try_from(ZValue::from(s.album.as_str()))
-    {
-        map.insert("xesam:album".to_string(), v);
-    }
-    if !s.art_url.is_empty()
-        && let Ok(v) = OwnedValue::try_from(ZValue::from(s.art_url.as_str()))
-    {
-        map.insert("mpris:artUrl".to_string(), v);
+    if !s.art_url.is_empty() {
+        insert_meta(&mut map, "mpris:artUrl", s.art_url.as_str());
     }
     map
 }
