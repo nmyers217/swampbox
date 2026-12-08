@@ -43,6 +43,9 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
 
     let (events_tx, _) = broadcast::channel::<BroadcastMsg>(256);
     let engine = EngineController::new(paths.clone(), tuning, hypr, art_cache, events_tx.clone());
+    if let Err(e) = engine.start(None, None).await {
+        warn!("initial native engine start failed: {e}");
+    }
     let watchdog = engine.spawn_watchdog();
 
     let shutdown = Arc::new(Notify::new());

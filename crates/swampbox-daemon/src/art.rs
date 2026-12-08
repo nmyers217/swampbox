@@ -92,9 +92,9 @@ impl ArtCache {
         &self.inner.base_url
     }
 
-    fn unwrap_proxy_url(&self, input: &str) -> String {
-        let prefix = format!("{}/art?u=", self.inner.base_url);
-        if let Some(encoded) = input.strip_prefix(&prefix)
+    fn unwrap_proxy_url(input: &str) -> String {
+        if let Some(rest) = input.strip_prefix("http://127.0.0.1:")
+            && let Some((_, encoded)) = rest.split_once("/art?u=")
             && let Ok(decoded) = percent_decode_str(encoded).decode_utf8()
         {
             return decoded.into_owned();
@@ -103,9 +103,11 @@ impl ArtCache {
     }
 
     /// Build a loopback proxy URL for an allowlisted remote HTTPS artwork URL.
+    /// Also re-proxies loopback `/art?u=` URLs from previous daemon runs (different ephemeral port).
     pub fn proxy_url(&self, remote: &str) -> Option<String> {
-        validate_art_url(remote).ok()?;
-        let encoded = utf8_percent_encode(remote, NON_ALPHANUMERIC).to_string();
+        let unwrapped = Self::unwrap_proxy_url(remote);
+        validate_art_url(&unwrapped).ok()?;
+        let encoded = utf8_percent_encode(&unwrapped, NON_ALPHANUMERIC).to_string();
         Some(format!("{}/art?u={encoded}", self.inner.base_url))
     }
 
@@ -137,7 +139,7 @@ impl ArtCache {
     /// Ensure an allowlisted artwork URL (or our own loopback proxy URL) is downloaded and cached
     /// on disk, returning its local file path.
     pub async fn fetch_to_disk(&self, raw_url: &str) -> Result<PathBuf> {
-        let candidate = self.unwrap_proxy_url(raw_url);
+        let candidate = Self::unwrap_proxy_url(raw_url);
         let parsed = validate_art_url(&candidate)?;
         let normalized = parsed.as_str();
         let key = cache_key(normalized);
