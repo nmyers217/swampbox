@@ -24,6 +24,15 @@ Item {
   readonly property bool hovered: area.containsMouse
   readonly property bool pressed: area.pressed
 
+  activeFocusOnTab: visible && enabled
+  Accessible.role: Accessible.Button
+  Accessible.name: label || tooltip || glyph
+  Accessible.checked: active
+
+  Keys.onReturnPressed: function(event) { root.clicked(); event.accepted = true }
+  Keys.onEnterPressed: function(event) { root.clicked(); event.accepted = true }
+  Keys.onSpacePressed: function(event) { root.clicked(); event.accepted = true }
+
   implicitWidth: Math.max(28, contentRow.implicitWidth + (label ? 16 : 12))
   implicitHeight: Math.max(28, Math.max(glyphSize, contentRow.implicitHeight) + 10)
 
@@ -34,9 +43,11 @@ Item {
       if (root.solid) return root.pressed ? Qt.darker(SwampTheme.Palette.accent, 1.15) : SwampTheme.Palette.accent
       if (root.fillColor.a > 0) return root.pressed ? Qt.darker(root.fillColor, 1.15) : root.fillColor
       if (root.pressed) return SwampTheme.Palette.fillPressed
-      if (root.hovered || root.active) return SwampTheme.Palette.fillHover
+      if (root.hovered || root.active || root.activeFocus) return SwampTheme.Palette.fillHover
       return "transparent"
     }
+    border.width: root.activeFocus ? 2 : 0
+    border.color: root.solid ? SwampTheme.Palette.text : SwampTheme.Palette.accent
     scale: root.pressed ? 0.95 : 1.0
     Behavior on scale { NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic } }
     Behavior on color { ColorAnimation { duration: Style.duration(110) } }

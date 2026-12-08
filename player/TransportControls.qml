@@ -30,6 +30,7 @@ Column {
       width: parent.width
       from: 0
       to: Math.max(1, root.duration)
+      stepSize: 5
       value: root.displayPos
       enabledInput: !!root.svc && root.svc.hasTrack && root.duration > 0
       onMoved: function(v) { root.scrubPreview = v }
@@ -174,6 +175,7 @@ Column {
       width: Math.max(60, parent.width - muteBtn.implicitWidth - likeRow.implicitWidth - 16)
       from: 0
       to: 100
+      stepSize: 5
       value: root.svc ? (root.svc.muted ? 0 : root.svc.volume) : 0
       onMoved: function(v) { if (root.svc) root.svc.setVolume(Math.round(v)) }
       onCommitted: function(v) { if (root.svc) root.svc.setVolume(Math.round(v)) }

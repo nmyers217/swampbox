@@ -57,16 +57,31 @@ Item {
 
     Repeater {
       model: parent.items
-      delegate: Item {
+      delegate: Rectangle {
+        id: toggleRow
         required property var modelData
         readonly property bool val: root.settingBool(modelData.key, modelData.def)
+        activeFocusOnTab: visible
         width: parent.width
         height: 32
+        radius: 8
+        color: toggleRow.activeFocus ? SwampTheme.Palette.fillHover : "transparent"
+        border.width: toggleRow.activeFocus ? 2 : 0
+        border.color: SwampTheme.Palette.accent
+
+        Accessible.role: Accessible.CheckBox
+        Accessible.name: modelData.label
+        Accessible.checked: val
+
+        Keys.onReturnPressed: function(event) { if (root.svc) root.svc.saveSetting(modelData.key, !val); event.accepted = true }
+        Keys.onEnterPressed: function(event) { if (root.svc) root.svc.saveSetting(modelData.key, !val); event.accepted = true }
+        Keys.onSpacePressed: function(event) { if (root.svc) root.svc.saveSetting(modelData.key, !val); event.accepted = true }
 
         UI.CrispText {
           anchors.left: parent.left
+          anchors.leftMargin: 4
           anchors.verticalCenter: parent.verticalCenter
-          width: parent.width - sw.implicitWidth - 10
+          width: parent.width - sw.implicitWidth - 14
           text: modelData.label
           role: "body"
         }
@@ -74,6 +89,7 @@ Item {
         Ui.ToggleSwitch {
           id: sw
           anchors.right: parent.right
+          anchors.rightMargin: 4
           anchors.verticalCenter: parent.verticalCenter
           checked: val
           onToggled: if (root.svc) root.svc.saveSetting(modelData.key, !val)
@@ -131,12 +147,23 @@ Item {
       Repeater {
         model: root.navSections
         delegate: Rectangle {
+          id: navItem
           required property var modelData
           readonly property bool selected: root.section === modelData.key
+          activeFocusOnTab: visible
           width: parent.width
           height: 36
           radius: 9
-          color: selected ? SwampTheme.Palette.selected : (navMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
+          color: selected ? SwampTheme.Palette.selected : ((navMouse.containsMouse || navItem.activeFocus) ? SwampTheme.Palette.fillHover : "transparent")
+          border.width: navItem.activeFocus ? 2 : 0
+          border.color: SwampTheme.Palette.accent
+
+          Accessible.role: Accessible.PageTab
+          Accessible.name: modelData.label
+
+          Keys.onReturnPressed: function(event) { root.section = modelData.key; settingsFlick.contentY = 0; event.accepted = true }
+          Keys.onEnterPressed: function(event) { root.section = modelData.key; settingsFlick.contentY = 0; event.accepted = true }
+          Keys.onSpacePressed: function(event) { root.section = modelData.key; settingsFlick.contentY = 0; event.accepted = true }
 
           Row {
             anchors.fill: parent
@@ -491,26 +518,19 @@ Item {
               anchors.margins: 8
               spacing: 3
 
-              UI.CrispText { text: "In-App Keyboard Shortcuts"; role: "caption"; font.weight: Font.Bold }
+              UI.CrispText { text: "Keyboard Navigation"; role: "caption"; font.weight: Font.Bold }
               UI.CrispText {
                 width: parent.width
                 wrapMode: Text.WordWrap
                 elide: Text.ElideNone
-                text: "Playback: Space Play/Pause · N/P or Shift+←/→ Next/Prev · ←/→ Seek ±5s · ↑/↓ or +/- Volume · M Mute · F Like · D Dislike · R Repeat · S Shuffle"
+                text: "Tab / Shift+Tab Move focus across all buttons, toggles, sliders, and drawers · Enter / Space Activate or toggle · Esc Close dialog, drawer, or popup"
                 role: "caption"
               }
               UI.CrispText {
                 width: parent.width
                 wrapMode: Text.WordWrap
                 elide: Text.ElideNone
-                text: "Mini-Player: Q Queue · E EQ (←/→ band, ↑/↓ dB, [/] preset, X toggle, 0 reset) · T Sleep · O Output · V Wheel/Flow · C Compact · / Search · 1–6 Panel"
-                role: "caption"
-              }
-              UI.CrispText {
-                width: parent.width
-                wrapMode: Text.WordWrap
-                elide: Text.ElideNone
-                text: "Library Panel: 1–6 / Tab Tabs · / Search · B Mini-Player · ↑↓←→/HJKL Navigate · Enter Play/Open · [/] Submenus · V Grid/List · A Queue · Shift+A Play Next · W Save · G Radio · Ctrl+↑/↓ Reorder · X/Del Remove"
+                text: "Arrow keys Navigate lists, shelves, grids, lyrics, and adjust focused sliders (or seek/volume in Mini-Player) · / or Ctrl+F Search · 1–6 Switch tabs · Backspace Go back"
                 role: "caption"
               }
             }

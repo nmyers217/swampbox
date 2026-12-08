@@ -19,6 +19,8 @@ Item {
   property bool loading: false
   property int cursor: -1
 
+  activeFocusOnTab: visible && (kind === "timed" || kind === "plain")
+
   readonly property int activeLine: (kind === "timed" && svc)
     ? Model.lyricIndex(lines, svc.livePosition * 1000)
     : -1

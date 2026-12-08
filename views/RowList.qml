@@ -30,6 +30,8 @@ Item {
   signal moveQueueItem(int fromIdx, int toIdx)
   signal removeQueueItem(int idx, bool automix)
 
+  activeFocusOnTab: visible && rows.length > 0
+
   readonly property int gridCols: Math.max(3, Math.floor((listView.width + 10) / 138))
 
   function currentRow() {
@@ -178,6 +180,7 @@ Item {
   component RowBtn: UI.HitButton {
     glyphSize: 13
     circular: true
+    activeFocusOnTab: false
   }
 
   ListView {

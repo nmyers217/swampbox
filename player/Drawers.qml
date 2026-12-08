@@ -22,140 +22,11 @@ Item {
   readonly property string eqPreset: svc ? String(svc.setting("eqPreset", "flat")) : "flat"
   readonly property real eqPreamp: svc ? (Number(svc.setting("eqPreamp", 0)) || 0) : 0
   readonly property var eqBands: svc ? Model.parseEqBands(svc.setting("eqBands", "[0,0,0,0,0,0,0,0,0,0]")) : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-  readonly property var eqPresetKeys: ["flat", "bass", "treble", "vocal", "loudness"]
-
-  // Keyboard cursors for each inline drawer
-  property int eqBandCursor: 0
-  property int sleepCursor: 0
-  property int outputCursor: 0
-  property int queueCursor: 0
 
   readonly property var upNextList: {
     if (!svc || !svc.queue || !Array.isArray(svc.queue.items)) return []
     const idx = typeof svc.queue.index === "number" ? svc.queue.index : -1
     return svc.queue.items.slice(idx + 1, idx + 7)
-  }
-
-  onActiveDrawerChanged: {
-    if (activeDrawer === "output") {
-      const sinks = svc ? svc.audioSinks : []
-      let idx = 0
-      for (let i = 0; i < sinks.length; i++) {
-        const isChosen = svc && (svc.selectedSink !== "" ? svc.selectedSink === sinks[i].name : sinks[i].isDefault)
-        if (isChosen) { idx = i; break }
-      }
-      outputCursor = idx
-    } else if (activeDrawer === "sleep") {
-      let idx = 0
-      for (let i = 0; i < Model.SLEEP_OPTIONS.length; i++) {
-        const opt = Model.SLEEP_OPTIONS[i]
-        const sel = !!svc && (
-          (opt.minutes === 0 && svc.sleepMinutes === 0 && !svc.sleepEndOfTrack) ||
-          (opt.minutes < 0 && svc.sleepEndOfTrack) ||
-          (opt.minutes > 0 && svc.sleepMinutes === opt.minutes)
-        )
-        if (sel) { idx = i; break }
-      }
-      sleepCursor = idx
-    } else if (activeDrawer === "queue") {
-      queueCursor = 0
-    }
-  }
-
-  // Handle keys targeted at the open drawer. Returns true if consumed.
-  function handleKey(event) {
-    if (!activeDrawer) return false
-    const k = event.key
-    if (activeDrawer === "eq") {
-      if (k === Qt.Key_Left || k === Qt.Key_H) {
-        eqBandCursor = (eqBandCursor + 9) % 10
-        return true
-      }
-      if (k === Qt.Key_Right || k === Qt.Key_L) {
-        eqBandCursor = (eqBandCursor + 1) % 10
-        return true
-      }
-      if (k === Qt.Key_Up || k === Qt.Key_K) {
-        updateBand(eqBandCursor, (eqBands[eqBandCursor] || 0) + 1)
-        return true
-      }
-      if (k === Qt.Key_Down || k === Qt.Key_J) {
-        updateBand(eqBandCursor, (eqBands[eqBandCursor] || 0) - 1)
-        return true
-      }
-      if (k === Qt.Key_0) {
-        updateBand(eqBandCursor, 0)
-        return true
-      }
-      if (k === Qt.Key_BracketLeft || k === Qt.Key_BracketRight) {
-        const cur = eqPresetKeys.indexOf(eqPreset)
-        const step = k === Qt.Key_BracketRight ? 1 : -1
-        const next = ((cur < 0 ? 0 : cur) + step + eqPresetKeys.length) % eqPresetKeys.length
-        if (svc) svc.applyEqPreset(eqPresetKeys[next])
-        return true
-      }
-      if (k === Qt.Key_X) {
-        if (svc) svc.saveSetting("eqEnabled", !eqEnabled)
-        return true
-      }
-      return false
-    }
-    if (activeDrawer === "sleep") {
-      const n = Model.SLEEP_OPTIONS.length
-      if (n === 0) return false
-      if (k === Qt.Key_Left || k === Qt.Key_H || k === Qt.Key_Up || k === Qt.Key_K) {
-        sleepCursor = (sleepCursor - 1 + n) % n
-        return true
-      }
-      if (k === Qt.Key_Right || k === Qt.Key_L || k === Qt.Key_Down || k === Qt.Key_J) {
-        sleepCursor = (sleepCursor + 1) % n
-        return true
-      }
-      if (k === Qt.Key_Return || k === Qt.Key_Enter) {
-        const opt = Model.SLEEP_OPTIONS[sleepCursor]
-        if (opt && svc) svc.setSleepTimer(opt.minutes)
-        return true
-      }
-      return false
-    }
-    if (activeDrawer === "output") {
-      const sinks = svc ? svc.audioSinks : []
-      if (sinks.length === 0) return false
-      if (k === Qt.Key_Up || k === Qt.Key_K) {
-        outputCursor = (outputCursor - 1 + sinks.length) % sinks.length
-        return true
-      }
-      if (k === Qt.Key_Down || k === Qt.Key_J) {
-        outputCursor = (outputCursor + 1) % sinks.length
-        return true
-      }
-      if (k === Qt.Key_Return || k === Qt.Key_Enter) {
-        const s = sinks[outputCursor]
-        if (s && svc) svc.moveAudioToSink(s.name)
-        return true
-      }
-      return false
-    }
-    if (activeDrawer === "queue") {
-      const items = upNextList
-      if (k === Qt.Key_Up || k === Qt.Key_K) {
-        if (items.length > 0) queueCursor = Math.max(0, queueCursor - 1)
-        return true
-      }
-      if (k === Qt.Key_Down || k === Qt.Key_J) {
-        if (items.length > 0) queueCursor = Math.min(items.length - 1, queueCursor + 1)
-        return true
-      }
-      if (k === Qt.Key_Return || k === Qt.Key_Enter) {
-        const it = items[queueCursor]
-        if (it && svc && typeof it.queueIndex === "number") {
-          svc.queueJump(it.queueIndex, false)
-        }
-        return true
-      }
-      return false
-    }
-    return false
   }
 
   function updateBand(idx, val) {
@@ -209,8 +80,12 @@ Item {
 
           Ui.ToggleSwitch {
             id: eqSwitch
+            activeFocusOnTab: root.activeDrawer === "eq"
             checked: root.eqEnabled
             onToggled: if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled)
+            Keys.onReturnPressed: function(event) { if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled); event.accepted = true }
+            Keys.onEnterPressed: function(event) { if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled); event.accepted = true }
+            Keys.onSpacePressed: function(event) { if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled); event.accepted = true }
           }
         }
 
@@ -245,14 +120,22 @@ Item {
               width: (parent.width - 18) / 10
               height: parent.height
               readonly property real gain: root.eqBands[index] || 0
-              readonly property bool focused: root.activeDrawer === "eq" && root.eqBandCursor === index
+              activeFocusOnTab: root.activeDrawer === "eq"
+
+              Keys.onUpPressed: function(event) { root.updateBand(index, gain + 1); event.accepted = true }
+              Keys.onDownPressed: function(event) { root.updateBand(index, gain - 1); event.accepted = true }
+              Keys.onRightPressed: function(event) { root.updateBand(index, gain + 1); event.accepted = true }
+              Keys.onLeftPressed: function(event) { root.updateBand(index, gain - 1); event.accepted = true }
+              Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_0) { root.updateBand(index, 0); event.accepted = true }
+              }
 
               Rectangle {
-                visible: bandSlot.focused
+                visible: bandSlot.activeFocus
                 anchors.fill: parent
                 radius: 6
                 color: SwampTheme.Palette.selected
-                border.width: 1
+                border.width: 2
                 border.color: SwampTheme.Palette.accent
               }
 
@@ -300,7 +183,7 @@ Item {
                     const r = 1 - Math.max(0, Math.min(1, py / height))
                     root.updateBand(bandSlot.index, (r * 24) - 12)
                   }
-                  onPressed: function(m) { root.eqBandCursor = bandSlot.index; setFromY(m.y) }
+                  onPressed: function(m) { setFromY(m.y) }
                   onPositionChanged: function(m) { if (pressed) setFromY(m.y) }
                 }
               }
@@ -332,6 +215,7 @@ Item {
             width: Math.max(60, parent.width - 150)
             from: -12
             to: 12
+            stepSize: 1
             value: root.eqPreamp
             onCommitted: function(v) {
               if (root.svc) root.svc.saveSetting("eqPreamp", Math.round(v))
@@ -388,21 +272,16 @@ Item {
           Repeater {
             model: Model.SLEEP_OPTIONS
             delegate: UI.HitButton {
-              required property int index
               required property var modelData
               readonly property bool selected: !!root.svc && (
                 (modelData.minutes === 0 && root.svc.sleepMinutes === 0 && !root.svc.sleepEndOfTrack) ||
                 (modelData.minutes < 0 && root.svc.sleepEndOfTrack) ||
                 (modelData.minutes > 0 && root.svc.sleepMinutes === modelData.minutes)
               )
-              readonly property bool focused: root.activeDrawer === "sleep" && root.sleepCursor === index
               label: modelData.label
-              active: selected || focused
+              active: selected
               solid: selected
-              onClicked: {
-                root.sleepCursor = index
-                if (root.svc) root.svc.setSleepTimer(modelData.minutes)
-              }
+              onClicked: if (root.svc) root.svc.setSleepTimer(modelData.minutes)
             }
           }
         }
@@ -423,20 +302,23 @@ Item {
         Repeater {
           model: root.svc ? root.svc.audioSinks : []
           delegate: Rectangle {
-            required property int index
+            id: sinkItem
             required property var modelData
             readonly property bool isChosen: !!root.svc && (
               root.svc.selectedSink !== ""
                 ? root.svc.selectedSink === modelData.name
                 : modelData.isDefault
             )
-            readonly property bool focused: root.activeDrawer === "output" && root.outputCursor === index
+            activeFocusOnTab: root.activeDrawer === "output"
             width: parent.width
             height: 32
             radius: 8
-            color: (focused || isChosen) ? SwampTheme.Palette.selected : (sinkMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
-            border.width: focused ? 1 : 0
+            color: (sinkItem.activeFocus || isChosen) ? SwampTheme.Palette.selected : (sinkMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
+            border.width: sinkItem.activeFocus ? 2 : 0
             border.color: SwampTheme.Palette.accent
+            Keys.onReturnPressed: function(event) { if (root.svc) root.svc.moveAudioToSink(modelData.name); event.accepted = true }
+            Keys.onEnterPressed: function(event) { if (root.svc) root.svc.moveAudioToSink(modelData.name); event.accepted = true }
+            Keys.onSpacePressed: function(event) { if (root.svc) root.svc.moveAudioToSink(modelData.name); event.accepted = true }
 
             Row {
               anchors.fill: parent
@@ -465,10 +347,7 @@ Item {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                root.outputCursor = index
-                if (root.svc) root.svc.moveAudioToSink(modelData.name)
-              }
+              onClicked: if (root.svc) root.svc.moveAudioToSink(modelData.name)
             }
           }
         }
@@ -507,15 +386,27 @@ Item {
         Repeater {
           model: root.upNextList
           delegate: Rectangle {
-            required property int index
+            id: qItem
             required property var modelData
-            readonly property bool focused: root.activeDrawer === "queue" && root.queueCursor === index
+            activeFocusOnTab: root.activeDrawer === "queue"
             width: parent.width
             height: 40
             radius: 8
-            color: focused ? SwampTheme.Palette.selected : (qMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
-            border.width: focused ? 1 : 0
+            color: qItem.activeFocus ? SwampTheme.Palette.selected : (qMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
+            border.width: qItem.activeFocus ? 2 : 0
             border.color: SwampTheme.Palette.accent
+            Keys.onReturnPressed: function(event) {
+              if (root.svc && typeof modelData.queueIndex === "number") root.svc.queueJump(modelData.queueIndex, false)
+              event.accepted = true
+            }
+            Keys.onEnterPressed: function(event) {
+              if (root.svc && typeof modelData.queueIndex === "number") root.svc.queueJump(modelData.queueIndex, false)
+              event.accepted = true
+            }
+            Keys.onSpacePressed: function(event) {
+              if (root.svc && typeof modelData.queueIndex === "number") root.svc.queueJump(modelData.queueIndex, false)
+              event.accepted = true
+            }
 
             Row {
               anchors.fill: parent

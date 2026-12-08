@@ -148,6 +148,7 @@ Item {
 
         TextInput {
           id: searchInput
+          activeFocusOnTab: true
           anchors.verticalCenter: parent.verticalCenter
           width: Math.max(80, parent.width - 56)
           color: SwampTheme.Palette.text
