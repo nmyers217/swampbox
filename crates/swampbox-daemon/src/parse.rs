@@ -205,27 +205,24 @@ pub fn sized_image(raw_url: &str, px: u32) -> String {
 }
 
 pub fn best_thumb(thumbs: &[Value], px: u32) -> String {
-    let mut list: Vec<(&str, u32)> = thumbs
-        .iter()
-        .filter_map(|t| {
-            let url = s(t, "url");
-            (!url.is_empty()).then(|| {
-                (
-                    url,
-                    t.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
-                )
-            })
-        })
-        .collect();
-    if list.is_empty() {
-        return String::new();
+    let mut best_ge: Option<(&str, u32)> = None;
+    let mut largest: Option<(&str, u32)> = None;
+    for t in thumbs {
+        let url = s(t, "url");
+        if url.is_empty() {
+            continue;
+        }
+        let w = t.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+        if w >= px && best_ge.is_none_or(|(_, bw)| w < bw) {
+            best_ge = Some((url, w));
+        }
+        if largest.is_none_or(|(_, lw)| w >= lw) {
+            largest = Some((url, w));
+        }
     }
-    list.sort_by_key(|(_, w)| *w);
-    let chosen = list
-        .iter()
-        .find(|(_, w)| *w >= px)
-        .or_else(|| list.last())
-        .map_or("", |(u, _)| *u);
+    let Some((chosen, _)) = best_ge.or(largest) else {
+        return String::new();
+    };
     sized_image(chosen, px)
 }
 
@@ -246,21 +243,23 @@ fn thumbs_of(holder: Option<&Value>) -> &[Value] {
 }
 
 pub fn parse_seconds(raw: &str) -> u64 {
-    let parts: Vec<&str> = raw.trim().split(':').collect();
-    if !(2..=3).contains(&parts.len()) {
-        return 0;
-    }
+    let mut count = 0usize;
     let mut acc = 0u64;
-    for (idx, p) in parts.iter().enumerate() {
-        if p.is_empty() || (idx > 0 && p.len() != 2) || !p.bytes().all(|b| b.is_ascii_digit()) {
+    for p in raw.trim().split(':') {
+        if count >= 3
+            || p.is_empty()
+            || (count > 0 && p.len() != 2)
+            || !p.bytes().all(|b| b.is_ascii_digit())
+        {
             return 0;
         }
         let Ok(v) = p.parse::<u64>() else {
             return 0;
         };
         acc = acc * 60 + v;
+        count += 1;
     }
-    acc
+    if count >= 2 { acc } else { 0 }
 }
 
 fn segments(run_list: &[Value]) -> Vec<Vec<&Value>> {
@@ -1269,7 +1268,7 @@ pub fn parse_playlist_edit_result(res: &Value) -> &'static str {
     if status == "STATUS_SUCCEEDED" {
         return "added";
     }
-    if !collect(res, "notificationActionRenderer").is_empty() || status == "STATUS_FAILED" {
+    if first(res, "notificationActionRenderer").is_some() || status == "STATUS_FAILED" {
         return "duplicate";
     }
     "failed"

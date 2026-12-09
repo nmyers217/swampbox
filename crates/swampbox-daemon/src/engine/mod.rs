@@ -276,9 +276,10 @@ impl EngineController {
         self.set_engine_status(EngineStatus::Starting, "").await;
 
         let (player, mut player_rx) = AudioPlayer::spawn(self.http.clone())?;
-        let initial_vol = self.playback.read().await.volume;
-        let initial_muted = self.playback.read().await.muted;
-        let initial_eq = self.playback.read().await.eq.clone();
+        let (initial_vol, initial_muted, initial_eq) = {
+            let pb = self.playback.read().await;
+            (pb.volume, pb.muted, pb.eq.clone())
+        };
         let (initial_normalize, initial_crossfade, initial_trim) = {
             let cfg = self.start_cfg.read().await;
             (
@@ -491,13 +492,11 @@ impl EngineController {
         Ok(())
     }
 
-    pub async fn list_accounts(&self) -> Result<Vec<AccountChannel>> {
-        if !self.auth.is_signed_in().await {
-            return Ok(Vec::new());
-        }
-        let data = self.innertube.get_account_switcher(10).await?;
-        let mut list = parse::parse_account_channels(&data);
-        let active_page = self.auth.page_id().await.unwrap_or_default();
+    async fn store_and_emit_channels(
+        &self,
+        mut list: Vec<AccountChannel>,
+        active_page: &str,
+    ) -> Vec<AccountChannel> {
         for ch in &mut list {
             ch.selected = ch.page_id == active_page;
             if !ch.avatar.is_empty()
@@ -508,12 +507,12 @@ impl EngineController {
         }
         *self.channels.write().await = list.clone();
         self.emit("channels", serde_json::to_value(&list).unwrap_or(json!([])));
-        Ok(list)
+        list
     }
 
-    pub async fn select_account(&self, page_id: Option<String>) -> Result<AccountSnapshot> {
-        self.auth.set_page_id(page_id).await?;
+    async fn reset_session_playback(&self) {
         self.streams.clear_cache().await;
+        self.clear_playback_state();
         let _ = self.send_player(PlayerCmd::Stop).await;
         {
             let mut pb = self.playback.write().await;
@@ -525,7 +524,21 @@ impl EngineController {
             pb.like_cache.clear();
         }
         self.queue.write().await.clear();
-        self.clear_playback_state();
+    }
+
+    pub async fn list_accounts(&self) -> Result<Vec<AccountChannel>> {
+        if !self.auth.is_signed_in().await {
+            return Ok(Vec::new());
+        }
+        let data = self.innertube.get_account_switcher(10).await?;
+        let list = parse::parse_account_channels(&data);
+        let active_page = self.auth.page_id().await.unwrap_or_default();
+        Ok(self.store_and_emit_channels(list, &active_page).await)
+    }
+
+    pub async fn select_account(&self, page_id: Option<String>) -> Result<AccountSnapshot> {
+        self.auth.set_page_id(page_id).await?;
+        self.reset_session_playback().await;
         self.refresh_account_from_store(false).await;
         self.broadcast_queue().await;
         self.broadcast_player().await;
@@ -534,19 +547,7 @@ impl EngineController {
 
     pub async fn signout(&self) -> Result<()> {
         self.auth.clear().await?;
-        self.streams.clear_cache().await;
-        self.clear_playback_state();
-        let _ = self.send_player(PlayerCmd::Stop).await;
-        {
-            let mut pb = self.playback.write().await;
-            pb.track_loaded = false;
-            pb.playing = false;
-            pb.buffering = false;
-            pb.position = 0.0;
-            pb.duration = 0.0;
-            pb.like_cache.clear();
-        }
-        self.queue.write().await.clear();
+        self.reset_session_playback().await;
         *self.account_snap.write().await = AccountSnapshot::default();
         *self.channels.write().await = Vec::new();
         self.emit(
@@ -577,7 +578,7 @@ impl EngineController {
         // never when the user explicitly selected their primary account (`page_id = ""`).
         let mut page_id = self.auth.page_id().await.unwrap_or_default();
         if let Ok(switcher) = self.innertube.get_account_switcher(10).await {
-            let mut list = parse::parse_account_channels(&switcher);
+            let list = parse::parse_account_channels(&switcher);
             if adopt_default
                 && page_id.is_empty()
                 && let Some(sel) = list.iter().find(|c| c.selected && !c.page_id.is_empty())
@@ -585,16 +586,7 @@ impl EngineController {
                 page_id = sel.page_id.clone();
                 let _ = self.auth.set_page_id(Some(page_id.clone())).await;
             }
-            for ch in &mut list {
-                ch.selected = ch.page_id == page_id;
-                if !ch.avatar.is_empty()
-                    && let Some(proxied) = self.art.proxy_url(&ch.avatar)
-                {
-                    ch.avatar = proxied;
-                }
-            }
-            *self.channels.write().await = list.clone();
-            self.emit("channels", serde_json::to_value(&list).unwrap_or(json!([])));
+            self.store_and_emit_channels(list, &page_id).await;
         }
 
         let mut snap = AccountSnapshot {
@@ -747,44 +739,34 @@ impl EngineController {
         Ok(out)
     }
 
+    async fn resume_or_unpause(&self) -> Result<()> {
+        let (loaded, ended, saved_pos) = {
+            let pb = self.playback.read().await;
+            (pb.track_loaded, pb.ended, pb.position)
+        };
+        if !loaded || ended {
+            let cur = self.queue.read().await.index;
+            if cur >= 0 {
+                let start_at = if ended { 0.0 } else { saved_pos };
+                return self.play_index_at(cur as usize, start_at).await;
+            }
+        }
+        self.send_player(PlayerCmd::SetPaused(false)).await
+    }
+
     async fn handle_transport(&self, action: TransportAction) -> Result<()> {
         match action {
-            TransportAction::Play => {
-                let (loaded, ended, saved_pos) = {
-                    let pb = self.playback.read().await;
-                    (pb.track_loaded, pb.ended, pb.position)
-                };
-                if !loaded || ended {
-                    let cur = self.queue.read().await.index;
-                    if cur >= 0 {
-                        let start_at = if ended { 0.0 } else { saved_pos };
-                        self.play_index_at(cur as usize, start_at).await?;
-                        return Ok(());
-                    }
-                }
-                self.send_player(PlayerCmd::SetPaused(false)).await?;
-            }
+            TransportAction::Play => self.resume_or_unpause().await?,
             TransportAction::Pause => {
                 self.send_player(PlayerCmd::SetPaused(true)).await?;
                 self.save_playback_state().await;
             }
             TransportAction::Toggle => {
-                let (currently_playing, loaded, ended, saved_pos) = {
-                    let pb = self.playback.read().await;
-                    (pb.playing, pb.track_loaded, pb.ended, pb.position)
-                };
-                if !currently_playing && (!loaded || ended) {
-                    let cur = self.queue.read().await.index;
-                    if cur >= 0 {
-                        let start_at = if ended { 0.0 } else { saved_pos };
-                        self.play_index_at(cur as usize, start_at).await?;
-                        return Ok(());
-                    }
-                }
-                self.send_player(PlayerCmd::SetPaused(currently_playing))
-                    .await?;
-                if currently_playing {
+                if self.playback.read().await.playing {
+                    self.send_player(PlayerCmd::SetPaused(true)).await?;
                     self.save_playback_state().await;
+                } else {
+                    self.resume_or_unpause().await?;
                 }
             }
             TransportAction::Next => {
@@ -810,9 +792,7 @@ impl EngineController {
         q.shuffle_tail(now_ms());
         drop(q);
         self.playback.write().await.shuffled = true;
-        self.invalidate_prefetch().await;
-        self.broadcast_queue().await;
-        self.broadcast_player().await;
+        self.broadcast_queue_changed().await;
         Ok(())
     }
 
@@ -1031,8 +1011,11 @@ impl EngineController {
                 });
             }
         } else if delta > 0 {
-            self.playback.write().await.ended = true;
-            self.playback.write().await.playing = false;
+            {
+                let mut pb = self.playback.write().await;
+                pb.ended = true;
+                pb.playing = false;
+            }
             self.broadcast_player().await;
         }
         Ok(())
@@ -1041,6 +1024,22 @@ impl EngineController {
     async fn invalidate_prefetch(&self) {
         self.playback.write().await.prefetched_next = None;
         let _ = self.send_player(PlayerCmd::ClearPrefetch).await;
+    }
+
+    async fn broadcast_queue_changed(&self) {
+        self.invalidate_prefetch().await;
+        self.broadcast_queue().await;
+        self.broadcast_player().await;
+    }
+
+    async fn mark_playback_stopped(&self) {
+        {
+            let mut pb = self.playback.write().await;
+            pb.track_loaded = false;
+            pb.playing = false;
+            pb.buffering = false;
+        }
+        self.broadcast_player().await;
     }
 
     async fn maybe_prefetch_next(&self, position: f64, duration: f64) {
@@ -1237,24 +1236,14 @@ impl EngineController {
                         );
                         if let Err(e) = self.play_index_at(idx, position).await {
                             warn!("stream auto-heal failed for {vid}: {e}");
-                            let mut pb = self.playback.write().await;
-                            pb.track_loaded = false;
-                            pb.playing = false;
-                            pb.buffering = false;
-                            drop(pb);
-                            self.broadcast_player().await;
+                            self.mark_playback_stopped().await;
                         }
                         return;
                     }
                     warn!("skipping stream auto-heal for {vid} (cooldown active)");
                 }
 
-                let mut pb = self.playback.write().await;
-                pb.track_loaded = false;
-                pb.playing = false;
-                pb.buffering = false;
-                drop(pb);
-                self.broadcast_player().await;
+                self.mark_playback_stopped().await;
             }
             PlayerEvent::Error(msg) => {
                 warn!("audio playback error: {msg}");
@@ -1262,12 +1251,7 @@ impl EngineController {
                 if let Some(vid) = self.current_video_id().await {
                     self.streams.invalidate(&vid).await;
                 }
-                let mut pb = self.playback.write().await;
-                pb.track_loaded = false;
-                pb.playing = false;
-                pb.buffering = false;
-                drop(pb);
-                self.broadcast_player().await;
+                self.mark_playback_stopped().await;
             }
         }
     }
@@ -1326,9 +1310,7 @@ impl EngineController {
         self.cache_track_likes(&entries).await;
         let added = self.queue.write().await.add(entries, args.mode);
         if added > 0 {
-            self.invalidate_prefetch().await;
-            self.broadcast_queue().await;
-            self.broadcast_player().await;
+            self.broadcast_queue_changed().await;
         }
         Ok(json!({ "added": added }))
     }
@@ -1336,18 +1318,14 @@ impl EngineController {
     async fn handle_queue_move(&self, from: usize, to: usize) -> Result<Value> {
         let moved = self.queue.write().await.move_item(from, to)?;
         if moved {
-            self.invalidate_prefetch().await;
-            self.broadcast_queue().await;
-            self.broadcast_player().await;
+            self.broadcast_queue_changed().await;
         }
         Ok(json!({ "moved": moved }))
     }
 
     async fn handle_queue_remove(&self, index: usize) -> Result<Value> {
         self.queue.write().await.remove(index)?;
-        self.invalidate_prefetch().await;
-        self.broadcast_queue().await;
-        self.broadcast_player().await;
+        self.broadcast_queue_changed().await;
         Ok(json!({ "removed": true }))
     }
 

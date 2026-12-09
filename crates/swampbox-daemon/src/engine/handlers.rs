@@ -342,57 +342,31 @@ impl EngineController {
             if tracks.is_empty() {
                 if collection_id == "liked" || kind == "liked" {
                     let lib = self.handle_library(LibrarySection::Songs).await?;
-                    if let Some(arr) = lib.get("tracks").and_then(Value::as_array) {
-                        for item in arr {
-                            if let Some(t) = Track::from_value(item.clone()) {
-                                tracks.push(t);
-                            }
-                        }
-                    }
-                    if title.is_empty() {
-                        title = "Liked Songs".to_string();
-                    }
-                    if playlist_id.is_empty() {
-                        playlist_id = "LM".to_string();
-                    }
+                    extend_tracks_from(&mut tracks, &lib);
+                    fill_if_empty(&mut title, Some("Liked Songs"));
+                    fill_if_empty(&mut playlist_id, Some("LM"));
                     kind = "liked".to_string();
                 } else {
                     let first = self.handle_browse(&collection_id, None).await?;
-                    if title.is_empty()
-                        && let Some(t) = first.get("title").and_then(Value::as_str)
-                    {
-                        title = t.to_string();
-                    }
-                    if subtitle.is_empty()
-                        && let Some(s) = first
+                    fill_if_empty(&mut title, first.get("title").and_then(Value::as_str));
+                    fill_if_empty(
+                        &mut subtitle,
+                        first
                             .get("author")
                             .or_else(|| first.get("subtitle"))
-                            .and_then(Value::as_str)
-                    {
-                        subtitle = s.to_string();
-                    }
-                    if thumb.is_empty()
-                        && let Some(u) = first.get("thumb").and_then(Value::as_str)
-                    {
-                        thumb = u.to_string();
-                    }
-                    if playlist_id.is_empty()
-                        && let Some(pid) = first.get("playlistId").and_then(Value::as_str)
-                    {
-                        playlist_id = pid.to_string();
-                    }
+                            .and_then(Value::as_str),
+                    );
+                    fill_if_empty(&mut thumb, first.get("thumb").and_then(Value::as_str));
+                    fill_if_empty(
+                        &mut playlist_id,
+                        first.get("playlistId").and_then(Value::as_str),
+                    );
                     if let Some(k) = first.get("kind").and_then(Value::as_str)
                         && !k.is_empty()
                     {
                         kind = k.to_string();
                     }
-                    if let Some(arr) = first.get("tracks").and_then(Value::as_array) {
-                        for item in arr {
-                            if let Some(t) = Track::from_value(item.clone()) {
-                                tracks.push(t);
-                            }
-                        }
-                    }
+                    extend_tracks_from(&mut tracks, &first);
                     let mut cont = first
                         .get("continuation")
                         .and_then(Value::as_str)
@@ -407,13 +381,7 @@ impl EngineController {
                             break;
                         };
                         let before = tracks.len();
-                        if let Some(arr) = more.get("tracks").and_then(Value::as_array) {
-                            for item in arr {
-                                if let Some(t) = Track::from_value(item.clone()) {
-                                    tracks.push(t);
-                                }
-                            }
-                        }
+                        extend_tracks_from(&mut tracks, &more);
                         if tracks.len() == before {
                             break;
                         }
@@ -527,6 +495,21 @@ impl EngineController {
         self.playback.write().await.shuffled = args.shuffle;
         self.play_index(start_idx).await?;
         Ok(self.build_player_json().await)
+    }
+}
+
+fn fill_if_empty(dst: &mut String, val: Option<&str>) {
+    if dst.is_empty()
+        && let Some(v) = val
+        && !v.is_empty()
+    {
+        *dst = v.to_string();
+    }
+}
+
+fn extend_tracks_from(out: &mut Vec<Track>, val: &Value) {
+    if let Some(arr) = val.get("tracks").and_then(Value::as_array) {
+        out.extend(arr.iter().cloned().filter_map(Track::from_value));
     }
 }
 

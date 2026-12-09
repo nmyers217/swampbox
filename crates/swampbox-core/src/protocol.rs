@@ -216,9 +216,10 @@ type JsonObj = Map<String, Value>;
 
 impl Command {
     pub fn parse(op: &str, raw_args: &Value) -> Result<Self> {
+        let empty = Map::new();
         let obj = match raw_args {
-            Value::Null => Map::new(),
-            Value::Object(map) => map.clone(),
+            Value::Null => &empty,
+            Value::Object(map) => map,
             _ => return Err(SwampboxError::bad_args("args must be an object")),
         };
 
@@ -232,20 +233,20 @@ impl Command {
             "signin.cancel" => Ok(Self::SigninCancel),
             "account.list" => Ok(Self::AccountList),
             "account.select" => Ok(Self::AccountSelect {
-                page_id: opt_str(&obj, "pageId", 128)?,
+                page_id: opt_str(obj, "pageId", 128)?,
             }),
             "signout" => Ok(Self::Signout),
             "art" => Ok(Self::Art {
-                url: req_str(&obj, "url", 2048)?,
+                url: req_str(obj, "url", 2048)?,
             }),
             "cache.clear" => Ok(Self::CacheClear),
             "profile.erase" => Ok(Self::ProfileErase),
             "start.set" => Ok(Self::StartSet {
-                config: serde_json::from_value(Value::Object(obj))
+                config: StartConfig::deserialize(Value::Object(obj.clone()))
                     .map_err(|e| SwampboxError::bad_args(format!("start.set: {e}")))?,
             }),
             "audio.move" => {
-                let sink = req_str(&obj, "sink", 256)?;
+                let sink = req_str(obj, "sink", 256)?;
                 if !sink
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
@@ -255,17 +256,17 @@ impl Command {
                 Ok(Self::AudioMove { sink })
             }
             "visualizer.subscribe" => Ok(Self::VisualizerSubscribe {
-                enabled: opt_bool(&obj, "enabled")?.unwrap_or(true),
+                enabled: opt_bool(obj, "enabled")?.unwrap_or(true),
             }),
             "state" => Ok(Self::State),
             "transport" => Ok(Self::Transport {
-                action: parse_enum(&obj, "action")?,
+                action: parse_enum(obj, "action")?,
             }),
             "seek" => Ok(Self::Seek {
-                seconds: req_f64(&obj, "seconds", 0.0, 86_400.0)?,
+                seconds: req_f64(obj, "seconds", 0.0, 86_400.0)?,
             }),
             "volume" => Ok(Self::Volume {
-                level: req_usize(&obj, "level", 100)? as u8,
+                level: req_usize(obj, "level", 100)? as u8,
             }),
             "mute" => Ok(Self::Mute {
                 muted: obj
@@ -274,12 +275,12 @@ impl Command {
                     .ok_or_else(|| SwampboxError::bad_args("muted"))?,
             }),
             "repeat" => Ok(Self::Repeat {
-                mode: parse_enum(&obj, "mode")?,
+                mode: parse_enum(obj, "mode")?,
             }),
             "shuffle" => Ok(Self::Shuffle),
             "play" | "radio" => {
-                let video_id = opt_id(&obj, "videoId", validate_video_id)?;
-                let playlist_id = opt_id(&obj, "playlistId", validate_list_id)?;
+                let video_id = opt_id(obj, "videoId", validate_video_id)?;
+                let playlist_id = opt_id(obj, "playlistId", validate_list_id)?;
                 if video_id.is_none() && playlist_id.is_none() {
                     return Err(SwampboxError::bad_args(format!(
                         "{op} requires videoId or playlistId"
@@ -289,21 +290,21 @@ impl Command {
                     args: PlayArgs {
                         video_id,
                         playlist_id,
-                        params: opt_str(&obj, "params", 200)?,
-                        shuffle: opt_bool(&obj, "shuffle")?.unwrap_or(false),
+                        params: opt_str(obj, "params", 200)?,
+                        shuffle: opt_bool(obj, "shuffle")?.unwrap_or(false),
                     },
                     is_radio: op == "radio",
                 })
             }
             "search" => {
-                let continuation = opt_str(&obj, "continuation", 1024)?;
+                let continuation = opt_str(obj, "continuation", 1024)?;
                 let q = if continuation.is_some() {
-                    opt_str(&obj, "q", 200)?.unwrap_or_default()
+                    opt_str(obj, "q", 200)?.unwrap_or_default()
                 } else {
-                    req_str(&obj, "q", 200)?
+                    req_str(obj, "q", 200)?
                 };
                 let filter = match obj.get("filter") {
-                    Some(v) if !v.is_null() && v != "" => Some(parse_enum(&obj, "filter")?),
+                    Some(v) if !v.is_null() && v != "" => Some(parse_enum(obj, "filter")?),
                     _ => None,
                 };
                 Ok(Self::Search {
@@ -313,27 +314,27 @@ impl Command {
                 })
             }
             "suggest" => Ok(Self::Suggest {
-                q: req_str(&obj, "q", 200)?,
+                q: req_str(obj, "q", 200)?,
             }),
             "browse" => Ok(Self::Browse {
-                id: req_id(&obj, "id", validate_browse_id)?,
-                continuation: opt_str(&obj, "continuation", 1024)?,
+                id: req_id(obj, "id", validate_browse_id)?,
+                continuation: opt_str(obj, "continuation", 1024)?,
             }),
             "home" => Ok(Self::Home),
             "library" => Ok(Self::Library {
-                section: parse_enum(&obj, "section")?,
+                section: parse_enum(obj, "section")?,
             }),
             "queue" => Ok(Self::Queue),
             "queue.add" => {
-                let video_id = opt_id(&obj, "videoId", validate_video_id)?;
-                let playlist_id = opt_id(&obj, "playlistId", validate_list_id)?;
+                let video_id = opt_id(obj, "videoId", validate_video_id)?;
+                let playlist_id = opt_id(obj, "playlistId", validate_list_id)?;
                 if video_id.is_none() && playlist_id.is_none() {
                     return Err(SwampboxError::bad_args(
                         "queue.add requires videoId or playlistId",
                     ));
                 }
                 let mode = if obj.contains_key("mode") {
-                    parse_enum(&obj, "mode")?
+                    parse_enum(obj, "mode")?
                 } else {
                     QueueAddMode::End
                 };
@@ -344,25 +345,25 @@ impl Command {
                 }))
             }
             "queue.move" => Ok(Self::QueueMove {
-                from: req_usize(&obj, "from", 10_000)?,
-                to: req_usize(&obj, "to", 10_000)?,
+                from: req_usize(obj, "from", 10_000)?,
+                to: req_usize(obj, "to", 10_000)?,
             }),
             "queue.remove" => Ok(Self::QueueRemove {
-                index: req_usize(&obj, "index", 10_000)?,
+                index: req_usize(obj, "index", 10_000)?,
             }),
             "queue.jump" => Ok(Self::QueueJump {
-                index: req_usize(&obj, "index", 10_000)?,
+                index: req_usize(obj, "index", 10_000)?,
             }),
             "queue.more" => Ok(Self::QueueMore),
             "like" => Ok(Self::Like {
-                video_id: req_id(&obj, "videoId", validate_video_id)?,
-                status: parse_enum(&obj, "status")?,
+                video_id: req_id(obj, "videoId", validate_video_id)?,
+                status: parse_enum(obj, "status")?,
             }),
             "lyrics" => Ok(Self::Lyrics {
-                video_id: req_id(&obj, "videoId", validate_video_id)?,
+                video_id: req_id(obj, "videoId", validate_video_id)?,
             }),
             "playlist.create" => {
-                let title = req_str(&obj, "title", 150)?;
+                let title = req_str(obj, "title", 150)?;
                 let mut video_ids = Vec::new();
                 if let Some(arr) = obj.get("videoIds").and_then(Value::as_array) {
                     if arr.len() > 50 {
@@ -379,22 +380,22 @@ impl Command {
                 Ok(Self::PlaylistCreate { title, video_ids })
             }
             "playlist.options" => Ok(Self::PlaylistOptions {
-                video_id: req_id(&obj, "videoId", validate_video_id)?,
+                video_id: req_id(obj, "videoId", validate_video_id)?,
             }),
             "playlist.add" => Ok(Self::PlaylistAdd {
-                playlist_id: req_id(&obj, "playlistId", validate_list_id)?,
-                video_id: req_id(&obj, "videoId", validate_video_id)?,
-                force: opt_bool(&obj, "force")?.unwrap_or(false),
+                playlist_id: req_id(obj, "playlistId", validate_list_id)?,
+                video_id: req_id(obj, "videoId", validate_video_id)?,
+                force: opt_bool(obj, "force")?.unwrap_or(false),
             }),
             "eq.set" => Ok(Self::EqSet {
-                eq: parse_eq_config(&obj)?,
+                eq: parse_eq_config(obj)?,
             }),
             "account.info" => Ok(Self::AccountInfo),
             "offline.status" => Ok(Self::OfflineStatus),
-            "offline.pin" => parse_offline_pin(&obj),
+            "offline.pin" => parse_offline_pin(obj),
             "offline.unpin" => {
-                let video_id = opt_id(&obj, "videoId", validate_video_id)?;
-                let collection_id = opt_id(&obj, "collectionId", validate_browse_id)?;
+                let video_id = opt_id(obj, "videoId", validate_video_id)?;
+                let collection_id = opt_id(obj, "collectionId", validate_browse_id)?;
                 if video_id.is_none() && collection_id.is_none() {
                     return Err(SwampboxError::bad_args(
                         "offline.unpin requires videoId or collectionId",
@@ -406,9 +407,9 @@ impl Command {
                 }))
             }
             "offline.play" => Ok(Self::OfflinePlay(OfflinePlayArgs {
-                collection_id: opt_id(&obj, "collectionId", validate_browse_id)?,
-                video_id: opt_id(&obj, "videoId", validate_video_id)?,
-                shuffle: opt_bool(&obj, "shuffle")?.unwrap_or(false),
+                collection_id: opt_id(obj, "collectionId", validate_browse_id)?,
+                video_id: opt_id(obj, "videoId", validate_video_id)?,
+                shuffle: opt_bool(obj, "shuffle")?.unwrap_or(false),
             })),
             "offline.clear" => Ok(Self::OfflineClear),
             _ => Err(SwampboxError::new(
@@ -494,11 +495,8 @@ fn req_f64(obj: &JsonObj, key: &str, lo: f64, hi: f64) -> Result<f64> {
 }
 
 fn parse_enum<T: for<'de> Deserialize<'de>>(obj: &JsonObj, key: &str) -> Result<T> {
-    let raw = obj
-        .get(key)
-        .ok_or_else(|| SwampboxError::bad_args(key))?
-        .clone();
-    serde_json::from_value(raw).map_err(|_| SwampboxError::bad_args(key))
+    let raw = obj.get(key).ok_or_else(|| SwampboxError::bad_args(key))?;
+    T::deserialize(raw).map_err(|_| SwampboxError::bad_args(key))
 }
 
 fn is_id_chars(s: &str) -> bool {

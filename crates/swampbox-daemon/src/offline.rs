@@ -103,6 +103,18 @@ impl OfflineState {
         self.index.tracks.values().map(|t| t.size_bytes).sum()
     }
 
+    fn reset_batch(&mut self) {
+        self.completed_in_batch = 0;
+        self.total_in_batch = 0;
+        self.failed_in_batch = 0;
+    }
+
+    fn reset_batch_if_idle(&mut self) {
+        if self.pending.is_empty() && self.active.is_empty() {
+            self.reset_batch();
+        }
+    }
+
     fn is_referenced_by_collection(&self, video_id: &str) -> bool {
         self.index
             .collections
@@ -293,11 +305,7 @@ impl OfflineStore {
                     job.direct_pin = true;
                     merge_track_meta(&mut job.track, &track);
                 } else {
-                    if guard.pending.is_empty() && guard.active.is_empty() {
-                        guard.completed_in_batch = 0;
-                        guard.total_in_batch = 0;
-                        guard.failed_in_batch = 0;
-                    }
+                    guard.reset_batch_if_idle();
                     guard.pending.push_back(DownloadJob {
                         video_id: vid,
                         track: track.clone(),
@@ -309,20 +317,11 @@ impl OfflineStore {
             }
         }
 
-        if !track.thumb.is_empty() {
-            let art = self.inner.art.clone();
-            let thumb = track.thumb;
-            tokio::spawn(async move {
-                let _ = art.fetch_to_disk(&thumb).await;
-            });
-        }
-
+        self.warm_art(track.thumb);
         if need_worker {
             self.ensure_worker();
         }
-        let snap = self.snapshot_json().await;
-        self.broadcast_snapshot(&snap);
-        Ok(snap)
+        Ok(self.snapshot_and_broadcast().await)
     }
 
     pub async fn pin_collection(
@@ -351,12 +350,7 @@ impl OfflineStore {
         let need_worker = {
             let mut guard = self.inner.state.lock().await;
             guard.last_error.clear();
-            let was_idle = guard.pending.is_empty() && guard.active.is_empty();
-            if was_idle {
-                guard.completed_in_batch = 0;
-                guard.total_in_batch = 0;
-                guard.failed_in_batch = 0;
-            }
+            guard.reset_batch_if_idle();
 
             let mut queued_any = false;
             for t in unique_tracks {
@@ -387,19 +381,11 @@ impl OfflineStore {
             queued_any
         };
 
-        if !thumb.is_empty() {
-            let art = self.inner.art.clone();
-            tokio::spawn(async move {
-                let _ = art.fetch_to_disk(&thumb).await;
-            });
-        }
-
+        self.warm_art(thumb);
         if need_worker {
             self.ensure_worker();
         }
-        let snap = self.snapshot_json().await;
-        self.broadcast_snapshot(&snap);
-        Ok(snap)
+        Ok(self.snapshot_and_broadcast().await)
     }
 
     pub async fn unpin_track(&self, video_id: &str) -> Result<Value> {
@@ -418,9 +404,7 @@ impl OfflineStore {
             guard.gc_unreferenced(&self.inner.tracks_dir);
             let _ = save_index(&self.inner.index_path, &guard.index);
         }
-        let snap = self.snapshot_json().await;
-        self.broadcast_snapshot(&snap);
-        Ok(snap)
+        Ok(self.snapshot_and_broadcast().await)
     }
 
     pub async fn unpin_collection(&self, collection_id: &str) -> Result<Value> {
@@ -430,9 +414,7 @@ impl OfflineStore {
             guard.gc_unreferenced(&self.inner.tracks_dir);
             let _ = save_index(&self.inner.index_path, &guard.index);
         }
-        let snap = self.snapshot_json().await;
-        self.broadcast_snapshot(&snap);
-        Ok(snap)
+        Ok(self.snapshot_and_broadcast().await)
     }
 
     pub async fn clear_all(&self) -> Result<Value> {
@@ -442,9 +424,7 @@ impl OfflineStore {
             guard.pending.clear();
             guard.active.clear();
             guard.pending_direct_pins.clear();
-            guard.completed_in_batch = 0;
-            guard.total_in_batch = 0;
-            guard.failed_in_batch = 0;
+            guard.reset_batch();
             guard.last_error.clear();
             guard.index = OfflineIndex::default();
 
@@ -455,9 +435,25 @@ impl OfflineStore {
             }
             let _ = save_index(&self.inner.index_path, &guard.index);
         }
-        let snap = self.snapshot_json().await;
-        self.broadcast_snapshot(&snap);
-        Ok(snap)
+        Ok(self.snapshot_and_broadcast().await)
+    }
+
+    fn proxy_track_thumb(&self, mut track: Track) -> Track {
+        if !track.thumb.is_empty()
+            && let Some(proxied) = self.inner.art.proxy_url(&track.thumb)
+        {
+            track.thumb = proxied;
+        }
+        track
+    }
+
+    fn warm_art(&self, thumb: String) {
+        if !thumb.is_empty() {
+            let art = self.inner.art.clone();
+            tokio::spawn(async move {
+                let _ = art.fetch_to_disk(&thumb).await;
+            });
+        }
     }
 
     /// Return cached tracks ready for offline playback (with proxied artwork URLs).
@@ -482,29 +478,22 @@ impl OfflineStore {
 
         raw_tracks
             .into_iter()
-            .map(|mut t| {
-                if !t.thumb.is_empty()
-                    && let Some(proxied) = self.inner.art.proxy_url(&t.thumb)
-                {
-                    t.thumb = proxied;
-                }
-                t
-            })
+            .map(|t| self.proxy_track_thumb(t))
             .collect()
     }
 
     /// Look up a single cached track's metadata (for offline fallback in `play`).
     pub async fn cached_track(&self, video_id: &str) -> Option<Track> {
-        let mut track = {
-            let guard = self.inner.state.lock().await;
-            guard.index.tracks.get(video_id).map(|e| e.track.clone())?
-        };
-        if !track.thumb.is_empty()
-            && let Some(proxied) = self.inner.art.proxy_url(&track.thumb)
-        {
-            track.thumb = proxied;
-        }
-        Some(track)
+        let track = self
+            .inner
+            .state
+            .lock()
+            .await
+            .index
+            .tracks
+            .get(video_id)
+            .map(|e| e.track.clone())?;
+        Some(self.proxy_track_thumb(track))
     }
 
     pub async fn snapshot_json(&self) -> Value {
@@ -581,11 +570,13 @@ impl OfflineStore {
         out
     }
 
-    fn broadcast_snapshot(&self, snap: &Value) {
+    async fn snapshot_and_broadcast(&self) -> Value {
+        let snap = self.snapshot_json().await;
         let _ = self.inner.events_tx.send(BroadcastMsg {
             event: "offline".to_string(),
             data: snap.clone(),
         });
+        snap
     }
 
     fn ensure_worker(&self) {
@@ -651,8 +642,7 @@ impl OfflineStore {
                 {
                     continue;
                 }
-                let snap = self.snapshot_json().await;
-                self.broadcast_snapshot(&snap);
+                self.snapshot_and_broadcast().await;
                 break;
             }
 
@@ -711,8 +701,7 @@ impl OfflineStore {
             }
         }
 
-        let snap = self.snapshot_json().await;
-        self.broadcast_snapshot(&snap);
+        self.snapshot_and_broadcast().await;
     }
 
     async fn download_one(
