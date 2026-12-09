@@ -592,9 +592,13 @@ Item {
     }
   }
 
-  Ui.PanelToolTip {
-    visible: root.isShowcase && area.containsMouse
-    text: root.tipText
-    delay: 500
+  Loader {
+    active: root.isShowcase && area.containsMouse
+    sourceComponent: Ui.PanelToolTip {
+      parent: root
+      visible: root.isShowcase && area.containsMouse
+      text: root.tipText
+      delay: 500
+    }
   }
 }

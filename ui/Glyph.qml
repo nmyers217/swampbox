@@ -6,7 +6,7 @@ import QtQuick.Window
 Item {
   id: root
 
-  property string name: "note"
+  property string name: ""
   property real size: 16
   property color color: "white"
 
@@ -20,15 +20,18 @@ Item {
   width: size
   height: size
 
-  IconImage {
+  Loader {
     anchors.fill: parent
-    source: root.name ? Qt.resolvedUrl("icons/" + root.name + ".svg") : ""
-    sourceSize: Qt.size(
-      Math.max(1, Math.round(root.size * root.dpr)),
-      Math.max(1, Math.round(root.size * root.dpr))
-    )
-    color: root.color
-    mipmap: false
-    smooth: true
+    active: root.name !== ""
+    sourceComponent: IconImage {
+      source: Qt.resolvedUrl("icons/" + root.name + ".svg")
+      sourceSize: Qt.size(
+        Math.max(1, Math.round(root.size * root.dpr)),
+        Math.max(1, Math.round(root.size * root.dpr))
+      )
+      color: root.color
+      mipmap: false
+      smooth: true
+    }
   }
 }

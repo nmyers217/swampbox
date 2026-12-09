@@ -63,12 +63,15 @@ Item {
     anchors.leftMargin: root.alignLeft ? 10 : 0
     spacing: root.glyph && root.label ? 6 : 0
 
-    Glyph {
+    Loader {
       visible: root.glyph !== ""
+      active: root.glyph !== ""
       anchors.verticalCenter: parent.verticalCenter
-      name: root.glyph
-      size: root.glyphSize
-      color: root.solid ? SwampTheme.Palette.accentText : root.foreground
+      sourceComponent: Glyph {
+        name: root.glyph
+        size: root.glyphSize
+        color: root.solid ? SwampTheme.Palette.accentText : root.foreground
+      }
     }
 
     CrispText {
@@ -89,9 +92,13 @@ Item {
     onClicked: root.clicked()
   }
 
-  Ui.PanelToolTip {
-    visible: root.tooltip !== "" && area.containsMouse
-    text: root.tooltip
-    delay: 450
+  Loader {
+    active: root.tooltip !== "" && area.containsMouse
+    sourceComponent: Ui.PanelToolTip {
+      parent: root
+      visible: root.tooltip !== "" && area.containsMouse
+      text: root.tooltip
+      delay: 450
+    }
   }
 }
