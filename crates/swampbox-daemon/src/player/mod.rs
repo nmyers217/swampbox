@@ -3,6 +3,7 @@ mod dsp;
 mod http_source;
 mod pipewire;
 mod ring;
+pub mod visualizer;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -19,6 +20,7 @@ use self::decoder::ActiveTrack;
 use self::dsp::{DspParams, loudness_norm_gain, mix_crossfade_frames};
 use self::http_source::{CancelToken, TrackErr};
 use self::pipewire::PipeWireOut;
+pub use self::visualizer::{VisualizerAnalyzer, VisualizerFrame, VisualizerTap};
 
 #[cfg(target_env = "gnu")]
 #[allow(unsafe_code)]
@@ -94,6 +96,7 @@ pub struct AudioPlayer {
     active_cancel: Arc<Mutex<CancelToken>>,
     load_gen: Arc<AtomicU64>,
     seek_epoch: Arc<AtomicU64>,
+    viz_tap: Arc<VisualizerTap>,
 }
 
 impl AudioPlayer {
@@ -107,6 +110,8 @@ impl AudioPlayer {
         let load_gen_clone = Arc::clone(&load_gen);
         let seek_epoch = Arc::new(AtomicU64::new(0));
         let seek_epoch_clone = Arc::clone(&seek_epoch);
+        let viz_tap = Arc::new(VisualizerTap::new());
+        let viz_tap_clone = Arc::clone(&viz_tap);
 
         thread::Builder::new()
             .name("swampbox-audio".to_string())
@@ -118,6 +123,7 @@ impl AudioPlayer {
                     &active_cancel_clone,
                     &load_gen_clone,
                     &seek_epoch_clone,
+                    &viz_tap_clone,
                 );
             })
             .map_err(|e| {
@@ -132,9 +138,14 @@ impl AudioPlayer {
                 active_cancel,
                 load_gen,
                 seek_epoch,
+                viz_tap,
             },
             evt_rx,
         ))
+    }
+
+    pub fn visualizer_tap(&self) -> Arc<VisualizerTap> {
+        Arc::clone(&self.viz_tap)
     }
 
     pub fn send(&self, cmd: PlayerCmd) -> Result<()> {
@@ -232,6 +243,7 @@ fn run_player_thread(
     active_cancel: &Arc<Mutex<CancelToken>>,
     load_gen: &Arc<AtomicU64>,
     seek_epoch: &Arc<AtomicU64>,
+    viz_tap: &Arc<VisualizerTap>,
 ) {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -461,7 +473,7 @@ fn run_player_thread(
                             let need_reopen = pw_out.as_ref().is_none_or(|pw| pw.sample_rate != sr);
                             if need_reopen {
                                 pw_out = None;
-                                match PipeWireOut::open(sr, dsp, paused) {
+                                match PipeWireOut::open(sr, dsp, paused, Arc::clone(viz_tap)) {
                                     Ok(pw) => pw_out = Some(pw),
                                     Err(e) => {
                                         let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
@@ -1016,7 +1028,7 @@ fn run_player_thread(
                             sr,
                         );
                         pw_out = None;
-                        match PipeWireOut::open(sr, dsp, paused) {
+                        match PipeWireOut::open(sr, dsp, paused, Arc::clone(viz_tap)) {
                             Ok(new_pw) => {
                                 let target_samples = (sr as usize * 2) / 12;
                                 while new_pw.shared.ring.available_read() < target_samples

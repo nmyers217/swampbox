@@ -119,6 +119,9 @@ pub enum Command {
     AudioMove {
         sink: String,
     },
+    VisualizerSubscribe {
+        enabled: bool,
+    },
 
     // Playback & InnerTube commands
     State,
@@ -239,6 +242,9 @@ impl Command {
                 }
                 Ok(Self::AudioMove { sink })
             }
+            "visualizer.subscribe" => Ok(Self::VisualizerSubscribe {
+                enabled: opt_bool(&obj, "enabled")?.unwrap_or(true),
+            }),
 
             "state" => Ok(Self::State),
             "transport" => Ok(Self::Transport {
@@ -557,5 +563,21 @@ mod tests {
             .is_ok()
         );
         assert!(Command::parse("audio.move", &json!({"sink": "bad; rm -rf /"})).is_err());
+    }
+
+    #[test]
+    fn parses_visualizer_subscribe() {
+        assert!(matches!(
+            Command::parse("visualizer.subscribe", &json!({"enabled": true})).unwrap(),
+            Command::VisualizerSubscribe { enabled: true }
+        ));
+        assert!(matches!(
+            Command::parse("visualizer.subscribe", &json!({"enabled": false})).unwrap(),
+            Command::VisualizerSubscribe { enabled: false }
+        ));
+        assert!(matches!(
+            Command::parse("visualizer.subscribe", &json!({})).unwrap(),
+            Command::VisualizerSubscribe { enabled: true }
+        ));
     }
 }

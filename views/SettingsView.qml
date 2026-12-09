@@ -412,7 +412,8 @@ Item {
             fallback: "dial"
             options: [
               { k: "dial", l: SwampTheme.Strings.t("settings.appearance.cdWheel") },
-              { k: "flow", l: SwampTheme.Strings.t("settings.appearance.coverFlow") }
+              { k: "flow", l: SwampTheme.Strings.t("settings.appearance.coverFlow") },
+              { k: "visualizer", l: SwampTheme.Strings.t("settings.appearance.visualizerShowcase") }
             ]
           }
 
@@ -424,6 +425,18 @@ Item {
               { k: "full", l: SwampTheme.Strings.t("settings.appearance.sizeFull") },
               { k: "compact", l: SwampTheme.Strings.t("settings.appearance.sizeCompact") },
               { k: "small", l: SwampTheme.Strings.t("settings.appearance.sizeSmall") }
+            ]
+          }
+
+          ChoiceGroup {
+            heading: SwampTheme.Strings.t("settings.appearance.visualizer")
+            settingKey: "visualizer"
+            fallback: "spectrum"
+            options: [
+              { k: "spectrum", l: SwampTheme.Strings.t("settings.appearance.visualizerSpectrum") },
+              { k: "waveform", l: SwampTheme.Strings.t("settings.appearance.visualizerWaveform") },
+              { k: "radial", l: SwampTheme.Strings.t("settings.appearance.visualizerRadial") },
+              { k: "off", l: SwampTheme.Strings.t("settings.appearance.visualizerOff") }
             ]
           }
 

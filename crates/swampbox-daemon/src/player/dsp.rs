@@ -269,6 +269,11 @@ impl RtDsp {
             frame[1] = soft_clip(r);
         }
     }
+
+    #[inline]
+    pub(crate) fn cur_gain(&self) -> f32 {
+        self.cur_gain
+    }
 }
 
 #[inline]

@@ -6,6 +6,7 @@ mod queue;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use swampbox_core::model::{
     StartConfig, Track, TrackRef, TransportAction,
 };
 use swampbox_core::protocol::{Command, PlayArgs, QueueAddArgs};
-use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -27,7 +28,7 @@ use crate::ejs::EjsSolver;
 use crate::innertube::InnerTube;
 use crate::mpris::{MprisCommand, MprisHandle, MprisState};
 use crate::parse;
-use crate::player::{AudioPlayer, PlayerCmd, PlayerEvent};
+use crate::player::{AudioPlayer, PlayerCmd, PlayerEvent, VisualizerAnalyzer, VisualizerFrame};
 use crate::stream::StreamResolver;
 
 const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native");
@@ -123,6 +124,8 @@ pub struct EngineController {
     queue: Arc<RwLock<QueueState>>,
     playback: Arc<RwLock<PlaybackState>>,
     runtime: Arc<Mutex<RuntimeHandles>>,
+    viz_subscribers: Arc<AtomicUsize>,
+    viz_notify: Arc<Notify>,
 }
 
 impl EngineController {
@@ -164,7 +167,23 @@ impl EngineController {
             queue: Arc::new(RwLock::new(QueueState::default())),
             playback: Arc::new(RwLock::new(PlaybackState::default())),
             runtime: Arc::new(Mutex::new(RuntimeHandles::default())),
+            viz_subscribers: Arc::new(AtomicUsize::new(0)),
+            viz_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn add_visualizer_subscriber(&self) {
+        self.viz_subscribers.fetch_add(1, Ordering::AcqRel);
+        self.viz_notify.notify_one();
+    }
+
+    pub fn remove_visualizer_subscriber(&self) {
+        let _ = self
+            .viz_subscribers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+        self.viz_notify.notify_one();
     }
 
     pub fn art_cache(&self) -> &ArtCache {
@@ -274,6 +293,58 @@ impl EngineController {
         tasks.push(tokio::spawn(async move {
             while let Some(ev) = player_rx.recv().await {
                 this_player.handle_player_event(ev).await;
+            }
+        }));
+
+        // Spawn on-demand 30 Hz audio visualizer emitter (sleeps at 0% CPU when unsubscribed)
+        let viz_tap = player.visualizer_tap();
+        let viz_subs = Arc::clone(&self.viz_subscribers);
+        let viz_notify = Arc::clone(&self.viz_notify);
+        let viz_events = self.events_tx.clone();
+        let viz_playback = Arc::clone(&self.playback);
+        tasks.push(tokio::spawn(async move {
+            let mut analyzer = VisualizerAnalyzer::new();
+            let mut interval = tokio::time::interval(Duration::from_millis(33));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut sent_zero = true;
+
+            loop {
+                if viz_subs.load(Ordering::Acquire) == 0 {
+                    viz_tap.set_enabled(false);
+                    sent_zero = true;
+                    viz_notify.notified().await;
+                    continue;
+                }
+
+                let playing = {
+                    let pb = viz_playback.read().await;
+                    pb.playing && !pb.buffering
+                };
+                viz_tap.set_enabled(playing);
+
+                interval.tick().await;
+
+                if viz_subs.load(Ordering::Acquire) == 0 {
+                    viz_tap.set_enabled(false);
+                    continue;
+                }
+
+                let frame = analyzer.tick(&viz_tap);
+                if frame.is_silent() {
+                    if !sent_zero {
+                        let _ = viz_events.send(BroadcastMsg {
+                            event: "visualizer".to_string(),
+                            data: json!(VisualizerFrame::ZERO),
+                        });
+                        sent_zero = true;
+                    }
+                } else {
+                    sent_zero = false;
+                    let _ = viz_events.send(BroadcastMsg {
+                        event: "visualizer".to_string(),
+                        data: json!(frame),
+                    });
+                }
             }
         }));
 

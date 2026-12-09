@@ -2,14 +2,15 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::{c_float, c_int, c_void};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use tracing::info;
 
 use super::dsp::{DspParams, RtDsp};
 use super::ring::SpscRing;
+use super::visualizer::VisualizerTap;
 
 #[repr(C)]
 struct SwampboxPw {
@@ -36,6 +37,7 @@ pub(crate) struct SharedAudio {
     pub(crate) played_frames: AtomicU64,
     paused: AtomicBool,
     rt_dsp: UnsafeCell<RtDsp>,
+    viz_tap: Arc<VisualizerTap>,
 }
 
 unsafe impl Sync for SharedAudio {}
@@ -67,6 +69,7 @@ unsafe extern "C" fn pw_fill_callback(userdata: *mut c_void, out: *mut c_float, 
 
     if popped > 0 {
         rt.process_interleaved(&mut slice[..popped]);
+        shared.viz_tap.push_stereo(&slice[..popped], rt.cur_gain());
         shared
             .played_frames
             .fetch_add((popped / 2) as u64, Ordering::Relaxed);
@@ -80,7 +83,13 @@ pub(crate) struct PipeWireOut {
 }
 
 impl PipeWireOut {
-    pub(crate) fn open(sample_rate: u32, initial_params: DspParams, paused: bool) -> Result<Self> {
+    pub(crate) fn open(
+        sample_rate: u32,
+        initial_params: DspParams,
+        paused: bool,
+        viz_tap: Arc<VisualizerTap>,
+    ) -> Result<Self> {
+        viz_tap.set_sample_rate(sample_rate);
         let mut shared = Box::new(SharedAudio {
             ring: SpscRing::new(),
             dsp_params: Mutex::new(initial_params),
@@ -88,6 +97,7 @@ impl PipeWireOut {
             played_frames: AtomicU64::new(0),
             paused: AtomicBool::new(paused),
             rt_dsp: UnsafeCell::new(RtDsp::new(initial_params, 1)),
+            viz_tap,
         });
 
         let userdata = std::ptr::from_mut::<SharedAudio>(&mut *shared).cast::<c_void>();

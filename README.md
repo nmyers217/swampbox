@@ -6,9 +6,16 @@ Fixing everything wrong with YouTube Music on the desktop of the future — nati
   <img src="docs/desktop-preview.jpg" alt="Swampbox on the Omarchy desktop" width="100%" />
 </p>
 
-<p align="center">
-  <img src="docs/player-closeup.jpg" alt="Swampbox mini-player and bar controls" width="420" />
-</p>
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/player-closeup.jpg" alt="Swampbox mini-player with CD wheel and live liquid waveform visualizer" width="100%" />
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/visualizer-spectrum.jpg" alt="Swampbox mini-player with Cover Flow and live spectrum visualizer" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -17,7 +24,8 @@ Fixing everything wrong with YouTube Music on the desktop of the future — nati
 Most third-party Youtube Music desktop music players wrap a full web browser in the background, quietly eating half a gigabyte of memory all day. Swampbox runs natively instead — using about **15 MB of memory** while playing — so you can leave your music running without noticing it's there.
 
 - 🎛️ **Right in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
-- 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, toggle between a spinning CD wheel and Cover Flow, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
+- 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, cycle between a spinning CD wheel, Cover Flow, and a dedicated **live audio visualizer** showcase, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
+- 🌊 **Live audio visualizer:** Real-time **Spectrum**, **Waveform**, and **Radial Halo** modes fed directly from the PipeWire audio tap (on-demand 30 Hz FFT with 60 fps interpolation, zero CPU/IPC when closed or paused) — integrated seamlessly behind the frosted-glass card across every size and view, or as a full-height showcase.
 - 🎶 **Gapless, crossfade & balanced sound:** Pre-resolves and buffers the next track early for seamless gapless transitions and instant skips, with optional **equal-power track crossfade** (2–12 s) and **leading/trailing silence trimming** in Settings, per-track `-14 LUFS` loudness normalization (`loudnessDb`), and automatic healing of expired stream URLs after long pauses.
 - 📚 **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with full `Tab` / arrow-key navigation across every control, synced lyrics, and save-to-playlist support.
 - 🎧 **Picks up where you left off:** Remembers your song, queue, timestamp, volume, and equalizer settings across restarts. Works naturally with media keys, Bluetooth headphones, and YouTube Brand Accounts / channels.
@@ -118,7 +126,7 @@ BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
         │                                                ├── InnerTube API client (WEB_REMIX + ANDROID_MUSIC)
         │                                                ├── Stream resolver + idle-exiting yt-dlp/ejs worker
         │                                                ├── Audio: HTTP range ─▶ symphonia + libopus
-        │                                                │     └─▶ Lock-free ring ─▶ 10-band biquad EQ ─▶ PipeWire RT
+        │                                                │     └─▶ Lock-free ring ─▶ 10-band biquad EQ ─▶ PipeWire RT (+ PCM visualizer tap)
         ├── Quickshell.Services.Pipewire (sinks)         ├── Native D-Bus MPRIS2 (org.mpris.MediaPlayer2.swampbox)
         └── notify-send (cached local art)               ├── Loopback LRU artwork cache (~/.cache/ogremagi.swampbox/art)
                                                          └── Session & playback state (0600 JSON, background cookie rotation)

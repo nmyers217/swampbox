@@ -3,6 +3,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths};
@@ -116,11 +117,16 @@ async fn handle_client(
     });
 
     // Event forwarder task
+    let viz_subscribed = Arc::new(AtomicBool::new(false));
+    let evt_viz = Arc::clone(&viz_subscribed);
     let evt_tx = out_tx.clone();
     let event_task = tokio::spawn(async move {
         loop {
             match events_rx.recv().await {
                 Ok(msg) => {
+                    if msg.event == "visualizer" && !evt_viz.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let frame = ServerEvent::new(msg.event, msg.data);
                     if let Ok(line) = serde_json::to_string(&frame)
                         && evt_tx.try_send(line).is_err()
@@ -167,8 +173,9 @@ async fn handle_client(
         let eng = engine.clone();
         let tx = out_tx.clone();
         let sd = Arc::clone(&shutdown);
+        let viz = Arc::clone(&viz_subscribed);
         tokio::spawn(async move {
-            let resp = match dispatch_request(&req, &eng, &sd).await {
+            let resp = match dispatch_request(&req, &eng, &sd, &viz).await {
                 Ok(data) => RpcResponse::ok(req.id, data),
                 Err(err) => RpcResponse::err(req.id, &err),
             };
@@ -178,6 +185,9 @@ async fn handle_client(
         });
     }
 
+    if viz_subscribed.swap(false, Ordering::AcqRel) {
+        engine.remove_visualizer_subscriber();
+    }
     event_task.abort();
     drop(out_tx);
     let _ = writer_task.await;
@@ -188,6 +198,7 @@ async fn dispatch_request(
     req: &RpcRequest,
     engine: &EngineController,
     shutdown: &Arc<Notify>,
+    viz_subscribed: &AtomicBool,
 ) -> Result<Value> {
     let cmd = Command::parse(&req.op, &req.args)?;
 
@@ -241,6 +252,15 @@ async fn dispatch_request(
         Command::AudioMove { sink } => {
             let moved = audio::move_engine_streams(engine.current_pid(), &sink).await?;
             Ok(json!({ "moved": moved, "sink": sink }))
+        }
+        Command::VisualizerSubscribe { enabled } => {
+            let prev = viz_subscribed.swap(enabled, Ordering::AcqRel);
+            if enabled && !prev {
+                engine.add_visualizer_subscriber();
+            } else if !enabled && prev {
+                engine.remove_visualizer_subscriber();
+            }
+            Ok(json!({ "subscribed": enabled }))
         }
         other => engine.execute(other).await,
     }

@@ -20,7 +20,18 @@ UI.GlassPopup {
   readonly property bool compact: playerSize === "compact" || playerSize === "small"
   readonly property bool small: playerSize === "small"
   readonly property bool compactWheel: !!svc && String(svc.setting("compactWheel", false)) === "true"
-  readonly property string artworkStyle: (svc && String(svc.setting("artwork", "dial")) === "flow") ? "flow" : "dial"
+  readonly property string artworkStyle: {
+    const v = svc ? String(svc.setting("artwork", "dial")) : "dial"
+    return (v === "flow" || v === "visualizer") ? v : "dial"
+  }
+  readonly property string visualizerStyle: {
+    const v = svc ? String(svc.setting("visualizer", "spectrum")) : "spectrum"
+    return (v === "waveform" || v === "radial" || v === "off") ? v : "spectrum"
+  }
+  readonly property string effectiveArtworkStyle: (artworkStyle === "visualizer" && visualizerStyle === "off") ? "dial" : artworkStyle
+  readonly property bool showAmbientVisualizer: visualizerStyle !== "off" && (compact || effectiveArtworkStyle !== "visualizer")
+  readonly property bool wantsVisualizer: open && visualizerStyle !== "off"
+  property bool _countedVizObserver: false
   readonly property bool albumColors: !svc || String(svc.setting("albumColors", true)) !== "false"
   readonly property bool compositorBlur: !!svc && !!svc.glass && svc.glass.compositor
   readonly property bool calmMotionSetting: !!svc && String(svc.setting("motion", "full")) === "reduced"
@@ -44,8 +55,22 @@ UI.GlassPopup {
     else Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
     if (svc) svc.positionObservers += open ? 1 : -1
   }
+  onWantsVisualizerChanged: {
+    if (!svc) return
+    if (wantsVisualizer && !_countedVizObserver) {
+      _countedVizObserver = true
+      svc.visualizerObservers += 1
+    } else if (!wantsVisualizer && _countedVizObserver) {
+      _countedVizObserver = false
+      svc.visualizerObservers = Math.max(0, svc.visualizerObservers - 1)
+    }
+  }
   Component.onDestruction: {
     if (open && svc) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
+    if (_countedVizObserver && svc) {
+      _countedVizObserver = false
+      svc.visualizerObservers = Math.max(0, svc.visualizerObservers - 1)
+    }
   }
 
   function toggleSize() {
@@ -55,7 +80,19 @@ UI.GlassPopup {
 
   function toggleArtworkStyle() {
     if (!svc) return
-    svc.saveSetting("artwork", artworkStyle === "dial" ? "flow" : "dial")
+    const cur = effectiveArtworkStyle
+    const next = cur === "dial" ? "flow" : (cur === "flow" ? "visualizer" : "dial")
+    if (next === "visualizer" && visualizerStyle === "off") {
+      svc.writeSettings({ artwork: "visualizer", visualizer: "spectrum" })
+    } else {
+      svc.saveSetting("artwork", next)
+    }
+  }
+
+  function cycleVisualizerStyle() {
+    if (!svc) return
+    const next = visualizerStyle === "spectrum" ? "waveform" : (visualizerStyle === "waveform" ? "radial" : "spectrum")
+    svc.saveSetting("visualizer", next)
   }
 
   function toggleDrawer(name) {
@@ -69,6 +106,18 @@ UI.GlassPopup {
     compositorBlur: root.compositorBlur
     calmMotion: root.calmMotionSetting
     radius: 16
+  }
+
+  // Subtle ambient audio visualizer behind the frosted glass card (works across Full, Compact & Small)
+  AudioVisualizer {
+    anchors.fill: parent
+    visible: root.showAmbientVisualizer
+    svc: root.svc
+    variant: "ambient"
+    mode: root.visualizerStyle
+    calmMotion: root.calmMotionSetting
+    cardRadius: 16
+    focalY: root.compact ? -1 : 128
   }
 
   Item {
@@ -167,10 +216,12 @@ UI.GlassPopup {
 
         IconBtn {
           visible: !root.compact; glyphSize: 14
-          glyph: root.artworkStyle === "dial" ? "grid" : "radio"
-          tooltip: root.artworkStyle === "dial"
+          glyph: root.effectiveArtworkStyle === "dial" ? "grid" : (root.effectiveArtworkStyle === "flow" ? "design" : "radio")
+          tooltip: root.effectiveArtworkStyle === "dial"
             ? SwampTheme.Strings.t("player.switchCoverFlow")
-            : SwampTheme.Strings.t("player.switchCdWheel")
+            : (root.effectiveArtworkStyle === "flow"
+              ? SwampTheme.Strings.t("player.switchVisualizer")
+              : SwampTheme.Strings.t("player.switchCdWheel"))
           onClicked: root.toggleArtworkStyle()
         }
         IconBtn {
@@ -230,15 +281,15 @@ UI.GlassPopup {
       }
     }
 
-    // ---- Full-size artwork showcase (CD Wheel OR Cover Flow) ----
+    // ---- Full-size showcase (CD Wheel, Cover Flow, OR Live Visualizer) ----
     Item {
       visible: !root.compact
       width: parent.width
-      height: root.artworkStyle === "dial" ? 212 : 204
+      height: root.effectiveArtworkStyle === "flow" ? 204 : 212
 
       CdWheel {
         anchors.fill: parent
-        visible: root.artworkStyle === "dial"
+        visible: root.effectiveArtworkStyle === "dial"
         svc: root.svc
         compact: false
         calmMotion: root.calmMotionSetting
@@ -248,10 +299,21 @@ UI.GlassPopup {
 
       CoverFlow {
         anchors.fill: parent
-        visible: root.artworkStyle === "flow"
+        visible: root.effectiveArtworkStyle === "flow"
         svc: root.svc
         calmMotion: root.calmMotionSetting
         onSwitchStyleRequested: root.toggleArtworkStyle()
+      }
+
+      AudioVisualizer {
+        anchors.fill: parent
+        visible: root.effectiveArtworkStyle === "visualizer"
+        svc: root.svc
+        variant: "showcase"
+        mode: root.visualizerStyle
+        calmMotion: root.calmMotionSetting
+        onCycleModeRequested: root.cycleVisualizerStyle()
+        onSwitchShowcaseRequested: root.toggleArtworkStyle()
       }
     }
 

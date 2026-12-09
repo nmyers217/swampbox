@@ -121,6 +121,13 @@
         "defaultValue": "dial"
       },
       {
+        "key": "visualizer",
+        "type": "string",
+        "label": "Live audio visualizer",
+        "defaultValue": "spectrum",
+        "description": "spectrum, waveform, radial, or off."
+      },
+      {
         "key": "albumColors",
         "type": "bool",
         "label": "Colour from album artwork",

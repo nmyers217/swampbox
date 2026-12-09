@@ -122,6 +122,28 @@ Item {
   property real _seekHoldPos: 0
   property string _seekHoldVid: ""
 
+  // Live audio visualizer (on-demand 30 Hz spectrum & waveform from daemon PCM tap)
+  property int visualizerObservers: 0
+  property var visualizerBars: []
+  property var visualizerWave: []
+  property bool _visualizerSubscribed: false
+  readonly property bool wantVisualizer: connected && visualizerObservers > 0
+
+  onWantVisualizerChanged: syncVisualizerSubscription()
+
+  function syncVisualizerSubscription() {
+    const want = wantVisualizer
+    if (want === _visualizerSubscribed) return
+    _visualizerSubscribed = want
+    if (!want) {
+      visualizerBars = []
+      visualizerWave = []
+    }
+    if (bridge.connected) {
+      rpc("visualizer.subscribe", { enabled: want })
+    }
+  }
+
   function refreshPosition() {
     livePosition = Model.positionAt(player, Date.now())
   }
@@ -374,6 +396,9 @@ Item {
       } else {
         root.engine = Object.assign({}, root.engine, { status: "stopped" })
         root.player = Object.assign({}, root.player, { state: "idle", playing: false, buffering: false })
+        root._visualizerSubscribed = false
+        root.visualizerBars = []
+        root.visualizerWave = []
         root.maybeSpawnDaemon(false)
       }
     }
@@ -432,6 +457,7 @@ Item {
       if (data.player) root.player = data.player
       if (data.queue) root.queue = data.queue
       root.syncDaemonConfig()
+      root.syncVisualizerSubscription()
 
       if (root.engine.status === "stopped" && String(root.setting("autostart", false)) === "true") {
         root.startEngine()
@@ -537,6 +563,9 @@ Item {
       }
     } else if (msg.event === "hypr.reloaded") {
       if (wantGlobalKeys) keysSyncTimer.restart()
+    } else if (msg.event === "visualizer" && msg.data) {
+      if (Array.isArray(msg.data.bars)) visualizerBars = msg.data.bars
+      if (Array.isArray(msg.data.wave)) visualizerWave = msg.data.wave
     } else if (msg.event === "queue" && msg.data) {
       queue = msg.data
     }
