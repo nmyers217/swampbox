@@ -1,8 +1,19 @@
 # Changelog
 
+## Philosophy
+
+Swampbox is built around four simple principles:
+
+1. **Native over wrapped:** A music player runs quietly in the background all day — it should feel like part of your desktop, not cost a 500 MB Chromium process just to stream audio.
+2. **Zero UX compromises:** Lightweight software shouldn't mean a stripped-down experience. Gapless playback, 10-band EQ, loudness normalization, live audio visualizations, offline downloads, synced lyrics, Command Palette, Hint Mode, MPRIS2 media controls, and Brand Account switching all belong together in one cohesive tool.
+3. **Every byte and every line earns its place:** Keep the dependency tree small, avoid idle background threads, isolate short-lived work (like the idle-exiting QuickJS stream solver), and continuously prune redundant layers instead of letting bloat accumulate across releases.
+4. **Local-first & private:** Strict `0600` local session and socket permissions, a loopback-only allowlisted artwork proxy, zero telemetry, and a clean one-command uninstall.
+
+---
+
 ## v4.0.0 — Radical Slimming
 
-Same exact Swampbox UX — zero features removed, embedded QuickJS (`rquickjs`) retained for bulletproof YouTube Music stream solving — rebuilt under the hood to cut live memory by ~50%, strip out 67 crates, and trim over 10% of the codebase.
+Same exact Swampbox UX — zero features removed, embedded QuickJS (`rquickjs`) retained for bulletproof YouTube Music stream solving — rebuilt under the hood to cut live memory roughly in half, drop 67 crates, and trim over 10% of the codebase.
 
 ### Performance & Footprint (v3.4.0 → v4.0.0)
 
