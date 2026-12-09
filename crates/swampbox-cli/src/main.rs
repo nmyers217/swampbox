@@ -61,8 +61,29 @@ enum Sub {
     Uninstall,
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> ExitCode {
+#[cfg(target_env = "gnu")]
+#[allow(unsafe_code)]
+fn configure_allocator() {
+    // Cap glibc per-thread malloc arenas and lower mmap/trim thresholds BEFORE
+    // Tokio spawns worker threads so transient QuickJS/HTTP allocations return
+    // directly to the OS instead of fragmenting 10+ 64 MB thread arenas.
+    const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+    unsafe extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    unsafe {
+        let _ = mallopt(M_ARENA_MAX, 2);
+        let _ = mallopt(M_MMAP_THRESHOLD, 131_072);
+        let _ = mallopt(M_TRIM_THRESHOLD, 131_072);
+    }
+}
+
+fn main() -> ExitCode {
+    #[cfg(target_env = "gnu")]
+    configure_allocator();
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -73,7 +94,19 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let paths = Paths::from_env();
 
-    match run(cli.command, paths).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("swampbox: failed to start runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(run(cli.command, paths)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("swampbox: {msg}");

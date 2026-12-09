@@ -117,6 +117,9 @@ try_download_prebuilt() {
   )
 }
 
+# Keep glibc malloc arena count bounded so transient QuickJS/HTTP buffers return to the OS.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+
 WANT_REV="$(rust_source_hash)"
 if [ -x "$BIN" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null || true)" = "$WANT_REV" ]; then
   exec "$BIN" "$@"

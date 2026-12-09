@@ -348,97 +348,128 @@ fn spawn_quickjs_worker() -> Result<mpsc::Sender<WorkerJob>> {
     Ok(tx)
 }
 
-fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
-    let engine = match QuickJsEngine::new() {
-        Ok(engine) => engine,
-        Err(err) => {
-            warn!("failed to initialize embedded QuickJS EJS engine: {err}");
-            // Drain any already-queued job so callers receive the real error immediately.
-            while let Ok(job) = rx.try_recv() {
-                let msg = err.to_string();
-                match job {
-                    WorkerJob::Preprocess { reply, .. } => {
-                        let _ = reply.send(Err(SwampboxError::new(ErrorCode::AudioFailed, msg)));
-                    }
-                    WorkerJob::Solve { reply, .. } => {
-                        let _ = reply.send(Err(SwampboxError::new(ErrorCode::AudioFailed, msg)));
-                    }
-                }
-            }
-            return;
-        }
-    };
+#[cfg(target_env = "gnu")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> std::ffi::c_int;
+}
 
-    let mut loaded_key = String::new();
-    loop {
-        match rx.recv_timeout(WORKER_IDLE_TTL) {
-            Ok(WorkerJob::Preprocess {
-                cache_key,
-                player_js,
-                reply,
-            }) => {
-                let started = Instant::now();
-                let res = engine.preprocess(&cache_key, &player_js);
-                if res.is_ok() {
-                    loaded_key = cache_key;
-                    debug!(
-                        "QuickJS EJS preprocess completed in {}ms",
-                        started.elapsed().as_millis()
-                    );
-                }
-                let _ = reply.send(res);
-            }
-            Ok(WorkerJob::Solve {
-                cache_key,
-                preprocessed_path,
-                n_val,
-                sig_val,
-                reply,
-            }) => {
-                let started = Instant::now();
-                let preprocessed = if loaded_key == cache_key {
-                    None
-                } else {
-                    match fs::read_to_string(&preprocessed_path) {
-                        Ok(s) => Some(s),
-                        Err(e) => {
-                            let _ = reply.send(Err(SwampboxError::new(
-                                ErrorCode::AudioFailed,
-                                format!("read preprocessed player: {e}"),
-                            )));
-                            continue;
-                        }
-                    }
-                };
-                let res = engine.solve(
-                    &cache_key,
-                    preprocessed.as_deref(),
-                    n_val.as_deref(),
-                    sig_val.as_deref(),
-                );
-                if res.is_ok() {
-                    loaded_key = cache_key;
-                    debug!(
-                        "QuickJS EJS solve completed in {}ms",
-                        started.elapsed().as_millis()
-                    );
-                }
-                let _ = reply.send(res);
-            }
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                debug!("QuickJS EJS worker idle-exited (0 MB JS heap)");
-                break;
-            }
-        }
+#[inline]
+#[allow(unsafe_code)]
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        let _ = malloc_trim(0);
     }
 }
 
+fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
+    {
+        let engine = match QuickJsEngine::new() {
+            Ok(engine) => engine,
+            Err(err) => {
+                warn!("failed to initialize embedded QuickJS EJS engine: {err}");
+                // Drain any already-queued job so callers receive the real error immediately.
+                while let Ok(job) = rx.try_recv() {
+                    let msg = err.to_string();
+                    match job {
+                        WorkerJob::Preprocess { reply, .. } => {
+                            let _ =
+                                reply.send(Err(SwampboxError::new(ErrorCode::AudioFailed, msg)));
+                        }
+                        WorkerJob::Solve { reply, .. } => {
+                            let _ =
+                                reply.send(Err(SwampboxError::new(ErrorCode::AudioFailed, msg)));
+                        }
+                    }
+                }
+                return;
+            }
+        };
+
+        let mut loaded_key = String::new();
+        loop {
+            match rx.recv_timeout(WORKER_IDLE_TTL) {
+                Ok(WorkerJob::Preprocess {
+                    cache_key,
+                    player_js,
+                    reply,
+                }) => {
+                    let started = Instant::now();
+                    let res = engine.preprocess(&cache_key, &player_js);
+                    drop(player_js);
+                    engine.gc();
+                    trim_heap();
+                    if res.is_ok() {
+                        loaded_key = cache_key;
+                        debug!(
+                            "QuickJS EJS preprocess completed in {}ms",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    let _ = reply.send(res);
+                }
+                Ok(WorkerJob::Solve {
+                    cache_key,
+                    preprocessed_path,
+                    n_val,
+                    sig_val,
+                    reply,
+                }) => {
+                    let started = Instant::now();
+                    let preprocessed = if loaded_key == cache_key {
+                        None
+                    } else {
+                        match fs::read_to_string(&preprocessed_path) {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                let _ = reply.send(Err(SwampboxError::new(
+                                    ErrorCode::AudioFailed,
+                                    format!("read preprocessed player: {e}"),
+                                )));
+                                continue;
+                            }
+                        }
+                    };
+                    let res = engine.solve(
+                        &cache_key,
+                        preprocessed.as_deref(),
+                        n_val.as_deref(),
+                        sig_val.as_deref(),
+                    );
+                    drop(preprocessed);
+                    engine.gc();
+                    trim_heap();
+                    if res.is_ok() {
+                        loaded_key = cache_key;
+                        debug!(
+                            "QuickJS EJS solve completed in {}ms",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    let _ = reply.send(res);
+                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    debug!("QuickJS EJS worker idle-exited (0 MB JS heap)");
+                    break;
+                }
+            }
+        }
+    }
+    // Explicitly return freed QuickJS heap pages to the OS after Runtime/Context drop.
+    trim_heap();
+}
+
 struct QuickJsEngine {
-    _runtime: Runtime,
+    runtime: Runtime,
     context: Context,
 }
 
 impl QuickJsEngine {
+    fn gc(&self) {
+        self.runtime.run_gc();
+    }
+
     fn new() -> Result<Self> {
         let runtime = Runtime::new().map_err(|e| {
             SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs runtime: {e}"))
@@ -468,10 +499,7 @@ impl QuickJsEngine {
             Ok(())
         })?;
 
-        Ok(Self {
-            _runtime: runtime,
-            context,
-        })
+        Ok(Self { runtime, context })
     }
 
     fn call_handler(&self, payload: &Value) -> Result<Value> {
