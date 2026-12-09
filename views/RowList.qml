@@ -204,8 +204,8 @@ Item {
     ListView {
       id: shelfList
       readonly property int rowIdx: parent ? parent.index : -1
-      anchors.topMargin: 4
-      anchors.bottomMargin: 6
+      topMargin: 4
+      bottomMargin: 6
       orientation: ListView.Horizontal
       spacing: 12
       clip: true
@@ -236,7 +236,7 @@ Item {
       readonly property int rowIdx: parent ? parent.index : -1
       readonly property int cols: root.gridCols
       readonly property real cellW: Math.floor((width - spacing * (cols - 1)) / cols)
-      anchors.topMargin: 4
+      topPadding: 4
       spacing: 10
       Repeater {
         model: (gridFlow.parent && gridFlow.parent.modelData && gridFlow.parent.modelData.items)
@@ -266,8 +266,6 @@ Item {
         root.cursor = rowIdx
         root.activateItem(row)
       }
-      anchors.topMargin: 1
-      anchors.bottomMargin: 1
       radius: 9
       color: isFocused
         ? SwampTheme.Palette.selected

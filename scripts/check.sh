@@ -16,11 +16,17 @@ cargo test
 echo "==> node --test (model)"
 node --test lib/tests/*.test.mjs
 
-echo "==> qmllint (syntax & local imports)"
+echo "==> qmllint (syntax, local imports, & property checks)"
 TMP_I="$(mktemp -d)"
 trap 'rm -rf "$TMP_I"' EXIT
 ln -s /usr/share/omarchy/shell "$TMP_I/qs"
-/usr/lib/qt6/bin/qmllint -I "$TMP_I" -I "$ROOT" --unqualified disable --missing-property disable --unresolved-type disable $(find "$ROOT" -maxdepth 3 -name "*.qml" | sort)
+QML_FILES=$(find "$ROOT" -maxdepth 3 -name "*.qml" | sort)
+/usr/lib/qt6/bin/qmllint -I "$TMP_I" -I "$ROOT" --unqualified disable --missing-property disable --unresolved-type disable $QML_FILES
+BAD_PROPS=$(/usr/lib/qt6/bin/qmllint -I "$TMP_I" -I "$ROOT" --unqualified disable --unresolved-type disable $QML_FILES 2>&1 | grep "Could not find property" || true)
+if [ -n "$BAD_PROPS" ]; then
+  echo "$BAD_PROPS" >&2
+  exit 1
+fi
 
 echo "==> omarchy plugin validate"
 omarchy plugin validate "$ROOT"

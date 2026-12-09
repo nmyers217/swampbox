@@ -169,7 +169,7 @@ Item {
           required property var modelData
           width: parent.width
           height: 36
-          radius: 9
+          cornerRadius: 9
           alignLeft: true
           glyph: modelData.glyph
           glyphSize: 14
