@@ -189,18 +189,18 @@ UI.GlassPopup {
             glyph: "back"
             glyphSize: 14
             circular: true
-            tooltip: "Back to Mini-Player"
+            tooltip: SwampTheme.Strings.t("nav.backToMini")
             onClicked: root.backToMiniRequested()
           }
 
           Repeater {
             model: [
-              { key: "home", label: "Home", glyph: "search" },
-              { key: "library", label: "Library", glyph: "list" },
-              { key: "queue", label: "Queue", glyph: "queue" },
-              { key: "lyrics", label: "Lyrics", glyph: "lyrics" },
-              { key: "history", label: "History", glyph: "sleep" },
-              { key: "settings", label: "Settings", glyph: "gear" }
+              { key: "home", label: SwampTheme.Strings.t("nav.home"), glyph: "search" },
+              { key: "library", label: SwampTheme.Strings.t("nav.library"), glyph: "list" },
+              { key: "queue", label: SwampTheme.Strings.t("nav.queue"), glyph: "queue" },
+              { key: "lyrics", label: SwampTheme.Strings.t("nav.lyrics"), glyph: "lyrics" },
+              { key: "history", label: SwampTheme.Strings.t("nav.history"), glyph: "sleep" },
+              { key: "settings", label: SwampTheme.Strings.t("nav.settings"), glyph: "gear" }
             ]
             delegate: UI.HitButton {
               required property var modelData
@@ -223,7 +223,7 @@ UI.GlassPopup {
           glyph: "close"
           glyphSize: 14
           circular: true
-          tooltip: "Close (Esc)"
+          tooltip: SwampTheme.Strings.t("nav.closeEsc")
           onClicked: root.close()
         }
       }
@@ -354,7 +354,7 @@ UI.GlassPopup {
 
             UI.CrispText {
               width: parent.width
-              text: (root.svc && root.svc.hasTrack) ? root.svc.trackTitle : "Nothing playing"
+              text: (root.svc && root.svc.hasTrack) ? root.svc.trackTitle : SwampTheme.Strings.t("player.nothingPlaying")
               role: "body"
               font.weight: Font.Bold
             }

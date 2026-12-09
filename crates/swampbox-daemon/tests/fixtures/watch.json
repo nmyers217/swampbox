@@ -1,0 +1,115 @@
+{
+  "contents": {
+    "singleColumnMusicWatchNextResultsRenderer": {
+      "tabbedRenderer": {
+        "watchNextTabbedResultsRenderer": {
+          "tabs": [
+            {
+              "tabRenderer": {
+                "title": "Up next",
+                "content": {
+                  "musicQueueRenderer": {
+                    "content": {
+                      "playlistPanelRenderer": {
+                        "contents": [
+                          {
+                            "playlistPanelVideoRenderer": {
+                              "videoId": "yT0gRc2c2wQ",
+                              "title": { "runs": [{ "text": "Roygbiv" }] },
+                              "longBylineText": {
+                                "runs": [
+                                  {
+                                    "text": "Boards of Canada",
+                                    "navigationEndpoint": {
+                                      "browseEndpoint": {
+                                        "browseId": "UC_boc_123",
+                                        "browseEndpointContextSupportedConfigs": {
+                                          "browseEndpointContextMusicConfig": {
+                                            "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  { "text": " • " },
+                                  {
+                                    "text": "Music Has the Right to Children",
+                                    "navigationEndpoint": {
+                                      "browseEndpoint": {
+                                        "browseId": "MPREb_mhtrtc",
+                                        "browseEndpointContextSupportedConfigs": {
+                                          "browseEndpointContextMusicConfig": {
+                                            "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                ]
+                              },
+                              "lengthText": { "runs": [{ "text": "2:31" }] },
+                              "thumbnail": {
+                                "thumbnails": [
+                                  { "url": "https://lh3.googleusercontent.com/roygbiv=w60-h60", "width": 60, "height": 60 }
+                                ]
+                              },
+                              "navigationEndpoint": {
+                                "watchEndpoint": {
+                                  "videoId": "yT0gRc2c2wQ",
+                                  "playlistId": "OLAK5uy_mhtrtc"
+                                }
+                              },
+                              "menu": {
+                                "menuRenderer": {
+                                  "items": [
+                                    { "likeButtonRenderer": { "likeStatus": "LIKE" } }
+                                  ]
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "playlistPanelVideoWrapperRenderer": {
+                              "primaryRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                  "videoId": "A2zKARkpDW4",
+                                  "title": { "runs": [{ "text": "Dayvan Cowboy" }] },
+                                  "shortBylineText": { "runs": [{ "text": "Boards of Canada" }] },
+                                  "lengthText": { "runs": [{ "text": "5:00" }] },
+                                  "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                      "videoId": "A2zKARkpDW4",
+                                      "playlistId": "OLAK5uy_campfire"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        ],
+                        "continuations": [
+                          { "nextContinuationData": { "continuation": "CONT_WATCH_2" } }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "tabRenderer": {
+                "title": "Lyrics",
+                "unselectable": false,
+                "endpoint": {
+                  "browseEndpoint": {
+                    "browseId": "MPLYt_roygbiv_lyrics"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

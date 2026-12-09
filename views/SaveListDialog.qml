@@ -36,24 +36,24 @@ Rectangle {
       if (ok && data && Array.isArray(data.playlists)) {
         root.playlists = data.playlists
       } else {
-        root.statusNote = err || "Could not load playlists"
+        root.statusNote = err || SwampTheme.Strings.t("saveList.loadError")
       }
     })
   }
 
   function addTo(playlistId, title, force) {
     if (!svc || !track) return
-    statusNote = "Saving…"
+    statusNote = SwampTheme.Strings.t("saveList.saving")
     duplicatePlaylistId = ""
     svc.addToPlaylist(playlistId, track.videoId, force, function(ok, data, err) {
       if (!ok) {
-        root.statusNote = err || "Failed to add"
+        root.statusNote = err || SwampTheme.Strings.t("saveList.addError")
       } else if (data && data.duplicate) {
         root.duplicatePlaylistId = playlistId
         root.duplicateTitle = title
-        root.statusNote = "Already in \"" + title + "\""
+        root.statusNote = SwampTheme.Strings.t("saveList.duplicate").arg(title)
       } else {
-        root.statusNote = "Saved to \"" + title + "\""
+        root.statusNote = SwampTheme.Strings.t("saveList.saved").arg(title)
         closeDelay.restart()
       }
     })
@@ -62,14 +62,14 @@ Rectangle {
   function createNew() {
     const name = newTitleInput.text.trim()
     if (!name || !svc || !track) return
-    statusNote = "Creating playlist…"
+    statusNote = SwampTheme.Strings.t("saveList.creating")
     svc.createPlaylist(name, [track.videoId], function(ok, data, err) {
       if (ok) {
         newTitleInput.text = ""
-        root.statusNote = "Created \"" + name + "\" & saved track"
+        root.statusNote = SwampTheme.Strings.t("saveList.created").arg(name)
         closeDelay.restart()
       } else {
-        root.statusNote = err || "Could not create playlist"
+        root.statusNote = err || SwampTheme.Strings.t("saveList.createError")
       }
     })
   }
@@ -117,7 +117,7 @@ Rectangle {
 
           UI.CrispText {
             width: parent.width
-            text: "Save to Playlist"
+            text: SwampTheme.Strings.t("saveList.title")
             role: "heading"
           }
           UI.CrispText {
@@ -177,7 +177,7 @@ Rectangle {
               anchors.fill: parent
               verticalAlignment: Text.AlignVCenter
               visible: newTitleInput.text === ""
-              text: "New playlist name…"
+              text: SwampTheme.Strings.t("saveList.newPlaceholder")
               role: "caption"
             }
           }
@@ -185,7 +185,7 @@ Rectangle {
 
         UI.HitButton {
           id: createBtn
-          label: "Create"
+          label: SwampTheme.Strings.t("saveList.create")
           solid: newTitleInput.text.trim() !== ""
           onClicked: root.createNew()
         }
@@ -208,7 +208,7 @@ Rectangle {
         UI.HitButton {
           id: forceBtn
           visible: root.duplicatePlaylistId !== ""
-          label: "Add anyway"
+          label: SwampTheme.Strings.t("saveList.addAnyway")
           solid: true
           onClicked: root.addTo(root.duplicatePlaylistId, root.duplicateTitle, true)
         }

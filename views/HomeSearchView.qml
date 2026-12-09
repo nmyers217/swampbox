@@ -206,7 +206,7 @@ Item {
             anchors.fill: parent
             verticalAlignment: Text.AlignVCenter
             visible: searchInput.text === ""
-            text: "Search songs, albums, artists, playlists…  (/)"
+            text: SwampTheme.Strings.t("search.placeholder")
             role: "caption"
           }
         }
@@ -258,12 +258,12 @@ Item {
 
       Repeater {
         model: [
-          { key: "", label: "All" },
-          { key: "songs", label: "Songs" },
-          { key: "albums", label: "Albums" },
-          { key: "artists", label: "Artists" },
-          { key: "playlists", label: "Playlists" },
-          { key: "videos", label: "Videos" }
+          { key: "", label: SwampTheme.Strings.t("search.filter.all") },
+          { key: "songs", label: SwampTheme.Strings.t("search.filter.songs") },
+          { key: "albums", label: SwampTheme.Strings.t("search.filter.albums") },
+          { key: "artists", label: SwampTheme.Strings.t("search.filter.artists") },
+          { key: "playlists", label: SwampTheme.Strings.t("search.filter.playlists") },
+          { key: "videos", label: SwampTheme.Strings.t("search.filter.videos") }
         ]
         delegate: UI.HitButton {
           required property var modelData
@@ -285,7 +285,9 @@ Item {
       height: Math.max(120, parent.height - y)
       rows: root.query !== "" ? root.searchRows : root.homeRows
       loading: root.loading
-      emptyText: root.query !== "" ? "No results for \"" + root.query + "\"" : "Loading Home…"
+      emptyText: root.query !== ""
+        ? SwampTheme.Strings.t("search.noResults").arg(root.query)
+        : SwampTheme.Strings.t("search.loadingHome")
       onActivateItem: function(r) { root.activateItem(r) }
       onOpenMore: function(id, params) { root.openMore(id, params) }
       onPlayNextItem: function(it) { root.playNextItem(it) }

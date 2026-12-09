@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use swampbox_core::model::{AccountChannel, LibrarySection, SearchFilter};
+use swampbox_core::model::{AccountChannel, LibrarySection, SearchFilter, Track};
 
 pub fn search_filter_params(filter: SearchFilter) -> &'static str {
     match filter {
@@ -1077,8 +1077,15 @@ pub fn parse_browse(id: &str, data: &Value) -> Value {
 pub struct WatchInfo {
     pub lyrics_id: String,
     pub like_status: String,
-    pub queue: Vec<Value>,
+    pub queue: Vec<Track>,
     pub continuation: String,
+}
+
+fn parse_tracks(raw_list: &[Value], thumb_px: u32) -> Vec<Track> {
+    items(raw_list, thumb_px, false)
+        .into_iter()
+        .filter_map(Track::from_value)
+        .collect()
 }
 
 pub fn parse_watch_info(data: &Value) -> WatchInfo {
@@ -1096,25 +1103,25 @@ pub fn parse_watch_info(data: &Value) -> WatchInfo {
     WatchInfo {
         lyrics_id,
         like_status,
-        queue: items(arr(panel, "contents"), 120, false),
+        queue: parse_tracks(arr(panel, "contents"), 120),
         continuation: panel.map_or_default(continuation_of),
     }
 }
 
-pub fn parse_queue_page(data: &Value) -> (Vec<Value>, String) {
+pub fn parse_queue_page(data: &Value) -> (Vec<Track>, String) {
     let c = dig(data, &["continuationContents", "playlistPanelContinuation"]);
     (
-        items(arr(c, "contents"), 120, false),
+        parse_tracks(arr(c, "contents"), 120),
         c.map_or_default(continuation_of),
     )
 }
 
-pub fn parse_queue_entries(data: &Value) -> Vec<Value> {
+pub fn parse_queue_entries(data: &Value) -> Vec<Track> {
     let raw: Vec<Value> = arr(Some(data), "queueDatas")
         .iter()
         .filter_map(|qd| qd.get("content").cloned())
         .collect();
-    items(&raw, 120, false)
+    parse_tracks(&raw, 120)
 }
 
 pub fn parse_lyrics(timed_data: Option<&Value>, plain_data: Option<&Value>) -> Value {

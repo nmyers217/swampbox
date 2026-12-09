@@ -93,7 +93,7 @@ Column {
         glyphSize: 15
         circular: true
         active: !!root.svc && root.svc.shuffled
-        tooltip: "Shuffle"
+        tooltip: SwampTheme.Strings.t("transport.shuffle")
         onClicked: if (root.svc) root.svc.toggleShuffle()
       }
 
@@ -102,7 +102,7 @@ Column {
         glyph: "previous"
         glyphSize: root.small ? 16 : 18
         circular: true
-        tooltip: "Previous"
+        tooltip: SwampTheme.Strings.t("transport.previous")
         onClicked: if (root.svc) root.svc.transport("previous")
       }
 
@@ -117,7 +117,7 @@ Column {
           glyphSize: root.small ? 16 : 20
           circular: true
           solid: true
-          tooltip: root.playing ? "Pause" : "Play"
+          tooltip: root.playing ? SwampTheme.Strings.t("transport.pause") : SwampTheme.Strings.t("transport.play")
           onClicked: if (root.svc) root.svc.transport(root.playing ? "pause" : "play")
         }
 
@@ -135,7 +135,7 @@ Column {
         glyph: "next"
         glyphSize: root.small ? 16 : 18
         circular: true
-        tooltip: "Next"
+        tooltip: SwampTheme.Strings.t("transport.next")
         onClicked: if (root.svc) root.svc.transport("next")
       }
 
@@ -146,7 +146,7 @@ Column {
         glyphSize: 15
         circular: true
         active: !!root.svc && root.svc.repeatMode !== "NONE"
-        tooltip: root.svc ? Model.repeatLabel(root.svc.repeatMode) : "Repeat"
+        tooltip: root.svc ? Model.repeatLabel(root.svc.repeatMode) : SwampTheme.Strings.t("transport.repeat")
         onClicked: if (root.svc) root.svc.cycleRepeat()
       }
     }
@@ -166,7 +166,7 @@ Column {
         : (root.svc.volume < 45 ? "volume-low" : "volume-high")
       glyphSize: 15
       circular: true
-      tooltip: (root.svc && root.svc.muted) ? "Unmute" : "Mute"
+      tooltip: (root.svc && root.svc.muted) ? SwampTheme.Strings.t("transport.unmute") : SwampTheme.Strings.t("transport.mute")
       onClicked: if (root.svc) root.svc.setMuted(!root.svc.muted)
     }
 
@@ -191,7 +191,7 @@ Column {
         glyphSize: 15
         circular: true
         active: !!root.svc && root.svc.likeStatus === "LIKE"
-        tooltip: (root.svc && root.svc.likeStatus === "LIKE") ? "Remove like" : "Like"
+        tooltip: (root.svc && root.svc.likeStatus === "LIKE") ? SwampTheme.Strings.t("transport.removeLike") : SwampTheme.Strings.t("transport.like")
         onClicked: if (root.svc) root.svc.toggleLike()
       }
 
@@ -200,7 +200,7 @@ Column {
         glyphSize: 15
         circular: true
         active: !!root.svc && root.svc.likeStatus === "DISLIKE"
-        tooltip: "Dislike"
+        tooltip: SwampTheme.Strings.t("transport.dislike")
         onClicked: if (root.svc) root.svc.dislikeCurrent()
       }
     }

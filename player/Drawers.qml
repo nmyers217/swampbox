@@ -74,7 +74,7 @@ Item {
           UI.CrispText {
             anchors.verticalCenter: parent.verticalCenter
             width: parent.width - eqSwitch.implicitWidth - 8
-            text: "10-Band Equalizer"
+            text: SwampTheme.Strings.t("player.equalizer")
             role: "title"
           }
 
@@ -206,7 +206,7 @@ Item {
 
           UI.CrispText {
             anchors.verticalCenter: parent.verticalCenter
-            text: "Preamp " + (root.eqPreamp > 0 ? "+" : "") + Math.round(root.eqPreamp) + " dB"
+            text: SwampTheme.Strings.t("drawer.preamp").arg((root.eqPreamp > 0 ? "+" : "") + Math.round(root.eqPreamp))
             role: "caption"
           }
 
@@ -223,7 +223,7 @@ Item {
           }
 
           UI.HitButton {
-            label: "Loudness"
+            label: SwampTheme.Strings.t("drawer.loudness")
             active: root.eqLoudness
             solid: root.eqLoudness
             onClicked: if (root.svc) root.svc.saveSetting("eqLoudness", !root.eqLoudness)
@@ -244,7 +244,7 @@ Item {
           UI.CrispText {
             anchors.verticalCenter: parent.verticalCenter
             width: parent.width - sleepStatus.implicitWidth - 8
-            text: "Sleep Timer"
+            text: SwampTheme.Strings.t("player.sleepTimer")
             role: "title"
           }
 
@@ -252,10 +252,10 @@ Item {
             id: sleepStatus
             anchors.verticalCenter: parent.verticalCenter
             text: {
-              if (!root.svc) return "Off"
-              if (root.svc.sleepEndOfTrack) return "After track"
+              if (!root.svc) return SwampTheme.Strings.t("drawer.sleepOff")
+              if (root.svc.sleepEndOfTrack) return SwampTheme.Strings.t("drawer.sleepAfterTrack")
               if (root.svc.sleepRemainingSec > 0) return Model.fmtTime(root.svc.sleepRemainingSec)
-              return "Off"
+              return SwampTheme.Strings.t("drawer.sleepOff")
             }
             role: "meta"
             font.weight: Font.Bold
@@ -295,7 +295,7 @@ Item {
 
         UI.CrispText {
           width: parent.width
-          text: "Audio Output (Swampbox stream)"
+          text: SwampTheme.Strings.t("drawer.audioOutput")
           role: "title"
         }
 
@@ -336,7 +336,9 @@ Item {
               UI.CrispText {
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.max(40, parent.width - 24)
-                text: modelData.label + (modelData.isDefault ? " (Default)" : "")
+                text: modelData.isDefault
+                  ? SwampTheme.Strings.t("drawer.defaultSink").arg(modelData.label)
+                  : modelData.label
                 role: "body"
                 font.weight: isChosen ? Font.Bold : Font.Normal
               }
@@ -354,7 +356,7 @@ Item {
 
         UI.CrispText {
           visible: !root.svc || root.svc.audioSinks.length === 0
-          text: "No PipeWire audio outputs detected"
+          text: SwampTheme.Strings.t("drawer.noOutputs")
           role: "meta"
         }
       }
@@ -372,13 +374,13 @@ Item {
           UI.CrispText {
             anchors.verticalCenter: parent.verticalCenter
             width: parent.width - fullQBtn.implicitWidth - 8
-            text: "Up Next"
+            text: SwampTheme.Strings.t("drawer.upNext")
             role: "title"
           }
 
           UI.HitButton {
             id: fullQBtn
-            label: "Full queue"
+            label: SwampTheme.Strings.t("drawer.fullQueue")
             onClicked: root.openFullQueueRequested()
           }
         }
@@ -457,7 +459,7 @@ Item {
 
         UI.CrispText {
           visible: root.upNextList.length === 0
-          text: "No upcoming tracks in queue"
+          text: SwampTheme.Strings.t("drawer.noUpcoming")
           role: "meta"
         }
       }

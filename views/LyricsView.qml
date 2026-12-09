@@ -207,8 +207,8 @@ Item {
     anchors.centerIn: parent
     visible: !root.loading && root.kind === "none"
     text: (root.svc && root.svc.hasTrack)
-      ? "No lyrics available for this track"
-      : "Play a track to see lyrics"
+      ? SwampTheme.Strings.t("lyrics.unavailable")
+      : SwampTheme.Strings.t("lyrics.playToSee")
     role: "meta"
   }
 }

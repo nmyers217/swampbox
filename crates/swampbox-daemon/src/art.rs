@@ -46,7 +46,7 @@ impl ArtCache {
 
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
-            .user_agent("Swampbox/2.0")
+            .user_agent(format!("Swampbox/{}", swampbox_core::VERSION))
             .build()
             .map_err(|e| SwampboxError::new(ErrorCode::Internal, format!("http client: {e}")))?;
 

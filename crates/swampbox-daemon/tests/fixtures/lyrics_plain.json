@@ -1,0 +1,14 @@
+{
+  "contents": {
+    "sectionListRenderer": {
+      "contents": [
+        {
+          "musicDescriptionShelfRenderer": {
+            "description": { "runs": [{ "text": "Line one\nLine two" }] },
+            "footer": { "runs": [{ "text": "Source: LyricFind" }] }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,88 @@
+{
+  "header": {
+    "musicImmersiveHeaderRenderer": {
+      "title": { "runs": [{ "text": "Aphex Twin" }] },
+      "monthlyListenerCount": { "runs": [{ "text": "3.4M monthly audience" }] },
+      "thumbnail": {
+        "musicThumbnailRenderer": {
+          "thumbnail": {
+            "thumbnails": [
+              { "url": "https://lh3.googleusercontent.com/aphex=w400-h400", "width": 400, "height": 400 }
+            ]
+          }
+        }
+      },
+      "playButton": {
+        "buttonRenderer": {
+          "navigationEndpoint": {
+            "watchEndpoint": {
+              "videoId": "UBS4Gi1y_nc",
+              "playlistId": "RDEM_aphex_shuffle",
+              "params": "wAEB8gECGAE="
+            }
+          }
+        }
+      },
+      "startRadioButton": {
+        "buttonRenderer": {
+          "navigationEndpoint": {
+            "watchPlaylistEndpoint": {
+              "playlistId": "RDAMPL_aphex_radio"
+            }
+          }
+        }
+      }
+    }
+  },
+  "contents": {
+    "singleColumnBrowseResultsRenderer": {
+      "tabs": [
+        {
+          "tabRenderer": {
+            "content": {
+              "sectionListRenderer": {
+                "contents": [
+                  {
+                    "musicShelfRenderer": {
+                      "title": { "runs": [{ "text": "Top songs" }] },
+                      "contents": [
+                        {
+                          "musicResponsiveListItemRenderer": {
+                            "flexColumns": [
+                              {
+                                "musicResponsiveListItemFlexColumnRenderer": {
+                                  "text": {
+                                    "runs": [
+                                      {
+                                        "text": "Avril 14th",
+                                        "navigationEndpoint": {
+                                          "watchEndpoint": {
+                                            "videoId": "MBFXJw7n-fU",
+                                            "playlistId": "OLAK5uy_drukqs"
+                                          }
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }
+                              },
+                              {
+                                "musicResponsiveListItemFlexColumnRenderer": {
+                                  "text": { "runs": [{ "text": "Aphex Twin" }, { "text": " • " }, { "text": "2:05" }] }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

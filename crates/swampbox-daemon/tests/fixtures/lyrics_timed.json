@@ -1,0 +1,35 @@
+{
+  "contents": {
+    "elementRenderer": {
+      "newElement": {
+        "type": {
+          "componentType": {
+            "model": {
+              "timedLyricsModel": {
+                "timedLyricsData": {
+                  "sourceMessage": "Source: Musixmatch",
+                  "timedLyricsData": [
+                    {
+                      "lyricLine": "Second line",
+                      "cueRange": {
+                        "startTimeMilliseconds": "5200",
+                        "endTimeMilliseconds": "9100"
+                      }
+                    },
+                    {
+                      "lyricLine": "First line",
+                      "cueRange": {
+                        "startTimeMilliseconds": 1000,
+                        "endTimeMilliseconds": 5000
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

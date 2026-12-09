@@ -48,11 +48,6 @@ BarWidget {
   onBarChanged: pushSettings()
   Component.onCompleted: pushSettings()
 
-  Commons.Translations {
-    id: strings
-    directory: Qt.resolvedUrl("i18n")
-  }
-
   // Popup state: "none" | "mini" | "library"
   property string openSurface: "none"
   property string requestedTab: "library"

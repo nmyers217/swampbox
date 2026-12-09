@@ -146,11 +146,12 @@ swampbox uninstall           # stop daemon & remove all local data/caches
 ```
 
 ### 📁 Repository layout & checks
-- `crates/swampbox-core` — shared models, RPC parser, XDG paths
-- `crates/swampbox-daemon` — native audio player (`player.rs`, `pw_shim.c`), InnerTube client, parsers, bundled `yt-dlp/ejs`, auth, MPRIS2, art proxy, Unix socket server
+- `crates/swampbox-core` — shared models (`Track`, `EqConfig`, `StartConfig`), RPC parser, XDG paths
+- `crates/swampbox-daemon` — native audio player (`player/`, `pw_shim.c`), playback engine (`engine/`), InnerTube client, parsers (`parse.rs` + golden fixtures), bundled `yt-dlp/ejs`, auth, MPRIS2, art proxy, Unix socket server
 - `crates/swampbox-cli` — single `swampbox` daemon + CLI binary
-- `manifest.json`, `Service.qml`, `BarWidget.qml`, `ui/`, `player/`, `panel/`, `views/`, `theme/`, `lib/`, `i18n/` — Omarchy 4.5+ QML plugin
+- `manifest.json`, `Service.qml`, `BarWidget.qml`, `ui/`, `player/`, `panel/`, `views/`, `theme/`, `lib/`, `i18n/` — Omarchy 4.5+ QML plugin with live `Commons.Translations` localization
 - `bin/swampbox` — auto-building launcher wrapper
+- `.github/workflows/ci.yml` — CI running `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and `node --test`
 
 Run the full check suite (formatting, Clippy `-D warnings`, Rust tests, JS model tests, `qmllint`, `omarchy plugin validate`, and `omarchy agent look plugin`):
 

@@ -1,5 +1,6 @@
 import QtQuick
 import "../lib/Model.js" as Model
+import "../theme" as SwampTheme
 import "../ui" as UI
 
 // Dated YouTube Music listening history view.
@@ -64,12 +65,12 @@ Item {
 
     UI.CrispText {
       anchors.horizontalCenter: parent.horizontalCenter
-      text: "Sign in to view your listening history"
+      text: SwampTheme.Strings.t("history.signInPrompt")
       role: "title"
     }
     UI.HitButton {
       anchors.horizontalCenter: parent.horizontalCenter
-      label: "Sign in to YouTube Music"
+      label: SwampTheme.Strings.t("library.signInButton")
       solid: true
       onClicked: if (root.svc) root.svc.beginSignIn()
     }
@@ -87,7 +88,7 @@ Item {
       UI.CrispText {
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
-        text: "Listening History"
+        text: SwampTheme.Strings.t("history.title")
         role: "heading"
       }
 
@@ -97,7 +98,7 @@ Item {
         glyph: "forward"
         glyphSize: 13
         circular: true
-        tooltip: "Refresh history"
+        tooltip: SwampTheme.Strings.t("history.refresh")
         onClicked: root.loadHistory()
       }
     }
@@ -108,7 +109,7 @@ Item {
       height: Math.max(120, parent.height - 34)
       rows: root.rows
       loading: root.loading
-      emptyText: "No listening history yet"
+      emptyText: SwampTheme.Strings.t("history.empty")
       onActivateItem: function(r) { root.activateItem(r) }
       onPlayNextItem: function(it) { root.playNextItem(it) }
       onAddToQueueItem: function(it) { root.addToQueueItem(it) }

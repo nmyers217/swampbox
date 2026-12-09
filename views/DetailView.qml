@@ -77,7 +77,7 @@ Item {
 
       UI.HitButton {
         glyph: "back"
-        label: "Back"
+        label: SwampTheme.Strings.t("nav.back")
         glyphSize: 14
         onClicked: root.backRequested()
       }
@@ -85,7 +85,7 @@ Item {
       UI.CrispText {
         anchors.verticalCenter: parent.verticalCenter
         width: Math.max(80, parent.width - 90)
-        text: root.detail ? (root.detail.title || "") : "Loading…"
+        text: root.detail ? (root.detail.title || "") : SwampTheme.Strings.t("detail.loading")
         role: "title"
       }
     }
@@ -147,7 +147,7 @@ Item {
             UI.HitButton {
               visible: root.realPlaylistId !== "" || (!!root.detail && root.detail.tracks && root.detail.tracks.length > 0)
               glyph: "play"
-              label: "Play"
+              label: SwampTheme.Strings.t("transport.play")
               glyphSize: 13
               solid: true
               onClicked: {
@@ -168,7 +168,7 @@ Item {
             UI.HitButton {
               visible: root.realPlaylistId !== "" || (!!root.detail && !!root.detail.shuffle)
               glyph: "shuffle"
-              label: "Shuffle"
+              label: SwampTheme.Strings.t("transport.shuffle")
               glyphSize: 13
               onClicked: {
                 if (!root.svc || !root.detail) return
@@ -187,7 +187,7 @@ Item {
             UI.HitButton {
               visible: !!root.detail && !!root.detail.radio
               glyph: "radio"
-              label: "Radio"
+              label: SwampTheme.Strings.t("detail.radio")
               glyphSize: 13
               onClicked: {
                 if (!root.svc || !root.detail || !root.detail.radio) return
@@ -206,7 +206,7 @@ Item {
       height: Math.max(120, parent.height - (root.detail ? 166 : 42) - (moreTracksBtn.visible ? 36 : 0))
       rows: root.rows
       loading: root.loading
-      emptyText: "No tracks found"
+      emptyText: SwampTheme.Strings.t("detail.noTracks")
       onActivateItem: function(row) {
         if (!row || !row.item) return
         // Ensure playlist tracks play inside this real playlist (never Radio mode!)
@@ -227,7 +227,9 @@ Item {
       id: moreTracksBtn
       visible: !!root.detail && !!root.detail.continuation
       anchors.horizontalCenter: parent.horizontalCenter
-      label: root.loadingMore ? "Loading more tracks…" : "Load more tracks"
+      label: root.loadingMore
+        ? SwampTheme.Strings.t("detail.loadingMore")
+        : SwampTheme.Strings.t("detail.loadMore")
       enabled: !root.loadingMore
       onClicked: root.loadMoreTracks()
     }

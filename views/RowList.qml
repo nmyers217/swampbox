@@ -230,7 +230,7 @@ Item {
           anchors.rightMargin: 4
           anchors.bottom: parent.bottom
           anchors.bottomMargin: 2
-          label: "See all"
+          label: SwampTheme.Strings.t("row.seeAll")
           onClicked: root.openMore(rowDelegate.modelData.more, rowDelegate.modelData.moreParams || "")
         }
       }
@@ -394,37 +394,37 @@ Item {
 
               RowBtn {
                 visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.automix && !rowDelegate.modelData.current && rowDelegate.modelData.queueIndex > 0
-                glyph: "up"; tooltip: "Move up"
+                glyph: "up"; tooltip: SwampTheme.Strings.t("row.moveUp")
                 onClicked: root.moveQueueItem(rowDelegate.modelData.queueIndex, rowDelegate.modelData.queueIndex - 1)
               }
               RowBtn {
                 visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.automix && !rowDelegate.modelData.current
-                glyph: "down"; tooltip: "Move down"
+                glyph: "down"; tooltip: SwampTheme.Strings.t("row.moveDown")
                 onClicked: root.moveQueueItem(rowDelegate.modelData.queueIndex, rowDelegate.modelData.queueIndex + 1)
               }
               RowBtn {
                 visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.current
-                glyph: "close"; tooltip: "Remove from queue"
+                glyph: "close"; tooltip: SwampTheme.Strings.t("row.removeFromQueue")
                 onClicked: root.removeQueueItem(rowDelegate.modelData.queueIndex, !!rowDelegate.modelData.automix)
               }
               RowBtn {
                 visible: !root.queueMode && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "play-next"; tooltip: "Play next"
+                glyph: "play-next"; tooltip: SwampTheme.Strings.t("row.playNext")
                 onClicked: root.playNextItem(rowDelegate.modelData.item)
               }
               RowBtn {
                 visible: !root.queueMode && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "plus"; tooltip: "Add to queue"
+                glyph: "plus"; tooltip: SwampTheme.Strings.t("row.addToQueue")
                 onClicked: root.addToQueueItem(rowDelegate.modelData.item)
               }
               RowBtn {
                 visible: rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "playlist-add"; tooltip: "Save to playlist"
+                glyph: "playlist-add"; tooltip: SwampTheme.Strings.t("row.saveToPlaylist")
                 onClicked: root.saveToPlaylistItem(rowDelegate.modelData.item)
               }
               RowBtn {
                 visible: !root.queueMode && rowDelegate.isItem && (!!rowDelegate.modelData.item.videoId || !!rowDelegate.modelData.item.radio)
-                glyph: "radio"; tooltip: "Start radio"
+                glyph: "radio"; tooltip: SwampTheme.Strings.t("row.startRadio")
                 onClicked: root.radioItem(rowDelegate.modelData.item)
               }
             }

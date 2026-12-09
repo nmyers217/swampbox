@@ -150,10 +150,10 @@ UI.GlassPopup {
         UI.CrispText {
           anchors.verticalCenter: parent.verticalCenter
           text: (root.svc && root.svc.startingDaemon && !root.svc.connected)
-            ? "Starting Swampbox…"
+            ? SwampTheme.Strings.t("app.starting")
             : ((root.svc && root.svc.engine.status !== "ready")
               ? Model.engineLine(root.svc.engine, root.svc.account)
-              : "Swampbox")
+              : SwampTheme.Strings.t("app.name"))
           role: "caption"
           font.weight: Font.Bold
           color: SwampTheme.Palette.secondary
@@ -168,16 +168,20 @@ UI.GlassPopup {
         IconBtn {
           visible: !root.compact; glyphSize: 14
           glyph: root.artworkStyle === "dial" ? "grid" : "radio"
-          tooltip: root.artworkStyle === "dial" ? "Switch to Cover Flow" : "Switch to CD Wheel"
+          tooltip: root.artworkStyle === "dial"
+            ? SwampTheme.Strings.t("player.switchCoverFlow")
+            : SwampTheme.Strings.t("player.switchCdWheel")
           onClicked: root.toggleArtworkStyle()
         }
         IconBtn {
           glyphSize: 14; glyph: root.compact ? "expand" : "shrink"
-          tooltip: root.compact ? "Expand player" : "Compact player"
+          tooltip: root.compact
+            ? SwampTheme.Strings.t("player.expand")
+            : SwampTheme.Strings.t("player.compact")
           onClicked: root.toggleSize()
         }
-        IconBtn { glyphSize: 14; glyph: "search"; tooltip: "Open Library & Search"; onClicked: root.openLibraryRequested("home") }
-        IconBtn { glyphSize: 14; glyph: "gear"; tooltip: "Settings"; onClicked: root.openLibraryRequested("settings") }
+        IconBtn { glyphSize: 14; glyph: "search"; tooltip: SwampTheme.Strings.t("player.openLibrarySearch"); onClicked: root.openLibraryRequested("home") }
+        IconBtn { glyphSize: 14; glyph: "gear"; tooltip: SwampTheme.Strings.t("nav.settings"); onClicked: root.openLibraryRequested("settings") }
       }
     }
 
@@ -201,10 +205,10 @@ UI.GlassPopup {
           anchors.verticalCenter: parent.verticalCenter
           width: Math.max(40, parent.width - (noticeBtn.visible ? noticeBtn.implicitWidth + 10 : 0))
           text: (root.svc && root.svc.startingDaemon && !root.svc.connected)
-            ? "Starting Swampbox…"
+            ? SwampTheme.Strings.t("app.starting")
             : ((!root.svc || !root.svc.engineReady)
               ? Model.engineLine(root.svc ? root.svc.engine : null, root.svc ? root.svc.account : null)
-              : "Sign in for your library & playlists")
+              : SwampTheme.Strings.t("player.signInBanner"))
           role: "caption"
           font.weight: Font.Bold
         }
@@ -213,7 +217,9 @@ UI.GlassPopup {
           id: noticeBtn
           visible: !(root.svc && root.svc.startingDaemon && !root.svc.connected)
           anchors.verticalCenter: parent.verticalCenter
-          label: (!root.svc || root.svc.engine.status === "stopped") ? "Start" : "Sign in"
+          label: (!root.svc || root.svc.engine.status === "stopped")
+            ? SwampTheme.Strings.t("player.start")
+            : SwampTheme.Strings.t("player.signIn")
           solid: true
           onClicked: {
             if (!root.svc) return
@@ -269,14 +275,14 @@ UI.GlassPopup {
       UI.CrispText {
         width: parent.width
         horizontalAlignment: Text.AlignHCenter
-        text: (root.svc && root.svc.hasTrack) ? root.svc.trackTitle : "Nothing playing"
+        text: (root.svc && root.svc.hasTrack) ? root.svc.trackTitle : SwampTheme.Strings.t("player.nothingPlaying")
         role: "hero"
       }
 
       UI.CrispText {
         width: parent.width
         horizontalAlignment: Text.AlignHCenter
-        text: (root.svc && root.svc.hasTrack) ? root.svc.trackArtist : "Open Library to play a track or playlist"
+        text: (root.svc && root.svc.hasTrack) ? root.svc.trackArtist : SwampTheme.Strings.t("player.openLibraryHint")
         role: "meta"
       }
     }
@@ -301,13 +307,13 @@ UI.GlassPopup {
 
         UI.CrispText {
           width: parent.width
-          text: (root.svc && root.svc.hasTrack) ? root.svc.trackTitle : "Nothing playing"
+          text: (root.svc && root.svc.hasTrack) ? root.svc.trackTitle : SwampTheme.Strings.t("player.nothingPlaying")
           role: "title"
         }
 
         UI.CrispText {
           width: parent.width
-          text: (root.svc && root.svc.hasTrack) ? root.svc.trackArtist : "Click Search to browse YouTube Music"
+          text: (root.svc && root.svc.hasTrack) ? root.svc.trackArtist : SwampTheme.Strings.t("player.searchHint")
           role: "meta"
         }
       }
@@ -327,22 +333,22 @@ UI.GlassPopup {
       anchors.horizontalCenter: parent.horizontalCenter
       spacing: 6
 
-      IconBtn { glyph: "list"; tooltip: "Library"; onClicked: root.openLibraryRequested("library") }
-      IconBtn { glyph: "queue"; active: root.activeDrawer === "queue"; tooltip: "Quick Queue"; onClicked: root.toggleDrawer("queue") }
-      IconBtn { glyph: "lyrics"; tooltip: "Lyrics"; onClicked: root.openLibraryRequested("lyrics") }
+      IconBtn { glyph: "list"; tooltip: SwampTheme.Strings.t("nav.library"); onClicked: root.openLibraryRequested("library") }
+      IconBtn { glyph: "queue"; active: root.activeDrawer === "queue"; tooltip: SwampTheme.Strings.t("player.quickQueue"); onClicked: root.toggleDrawer("queue") }
+      IconBtn { glyph: "lyrics"; tooltip: SwampTheme.Strings.t("nav.lyrics"); onClicked: root.openLibraryRequested("lyrics") }
       IconBtn {
         glyph: "more"
         active: root.activeDrawer === "eq" || (!!root.svc && String(root.svc.setting("eqEnabled", false)) === "true")
-        tooltip: "10-Band Equalizer"
+        tooltip: SwampTheme.Strings.t("player.equalizer")
         onClicked: root.toggleDrawer("eq")
       }
       IconBtn {
         glyph: "sleep"
         active: root.activeDrawer === "sleep" || (!!root.svc && (root.svc.sleepEndOfTrack || root.svc.sleepRemainingSec > 0))
-        tooltip: "Sleep Timer"
+        tooltip: SwampTheme.Strings.t("player.sleepTimer")
         onClicked: root.toggleDrawer("sleep")
       }
-      IconBtn { glyph: "output"; active: root.activeDrawer === "output"; tooltip: "PipeWire Audio Output"; onClicked: root.toggleDrawer("output") }
+      IconBtn { glyph: "output"; active: root.activeDrawer === "output"; tooltip: SwampTheme.Strings.t("player.pipewireOutput"); onClicked: root.toggleDrawer("output") }
     }
 
     // ---- Expandable Inline Drawers ----

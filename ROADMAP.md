@@ -11,22 +11,19 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 ## Desktop Polish & Power-User Features
 
 - [ ] **Crossfade & silence trimming** — Optional Settings toggles for configurable track crossfade (e.g. 1–12 s overlap) and start/end silence trimming (skipping near-zero PCM below a threshold), kept off by default to preserve album pacing.
-- [ ] **Live audio visualizer** — Subtle spectrum/waveform bar in the mini-player fed directly from `player.rs`'s PCM stream.
+- [ ] **Live audio visualizer** — Subtle spectrum/waveform bar in the mini-player fed directly from `player/`'s PCM stream.
 - [ ] **ListenBrainz / Last.fm scrobbling** — Optional toggle in Settings for lightweight native scrobbling.
 - [ ] **Discord Rich Presence** — Optional toggle over local Discord IPC.
 - [ ] **Offline track caching** — Pin liked songs or playlists locally for offline playback.
 
-## Tech Debt & Maintenance
-
-- [ ] **GitHub Actions CI** — Run `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, and `node --test` on every push and PR.
-- [ ] **Golden fixture tests for `parse.rs` & queue tests for `engine.rs`** — Add snapshot tests for InnerTube responses (`search`, `album`, `playlist`, `artist`, `watch`, `lyrics`) and unit tests for queue operations (`add`, `move`, `remove`, `shuffle`) so YouTube schema changes are caught fast.
-- [ ] **Typed `Track` struct in `engine.rs`** — Replace `Vec<serde_json::Value>` in `QueueState` with a typed `Track` struct to eliminate repeated `.get("videoId").and_then(Value::as_str)` lookups.
-- [ ] **Split `engine.rs` and `player.rs` into submodules** — Separate `player.rs` (DSP/EQ, SPSC ring, HTTP range source, PipeWire FFI) and `engine.rs` (queue/playback, InnerTube handlers, persistence) into smaller focused modules.
-- [ ] **Resolve `i18n/en.json` usage** — `BarWidget.qml` loads `i18n/en.json`, but QML strings are currently hardcoded English; either wire translations through or drop the unused scaffolding.
-- [ ] **Sync version strings** — Replace hardcoded `"Swampbox/2.0"` user-agent in `art.rs` with `swampbox_core::VERSION` and keep `Cargo.toml` / `manifest.json` / `Model.js` versions in lockstep.
-
 ## Recently Shipped
 
+- [x] **GitHub Actions CI** — Added `.github/workflows/ci.yml` running `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `node --test lib/tests/*.test.mjs` on push and PR.
+- [x] **Golden fixture tests (`parse.rs`) & queue unit tests (`engine/queue.rs`)** — Added InnerTube fixture tests (`search`, `album`, `playlist`, `artist`, `watch`, `lyrics`) and unit tests for queue `add`, `move`, `remove`, `shuffle`, and `next_track_target`.
+- [x] **Typed `Track` struct in `swampbox-core` & `engine`** — Replaced `Vec<serde_json::Value>` in `QueueState` and `PersistedPlayback` with typed `Track` / `TrackRef` structs while preserving exact JSON wire and disk compatibility.
+- [x] **Split `engine.rs` and `player.rs` into focused submodules** — Modularized `player/` (`ring`, `dsp`, `pipewire`, `http_source`, `decoder`, `mod`) and `engine/` (`queue`, `persistence`, `handlers`, `mod`) with `unsafe_code` isolated to FFI/ring modules.
+- [x] **Wire `i18n/en.json` localization across QML** — Added `SwampTheme.Strings` singleton (`Commons.Translations`) backed by a complete `i18n/en.json` catalog (including CLDR plural entries) and wired all user-facing strings across Mini-Player, Drawers, Library Panel, and views, with an automated test verifying key coverage.
+- [x] **Sync version strings** — Replaced hardcoded `"Swampbox/2.0"` user-agent in `art.rs` and `"3.0.0-native"` in `engine` with `CARGO_PKG_VERSION` / `swampbox_core::VERSION`, plus a lockstep test covering `Cargo.toml`, `manifest.json`, and `lib/Model.js`.
 - [x] **Gapless playback & next-track prefetch** — Pre-resolves the next track's stream URL and buffers its first 256 KB chunk ~15 s before track end for sample-accurate gapless transitions and instant skips.
 - [x] **Per-track loudness normalization (`loudnessDb`)** — Reads per-format / `audioConfig.loudnessDb` from InnerTube's `/player` response and applies attenuate-only `-14 LUFS` normalization in `player.rs` (with a live Settings toggle).
 - [x] **Auto-heal expired stream URLs after long pauses** — Catches HTTP 403/410 from expired `googlevideo.com` URLs on resume, transparently re-resolves the track, and seeks back to the saved timestamp.

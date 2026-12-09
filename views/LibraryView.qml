@@ -1,5 +1,6 @@
 import QtQuick
 import "../lib/Model.js" as Model
+import "../theme" as SwampTheme
 import "../ui" as UI
 
 // Full Library view: Playlists, Liked Songs, Albums, and Artists with Grid/List toggle.
@@ -94,13 +95,13 @@ Item {
 
     UI.CrispText {
       anchors.horizontalCenter: parent.horizontalCenter
-      text: "Sign in to view your YouTube Music library"
+      text: SwampTheme.Strings.t("library.signInPrompt")
       role: "title"
     }
 
     UI.HitButton {
       anchors.horizontalCenter: parent.horizontalCenter
-      label: "Sign in to YouTube Music"
+      label: SwampTheme.Strings.t("library.signInButton")
       solid: true
       onClicked: if (root.svc) root.svc.beginSignIn()
     }
@@ -122,10 +123,10 @@ Item {
 
         Repeater {
           model: [
-            { key: "playlists", label: "Playlists" },
-            { key: "songs", label: "Liked Songs" },
-            { key: "albums", label: "Albums" },
-            { key: "artists", label: "Artists" }
+            { key: "playlists", label: SwampTheme.Strings.t("library.tab.playlists") },
+            { key: "songs", label: SwampTheme.Strings.t("library.tab.songs") },
+            { key: "albums", label: SwampTheme.Strings.t("library.tab.albums") },
+            { key: "artists", label: SwampTheme.Strings.t("library.tab.artists") }
           ]
           delegate: UI.HitButton {
             required property var modelData
@@ -147,7 +148,9 @@ Item {
           glyph: root.gridMode ? "list" : "grid"
           glyphSize: 14
           circular: true
-          tooltip: root.gridMode ? "List view" : "Grid view"
+          tooltip: root.gridMode
+            ? SwampTheme.Strings.t("library.listView")
+            : SwampTheme.Strings.t("library.gridView")
           onClicked: root.gridMode = !root.gridMode
         }
 
@@ -155,7 +158,7 @@ Item {
           glyph: "forward"
           glyphSize: 14
           circular: true
-          tooltip: "Refresh library"
+          tooltip: SwampTheme.Strings.t("library.refresh")
           onClicked: root.loadSection(root.section, true)
         }
       }
@@ -167,7 +170,7 @@ Item {
       height: Math.max(120, parent.height - 38)
       rows: root.computedRows
       loading: root.loading
-      emptyText: "Nothing saved in " + root.section
+      emptyText: SwampTheme.Strings.t("library.empty").arg(SwampTheme.Strings.t("library.tab." + root.section))
       onActivateItem: function(r) { root.activateItem(r) }
       onPlayNextItem: function(it) { root.playNextItem(it) }
       onAddToQueueItem: function(it) { root.addToQueueItem(it) }

@@ -1,5 +1,6 @@
 import QtQuick
 import "../lib/Model.js" as Model
+import "../theme" as SwampTheme
 import "../ui" as UI
 
 // Full Apple-style Queue view: Now Playing, Up Next, Autoplay, reorder, remove, jump, and continuation paging.
@@ -64,7 +65,7 @@ Item {
 
         UI.HitButton {
           glyph: "shuffle"
-          label: "Shuffle"
+          label: SwampTheme.Strings.t("transport.shuffle")
           glyphSize: 13
           active: !!root.svc && root.svc.shuffled
           solid: !!root.svc && root.svc.shuffled
@@ -73,7 +74,7 @@ Item {
 
         UI.HitButton {
           glyph: (root.svc && root.svc.repeatMode === "ONE") ? "repeat-one" : "repeat"
-          label: root.svc ? Model.repeatLabel(root.svc.repeatMode) : "Repeat"
+          label: root.svc ? Model.repeatLabel(root.svc.repeatMode) : SwampTheme.Strings.t("transport.repeat")
           glyphSize: 13
           active: !!root.svc && root.svc.repeatMode !== "NONE"
           solid: !!root.svc && root.svc.repeatMode !== "NONE"
@@ -85,7 +86,9 @@ Item {
         visible: !!root.svc && root.svc.queue && root.svc.queue.more === true
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        label: root.loadingMore ? "Loading…" : "Load more"
+        label: root.loadingMore
+          ? SwampTheme.Strings.t("queue.loading")
+          : SwampTheme.Strings.t("queue.loadMore")
         enabled: !root.loadingMore
         onClicked: {
           if (!root.svc) return
@@ -104,7 +107,7 @@ Item {
       height: Math.max(120, parent.height - 38)
       rows: root.queueRows
       queueMode: true
-      emptyText: "Nothing queued yet — play a song or playlist from Home or Library"
+      emptyText: SwampTheme.Strings.t("queue.empty")
       onActivateItem: function(row) {
         if (!root.svc || !row) return
         if (typeof row.queueIndex === "number") {

@@ -1,0 +1,96 @@
+{
+  "contents": {
+    "twoColumnBrowseResultsRenderer": {
+      "tabs": [
+        {
+          "tabRenderer": {
+            "content": {
+              "sectionListRenderer": {
+                "contents": [
+                  {
+                    "musicResponsiveHeaderRenderer": {
+                      "title": { "runs": [{ "text": "Late Night Coding" }] },
+                      "secondSubtitle": { "runs": [{ "text": "2 songs" }, { "text": " • " }, { "text": "8 minutes" }] },
+                      "straplineTextOne": { "runs": [{ "text": "ogremagi" }] },
+                      "thumbnail": {
+                        "musicThumbnailRenderer": {
+                          "thumbnail": {
+                            "thumbnails": [
+                              { "url": "https://lh3.googleusercontent.com/pl_cover=w226-h226", "width": 226, "height": 226 }
+                            ]
+                          }
+                        }
+                      },
+                      "buttons": [
+                        {
+                          "musicPlayButtonRenderer": {
+                            "playNavigationEndpoint": {
+                              "watchEndpoint": {
+                                "playlistId": "PL_late_night"
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "secondaryContents": {
+        "sectionListRenderer": {
+          "contents": [
+            {
+              "musicPlaylistShelfRenderer": {
+                "playlistId": "PL_late_night",
+                "contents": [
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "flexColumns": [
+                        {
+                          "musicResponsiveListItemFlexColumnRenderer": {
+                            "text": {
+                              "runs": [
+                                {
+                                  "text": "Windowlicker",
+                                  "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                      "videoId": "UBS4Gi1y_nc",
+                                      "playlistId": "RDAMVMUBS4Gi1y_nc"
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "musicResponsiveListItemFlexColumnRenderer": {
+                            "text": { "runs": [{ "text": "Aphex Twin" }] }
+                          }
+                        }
+                      ],
+                      "fixedColumns": [
+                        {
+                          "musicResponsiveListItemFixedColumnRenderer": {
+                            "text": { "runs": [{ "text": "6:07" }] }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "continuations": [
+                  { "nextContinuationData": { "continuation": "CONT_PL_2" } }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
