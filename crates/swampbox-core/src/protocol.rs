@@ -1,13 +1,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::error::{ErrorCode, Result, SwampboxError};
-use crate::model::{
-    EqConfig, LibrarySection, LikeStatus, QueueAddMode, RepeatMode, SearchFilter, StartConfig,
-    Track, TransportAction,
-};
+use crate::error::{Result, SwampboxError};
+use crate::model::EqConfig;
 
 pub const MAX_RPC_LINE_BYTES: usize = 1 << 20;
+
+pub type JsonObj = Map<String, Value>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -63,397 +62,15 @@ impl ServerEvent {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PlayArgs {
-    pub video_id: Option<String>,
-    pub playlist_id: Option<String>,
-    pub params: Option<String>,
-    pub shuffle: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct QueueAddArgs {
-    pub video_id: Option<String>,
-    pub playlist_id: Option<String>,
-    pub mode: QueueAddMode,
-}
-
-#[derive(Debug, Clone)]
-pub struct OfflinePinArgs {
-    pub video_id: Option<String>,
-    pub track: Option<Track>,
-    pub collection_id: Option<String>,
-    pub kind: Option<String>,
-    pub title: Option<String>,
-    pub subtitle: Option<String>,
-    pub thumb: Option<String>,
-    pub playlist_id: Option<String>,
-    pub tracks: Vec<Track>,
-}
-
-#[derive(Debug, Clone)]
-pub struct OfflineUnpinArgs {
-    pub video_id: Option<String>,
-    pub collection_id: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct OfflinePlayArgs {
-    pub collection_id: Option<String>,
-    pub video_id: Option<String>,
-    pub shuffle: bool,
-}
-
-#[derive(Debug, Clone)]
-pub enum Command {
-    Hello,
-    BridgeQuit,
-    EngineStart,
-    EngineStop,
-    EngineRestart,
-    SigninBegin,
-    SigninCancel,
-    AccountList,
-    AccountSelect {
-        page_id: Option<String>,
-    },
-    Signout,
-    Art {
-        url: String,
-    },
-    CacheClear,
-    ProfileErase,
-    StartSet {
-        config: StartConfig,
-    },
-    AudioMove {
-        sink: String,
-    },
-    VisualizerSubscribe {
-        enabled: bool,
-    },
-    State,
-    Transport {
-        action: TransportAction,
-    },
-    Seek {
-        seconds: f64,
-    },
-    Volume {
-        level: u8,
-    },
-    Mute {
-        muted: bool,
-    },
-    Repeat {
-        mode: RepeatMode,
-    },
-    Shuffle,
-    Play {
-        args: PlayArgs,
-        is_radio: bool,
-    },
-    Search {
-        q: String,
-        filter: Option<SearchFilter>,
-        continuation: Option<String>,
-    },
-    Suggest {
-        q: String,
-    },
-    Browse {
-        id: String,
-        continuation: Option<String>,
-    },
-    Home,
-    Library {
-        section: LibrarySection,
-    },
-    Queue,
-    QueueAdd(QueueAddArgs),
-    QueueMove {
-        from: usize,
-        to: usize,
-    },
-    QueueRemove {
-        index: usize,
-    },
-    QueueJump {
-        index: usize,
-    },
-    QueueMore,
-    Like {
-        video_id: String,
-        status: LikeStatus,
-    },
-    Lyrics {
-        video_id: String,
-    },
-    PlaylistCreate {
-        title: String,
-        video_ids: Vec<String>,
-    },
-    PlaylistOptions {
-        video_id: String,
-    },
-    PlaylistAdd {
-        playlist_id: String,
-        video_id: String,
-        force: bool,
-    },
-    EqSet {
-        eq: EqConfig,
-    },
-    AccountInfo,
-    OfflineStatus,
-    OfflinePin(Box<OfflinePinArgs>),
-    OfflineUnpin(OfflineUnpinArgs),
-    OfflinePlay(OfflinePlayArgs),
-    OfflineClear,
-}
-
-type JsonObj = Map<String, Value>;
-
-impl Command {
-    pub fn parse(op: &str, raw_args: &Value) -> Result<Self> {
-        let empty = Map::new();
-        let obj = match raw_args {
-            Value::Null => &empty,
-            Value::Object(map) => map,
-            _ => return Err(SwampboxError::bad_args("args must be an object")),
-        };
-
-        match op {
-            "hello" => Ok(Self::Hello),
-            "bridge.quit" => Ok(Self::BridgeQuit),
-            "engine.start" => Ok(Self::EngineStart),
-            "engine.stop" => Ok(Self::EngineStop),
-            "engine.restart" => Ok(Self::EngineRestart),
-            "signin.begin" => Ok(Self::SigninBegin),
-            "signin.cancel" => Ok(Self::SigninCancel),
-            "account.list" => Ok(Self::AccountList),
-            "account.select" => Ok(Self::AccountSelect {
-                page_id: opt_str(obj, "pageId", 128)?,
-            }),
-            "signout" => Ok(Self::Signout),
-            "art" => Ok(Self::Art {
-                url: req_str(obj, "url", 2048)?,
-            }),
-            "cache.clear" => Ok(Self::CacheClear),
-            "profile.erase" => Ok(Self::ProfileErase),
-            "start.set" => Ok(Self::StartSet {
-                config: StartConfig::deserialize(Value::Object(obj.clone()))
-                    .map_err(|e| SwampboxError::bad_args(format!("start.set: {e}")))?,
-            }),
-            "audio.move" => {
-                let sink = req_str(obj, "sink", 256)?;
-                if !sink
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
-                {
-                    return Err(SwampboxError::bad_args("invalid sink name"));
-                }
-                Ok(Self::AudioMove { sink })
-            }
-            "visualizer.subscribe" => Ok(Self::VisualizerSubscribe {
-                enabled: opt_bool(obj, "enabled")?.unwrap_or(true),
-            }),
-            "state" => Ok(Self::State),
-            "transport" => Ok(Self::Transport {
-                action: parse_enum(obj, "action")?,
-            }),
-            "seek" => Ok(Self::Seek {
-                seconds: req_f64(obj, "seconds", 0.0, 86_400.0)?,
-            }),
-            "volume" => Ok(Self::Volume {
-                level: req_usize(obj, "level", 100)? as u8,
-            }),
-            "mute" => Ok(Self::Mute {
-                muted: obj
-                    .get("muted")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| SwampboxError::bad_args("muted"))?,
-            }),
-            "repeat" => Ok(Self::Repeat {
-                mode: parse_enum(obj, "mode")?,
-            }),
-            "shuffle" => Ok(Self::Shuffle),
-            "play" | "radio" => {
-                let video_id = opt_id(obj, "videoId", validate_video_id)?;
-                let playlist_id = opt_id(obj, "playlistId", validate_list_id)?;
-                if video_id.is_none() && playlist_id.is_none() {
-                    return Err(SwampboxError::bad_args(format!(
-                        "{op} requires videoId or playlistId"
-                    )));
-                }
-                Ok(Self::Play {
-                    args: PlayArgs {
-                        video_id,
-                        playlist_id,
-                        params: opt_str(obj, "params", 200)?,
-                        shuffle: opt_bool(obj, "shuffle")?.unwrap_or(false),
-                    },
-                    is_radio: op == "radio",
-                })
-            }
-            "search" => {
-                let continuation = opt_str(obj, "continuation", 1024)?;
-                let q = if continuation.is_some() {
-                    opt_str(obj, "q", 200)?.unwrap_or_default()
-                } else {
-                    req_str(obj, "q", 200)?
-                };
-                let filter = match obj.get("filter") {
-                    Some(v) if !v.is_null() && v != "" => Some(parse_enum(obj, "filter")?),
-                    _ => None,
-                };
-                Ok(Self::Search {
-                    q,
-                    filter,
-                    continuation,
-                })
-            }
-            "suggest" => Ok(Self::Suggest {
-                q: req_str(obj, "q", 200)?,
-            }),
-            "browse" => Ok(Self::Browse {
-                id: req_id(obj, "id", validate_browse_id)?,
-                continuation: opt_str(obj, "continuation", 1024)?,
-            }),
-            "home" => Ok(Self::Home),
-            "library" => Ok(Self::Library {
-                section: parse_enum(obj, "section")?,
-            }),
-            "queue" => Ok(Self::Queue),
-            "queue.add" => {
-                let video_id = opt_id(obj, "videoId", validate_video_id)?;
-                let playlist_id = opt_id(obj, "playlistId", validate_list_id)?;
-                if video_id.is_none() && playlist_id.is_none() {
-                    return Err(SwampboxError::bad_args(
-                        "queue.add requires videoId or playlistId",
-                    ));
-                }
-                let mode = if obj.contains_key("mode") {
-                    parse_enum(obj, "mode")?
-                } else {
-                    QueueAddMode::End
-                };
-                Ok(Self::QueueAdd(QueueAddArgs {
-                    video_id,
-                    playlist_id,
-                    mode,
-                }))
-            }
-            "queue.move" => Ok(Self::QueueMove {
-                from: req_usize(obj, "from", 10_000)?,
-                to: req_usize(obj, "to", 10_000)?,
-            }),
-            "queue.remove" => Ok(Self::QueueRemove {
-                index: req_usize(obj, "index", 10_000)?,
-            }),
-            "queue.jump" => Ok(Self::QueueJump {
-                index: req_usize(obj, "index", 10_000)?,
-            }),
-            "queue.more" => Ok(Self::QueueMore),
-            "like" => Ok(Self::Like {
-                video_id: req_id(obj, "videoId", validate_video_id)?,
-                status: parse_enum(obj, "status")?,
-            }),
-            "lyrics" => Ok(Self::Lyrics {
-                video_id: req_id(obj, "videoId", validate_video_id)?,
-            }),
-            "playlist.create" => {
-                let title = req_str(obj, "title", 150)?;
-                let mut video_ids = Vec::new();
-                if let Some(arr) = obj.get("videoIds").and_then(Value::as_array) {
-                    if arr.len() > 50 {
-                        return Err(SwampboxError::bad_args("too many videoIds"));
-                    }
-                    for item in arr {
-                        let s = item
-                            .as_str()
-                            .ok_or_else(|| SwampboxError::bad_args("videoIds must be strings"))?;
-                        validate_video_id(s)?;
-                        video_ids.push(s.to_string());
-                    }
-                }
-                Ok(Self::PlaylistCreate { title, video_ids })
-            }
-            "playlist.options" => Ok(Self::PlaylistOptions {
-                video_id: req_id(obj, "videoId", validate_video_id)?,
-            }),
-            "playlist.add" => Ok(Self::PlaylistAdd {
-                playlist_id: req_id(obj, "playlistId", validate_list_id)?,
-                video_id: req_id(obj, "videoId", validate_video_id)?,
-                force: opt_bool(obj, "force")?.unwrap_or(false),
-            }),
-            "eq.set" => Ok(Self::EqSet {
-                eq: parse_eq_config(obj)?,
-            }),
-            "account.info" => Ok(Self::AccountInfo),
-            "offline.status" => Ok(Self::OfflineStatus),
-            "offline.pin" => parse_offline_pin(obj),
-            "offline.unpin" => {
-                let video_id = opt_id(obj, "videoId", validate_video_id)?;
-                let collection_id = opt_id(obj, "collectionId", validate_browse_id)?;
-                if video_id.is_none() && collection_id.is_none() {
-                    return Err(SwampboxError::bad_args(
-                        "offline.unpin requires videoId or collectionId",
-                    ));
-                }
-                Ok(Self::OfflineUnpin(OfflineUnpinArgs {
-                    video_id,
-                    collection_id,
-                }))
-            }
-            "offline.play" => Ok(Self::OfflinePlay(OfflinePlayArgs {
-                collection_id: opt_id(obj, "collectionId", validate_browse_id)?,
-                video_id: opt_id(obj, "videoId", validate_video_id)?,
-                shuffle: opt_bool(obj, "shuffle")?.unwrap_or(false),
-            })),
-            "offline.clear" => Ok(Self::OfflineClear),
-            _ => Err(SwampboxError::new(
-                ErrorCode::UnknownOp,
-                format!("unknown op: {op}"),
-            )),
-        }
+pub fn as_obj<'a>(raw: &'a Value, empty: &'a JsonObj) -> Result<&'a JsonObj> {
+    match raw {
+        Value::Null => Ok(empty),
+        Value::Object(map) => Ok(map),
+        _ => Err(SwampboxError::bad_args("args must be an object")),
     }
 }
 
-fn parse_offline_pin(obj: &JsonObj) -> Result<Command> {
-    let video_id = opt_id(obj, "videoId", validate_video_id)?;
-    let collection_id = opt_id(obj, "collectionId", validate_browse_id)?;
-    if video_id.is_none() && collection_id.is_none() {
-        return Err(SwampboxError::bad_args(
-            "offline.pin requires videoId or collectionId",
-        ));
-    }
-    let track = obj
-        .get("track")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .and_then(Track::from_value);
-    let mut tracks = Vec::new();
-    if let Some(arr) = obj.get("tracks").and_then(Value::as_array) {
-        if arr.len() > 2000 {
-            return Err(SwampboxError::bad_args("too many tracks"));
-        }
-        tracks.extend(arr.iter().cloned().filter_map(Track::from_value));
-    }
-    Ok(Command::OfflinePin(Box::new(OfflinePinArgs {
-        video_id,
-        track,
-        collection_id,
-        kind: opt_str(obj, "kind", 32)?,
-        title: opt_str(obj, "title", 256)?,
-        subtitle: opt_str(obj, "subtitle", 256)?,
-        thumb: opt_str(obj, "thumb", 2048)?,
-        playlist_id: opt_id(obj, "playlistId", validate_list_id)?,
-        tracks,
-    })))
-}
-
-fn req_str(obj: &JsonObj, key: &str, max_len: usize) -> Result<String> {
+pub fn req_str(obj: &JsonObj, key: &str, max_len: usize) -> Result<String> {
     obj.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -462,7 +79,7 @@ fn req_str(obj: &JsonObj, key: &str, max_len: usize) -> Result<String> {
         .ok_or_else(|| SwampboxError::bad_args(key))
 }
 
-fn opt_str(obj: &JsonObj, key: &str, max_len: usize) -> Result<Option<String>> {
+pub fn opt_str(obj: &JsonObj, key: &str, max_len: usize) -> Result<Option<String>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
@@ -471,7 +88,13 @@ fn opt_str(obj: &JsonObj, key: &str, max_len: usize) -> Result<Option<String>> {
     }
 }
 
-fn opt_bool(obj: &JsonObj, key: &str) -> Result<Option<bool>> {
+pub fn req_bool(obj: &JsonObj, key: &str) -> Result<bool> {
+    obj.get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| SwampboxError::bad_args(key))
+}
+
+pub fn opt_bool(obj: &JsonObj, key: &str) -> Result<Option<bool>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -479,7 +102,7 @@ fn opt_bool(obj: &JsonObj, key: &str) -> Result<Option<bool>> {
     }
 }
 
-fn req_usize(obj: &JsonObj, key: &str, max: usize) -> Result<usize> {
+pub fn req_usize(obj: &JsonObj, key: &str, max: usize) -> Result<usize> {
     obj.get(key)
         .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
         .and_then(|v| usize::try_from(v).ok())
@@ -487,14 +110,14 @@ fn req_usize(obj: &JsonObj, key: &str, max: usize) -> Result<usize> {
         .ok_or_else(|| SwampboxError::bad_args(key))
 }
 
-fn req_f64(obj: &JsonObj, key: &str, lo: f64, hi: f64) -> Result<f64> {
+pub fn req_f64(obj: &JsonObj, key: &str, lo: f64, hi: f64) -> Result<f64> {
     obj.get(key)
         .and_then(Value::as_f64)
         .filter(|f| f.is_finite() && *f >= lo && *f <= hi)
         .ok_or_else(|| SwampboxError::bad_args(key))
 }
 
-fn parse_enum<T: for<'de> Deserialize<'de>>(obj: &JsonObj, key: &str) -> Result<T> {
+pub fn parse_enum<T: for<'de> Deserialize<'de>>(obj: &JsonObj, key: &str) -> Result<T> {
     let raw = obj.get(key).ok_or_else(|| SwampboxError::bad_args(key))?;
     T::deserialize(raw).map_err(|_| SwampboxError::bad_args(key))
 }
@@ -516,19 +139,30 @@ pub fn validate_list_id(s: &str) -> Result<()> {
         .ok_or_else(|| SwampboxError::bad_args("playlistId"))
 }
 
-fn validate_browse_id(s: &str) -> Result<()> {
+pub fn validate_browse_id(s: &str) -> Result<()> {
     (!s.is_empty() && s.len() <= 128 && is_id_chars(s))
         .then_some(())
         .ok_or_else(|| SwampboxError::bad_args("id"))
 }
 
-fn req_id(obj: &JsonObj, key: &str, check: fn(&str) -> Result<()>) -> Result<String> {
+pub fn validate_sink(obj: &JsonObj) -> Result<String> {
+    let sink = req_str(obj, "sink", 256)?;
+    if !sink
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(SwampboxError::bad_args("invalid sink name"));
+    }
+    Ok(sink)
+}
+
+pub fn req_id(obj: &JsonObj, key: &str, check: fn(&str) -> Result<()>) -> Result<String> {
     let s = req_str(obj, key, 128)?;
     check(&s)?;
     Ok(s)
 }
 
-fn opt_id(obj: &JsonObj, key: &str, check: fn(&str) -> Result<()>) -> Result<Option<String>> {
+pub fn opt_id(obj: &JsonObj, key: &str, check: fn(&str) -> Result<()>) -> Result<Option<String>> {
     match opt_str(obj, key, 128)? {
         None => Ok(None),
         Some(s) => {
@@ -538,7 +172,7 @@ fn opt_id(obj: &JsonObj, key: &str, check: fn(&str) -> Result<()>) -> Result<Opt
     }
 }
 
-fn parse_eq_config(obj: &JsonObj) -> Result<EqConfig> {
+pub fn parse_eq_config(obj: &JsonObj) -> Result<EqConfig> {
     let enabled = opt_bool(obj, "enabled")?.unwrap_or(false);
     let loudness = opt_bool(obj, "loudness")?.unwrap_or(false);
     let preamp = obj
@@ -574,87 +208,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn validates_play_and_rejects_bad_ids() {
-        assert!(
-            Command::parse(
-                "play",
-                &json!({"videoId": "dQw4w9WgXcQ", "playlistId": "LM"})
-            )
-            .is_ok()
-        );
-        assert!(Command::parse("play", &json!({})).is_err());
-        assert!(Command::parse("play", &json!({"videoId": "../etc/passwd"})).is_err());
+    fn validates_ids_and_sinks() {
+        assert!(validate_video_id("dQw4w9WgXcQ").is_ok());
+        assert!(validate_video_id("../etc/passwd").is_err());
+        assert!(validate_list_id("LM").is_ok());
+        assert!(validate_browse_id("VLPL123").is_ok());
+
+        let ok_sink = json!({"sink": "alsa_output.pci-0000_01_00.1.hdmi-stereo"});
+        assert!(validate_sink(ok_sink.as_object().unwrap()).is_ok());
+        let bad_sink = json!({"sink": "bad; rm -rf /"});
+        assert!(validate_sink(bad_sink.as_object().unwrap()).is_err());
     }
 
     #[test]
     fn clamps_eq_bands_and_preamp() {
-        let cmd = Command::parse(
-            "eq.set",
-            &json!({"enabled": true, "preamp": 99.0, "loudness": true, "bands": [-50, 0, 1, 2, 3, 4, 5, 6, 7, 50]}),
-        ).unwrap();
-        let Command::EqSet { eq } = cmd else {
-            panic!("expected EqSet")
-        };
+        let raw = json!({"enabled": true, "preamp": 99.0, "loudness": true, "bands": [-50, 0, 1, 2, 3, 4, 5, 6, 7, 50]});
+        let eq = parse_eq_config(raw.as_object().unwrap()).unwrap();
         assert_eq!(eq.preamp, 12.0);
         assert_eq!(eq.bands[0], -12.0);
         assert_eq!(eq.bands[9], 12.0);
-    }
-
-    #[test]
-    fn validates_audio_move_sink() {
-        assert!(
-            Command::parse(
-                "audio.move",
-                &json!({"sink": "alsa_output.pci-0000_01_00.1.hdmi-stereo"})
-            )
-            .is_ok()
-        );
-        assert!(Command::parse("audio.move", &json!({"sink": "bad; rm -rf /"})).is_err());
-    }
-
-    #[test]
-    fn parses_visualizer_subscribe() {
-        assert!(matches!(
-            Command::parse("visualizer.subscribe", &json!({"enabled": true})).unwrap(),
-            Command::VisualizerSubscribe { enabled: true }
-        ));
-        assert!(matches!(
-            Command::parse("visualizer.subscribe", &json!({"enabled": false})).unwrap(),
-            Command::VisualizerSubscribe { enabled: false }
-        ));
-        assert!(matches!(
-            Command::parse("visualizer.subscribe", &json!({})).unwrap(),
-            Command::VisualizerSubscribe { enabled: true }
-        ));
-    }
-
-    #[test]
-    fn parses_offline_commands() {
-        assert!(matches!(
-            Command::parse("offline.status", &json!({})).unwrap(),
-            Command::OfflineStatus
-        ));
-        assert!(matches!(
-            Command::parse("offline.clear", &json!({})).unwrap(),
-            Command::OfflineClear
-        ));
-        assert!(Command::parse("offline.pin", &json!({})).is_err());
-        assert!(Command::parse("offline.pin", &json!({"videoId": "dQw4w9WgXcQ"})).is_ok());
-        assert!(
-            Command::parse(
-                "offline.pin",
-                &json!({"collectionId": "liked", "kind": "liked", "title": "Liked Songs"})
-            )
-            .is_ok()
-        );
-        assert!(Command::parse("offline.unpin", &json!({})).is_err());
-        assert!(Command::parse("offline.unpin", &json!({"collectionId": "VLPL123"})).is_ok());
-        assert!(
-            Command::parse(
-                "offline.play",
-                &json!({"collectionId": "liked", "shuffle": true})
-            )
-            .is_ok()
-        );
     }
 }

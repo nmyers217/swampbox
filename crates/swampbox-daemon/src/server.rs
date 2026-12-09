@@ -9,7 +9,9 @@ use log::{debug, info, warn};
 use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
-use swampbox_core::protocol::{Command, MAX_RPC_LINE_BYTES, RpcRequest, RpcResponse, ServerEvent};
+use swampbox_core::protocol::{
+    JsonObj, MAX_RPC_LINE_BYTES, RpcRequest, RpcResponse, ServerEvent, as_obj, opt_bool,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast};
@@ -208,14 +210,16 @@ async fn dispatch_request(
     shutdown: &Arc<Notify>,
     viz_subscribed: &AtomicBool,
 ) -> Result<Value> {
-    let cmd = Command::parse(&req.op, &req.args)?;
+    let empty = JsonObj::new();
+    let obj = as_obj(&req.args, &empty)?;
 
-    match cmd {
-        Command::BridgeQuit => {
+    match req.op.as_str() {
+        "bridge.quit" => {
             shutdown.notify_one();
             Ok(json!({ "quitting": true }))
         }
-        Command::VisualizerSubscribe { enabled } => {
+        "visualizer.subscribe" => {
+            let enabled = opt_bool(obj, "enabled")?.unwrap_or(true);
             let prev = viz_subscribed.swap(enabled, Ordering::AcqRel);
             if enabled && !prev {
                 engine.add_visualizer_subscriber();
@@ -224,7 +228,7 @@ async fn dispatch_request(
             }
             Ok(json!({ "subscribed": enabled }))
         }
-        other => engine.execute(other).await,
+        op => engine.execute(op, obj).await,
     }
 }
 

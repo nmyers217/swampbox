@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::{LibrarySection, LikeStatus, SearchFilter, Track};
 use swampbox_core::now_ms;
-use swampbox_core::protocol::{OfflinePinArgs, OfflinePlayArgs, OfflineUnpinArgs};
+use swampbox_core::protocol::{
+    JsonObj, opt_bool, opt_id, opt_str, validate_browse_id, validate_list_id, validate_video_id,
+};
 
 use super::EngineController;
 use super::queue::shuffle_slice;
@@ -325,20 +327,28 @@ impl EngineController {
         Ok(parse::parse_account_info(&res))
     }
 
-    pub(super) async fn handle_offline_pin(&self, args: OfflinePinArgs) -> Result<Value> {
-        if let Some(collection_id) = args.collection_id {
-            let mut kind = args.kind.unwrap_or_else(|| {
+    pub(super) async fn handle_offline_pin(&self, obj: &JsonObj) -> Result<Value> {
+        let video_id = opt_id(obj, "videoId", validate_video_id)?;
+        let collection_id = opt_id(obj, "collectionId", validate_browse_id)?;
+        if let Some(collection_id) = collection_id {
+            let mut kind = opt_str(obj, "kind", 32)?.unwrap_or_else(|| {
                 if collection_id == "liked" || collection_id == "LM" {
                     "liked".to_string()
                 } else {
                     "playlist".to_string()
                 }
             });
-            let mut title = args.title.unwrap_or_default();
-            let mut subtitle = args.subtitle.unwrap_or_default();
-            let mut thumb = args.thumb.unwrap_or_default();
-            let mut playlist_id = args.playlist_id.unwrap_or_default();
-            let mut tracks = args.tracks;
+            let mut title = opt_str(obj, "title", 256)?.unwrap_or_default();
+            let mut subtitle = opt_str(obj, "subtitle", 256)?.unwrap_or_default();
+            let mut thumb = opt_str(obj, "thumb", 2048)?.unwrap_or_default();
+            let mut playlist_id = opt_id(obj, "playlistId", validate_list_id)?.unwrap_or_default();
+            let mut tracks = Vec::new();
+            if let Some(arr) = obj.get("tracks").and_then(Value::as_array) {
+                if arr.len() > 2000 {
+                    return Err(SwampboxError::bad_args("too many tracks"));
+                }
+                tracks.extend(arr.iter().cloned().filter_map(Track::from_value));
+            }
 
             if tracks.is_empty() {
                 if collection_id == "liked" || kind == "liked" {
@@ -418,8 +428,13 @@ impl EngineController {
             return self.offline.pin_collection(col, tracks).await;
         }
 
-        if let Some(vid) = args.video_id {
-            let track = if let Some(t) = args.track {
+        if let Some(vid) = video_id {
+            let track = obj
+                .get("track")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .and_then(Track::from_value);
+            let track = if let Some(t) = track {
                 t
             } else {
                 let from_q = self
@@ -440,11 +455,11 @@ impl EngineController {
         ))
     }
 
-    pub(super) async fn handle_offline_unpin(&self, args: OfflineUnpinArgs) -> Result<Value> {
-        if let Some(cid) = args.collection_id {
+    pub(super) async fn handle_offline_unpin(&self, obj: &JsonObj) -> Result<Value> {
+        if let Some(cid) = opt_id(obj, "collectionId", validate_browse_id)? {
             return self.offline.unpin_collection(&cid).await;
         }
-        if let Some(vid) = args.video_id {
+        if let Some(vid) = opt_id(obj, "videoId", validate_video_id)? {
             return self.offline.unpin_track(&vid).await;
         }
         Err(SwampboxError::bad_args(
@@ -452,10 +467,13 @@ impl EngineController {
         ))
     }
 
-    pub(super) async fn handle_offline_play(&self, args: OfflinePlayArgs) -> Result<Value> {
+    pub(super) async fn handle_offline_play(&self, obj: &JsonObj) -> Result<Value> {
+        let collection_id = opt_id(obj, "collectionId", validate_browse_id)?;
+        let video_id = opt_id(obj, "videoId", validate_video_id)?;
+        let shuffle = opt_bool(obj, "shuffle")?.unwrap_or(false);
         let mut tracks = self
             .offline
-            .tracks_for_playback(args.collection_id.as_deref())
+            .tracks_for_playback(collection_id.as_deref())
             .await;
         if tracks.is_empty() {
             return Err(SwampboxError::new(
@@ -464,8 +482,8 @@ impl EngineController {
             ));
         }
 
-        let target_vid = args.video_id.as_deref().unwrap_or("");
-        if args.shuffle && tracks.len() > 1 {
+        let target_vid = video_id.as_deref().unwrap_or("");
+        if shuffle && tracks.len() > 1 {
             if !target_vid.is_empty()
                 && let Some(pos) = tracks.iter().position(|t| t.video_id == target_vid)
             {
@@ -490,10 +508,10 @@ impl EngineController {
             q.items = tracks;
             q.index = start_idx as i64;
             q.continuation.clear();
-            q.playlist_id = args.collection_id.unwrap_or_else(|| "offline".to_string());
+            q.playlist_id = collection_id.unwrap_or_else(|| "offline".to_string());
             q.version += 1;
         }
-        self.playback.write().await.shuffled = args.shuffle;
+        self.playback.write().await.shuffled = shuffle;
         self.play_index(start_idx).await?;
         Ok(self.build_player_json().await)
     }

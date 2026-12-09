@@ -10,15 +10,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use log::{info, warn};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths, pick_browser};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::{
-    AccountChannel, AccountSnapshot, EngineSnapshot, EngineStatus, EqConfig, RepeatMode,
-    StartConfig, Track, TrackRef, TransportAction,
+    AccountChannel, AccountSnapshot, EngineSnapshot, EngineStatus, EqConfig, QueueAddMode,
+    RepeatMode, StartConfig, Track, TrackRef, TransportAction,
 };
 use swampbox_core::now_ms;
-use swampbox_core::protocol::{Command, PlayArgs, QueueAddArgs};
+use swampbox_core::protocol::{
+    JsonObj, opt_bool, opt_id, opt_str, parse_enum, parse_eq_config, req_bool, req_f64, req_id,
+    req_str, req_usize, validate_browse_id, validate_list_id, validate_sink, validate_video_id,
+};
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
@@ -627,63 +631,70 @@ impl EngineController {
     }
 
     /// Dispatch engine, account, playback, and InnerTube operations natively in pure Rust.
-    pub async fn execute(&self, cmd: Command) -> Result<Value> {
-        let mut out = match cmd {
-            Command::Hello => return Ok(self.hello_payload().await),
-            Command::EngineStart => return Ok(serde_json::to_value(self.start().await?)?),
-            Command::EngineStop => {
+    pub async fn execute(&self, op: &str, obj: &JsonObj) -> Result<Value> {
+        let mut out = match op {
+            "hello" => return Ok(self.hello_payload().await),
+            "engine.start" => return Ok(serde_json::to_value(self.start().await?)?),
+            "engine.stop" => {
                 self.stop().await?;
                 return Ok(json!({ "stopped": true }));
             }
-            Command::EngineRestart => return Ok(serde_json::to_value(self.restart().await?)?),
-            Command::SigninBegin => {
+            "engine.restart" => return Ok(serde_json::to_value(self.restart().await?)?),
+            "signin.begin" => {
                 self.begin_signin().await?;
                 return Ok(json!({ "started": true }));
             }
-            Command::SigninCancel => {
+            "signin.cancel" => {
                 self.cancel_signin().await?;
                 return Ok(json!({ "cancelled": true }));
             }
-            Command::AccountList => return Ok(json!({ "accounts": self.list_accounts().await? })),
-            Command::AccountSelect { page_id } => {
+            "account.list" => return Ok(json!({ "accounts": self.list_accounts().await? })),
+            "account.select" => {
+                let page_id = opt_str(obj, "pageId", 128)?;
                 return Ok(serde_json::to_value(self.select_account(page_id).await?)?);
             }
-            Command::Signout => {
+            "signout" => {
                 self.signout().await?;
                 return Ok(json!({ "signedOut": true }));
             }
-            Command::ProfileErase => {
+            "profile.erase" => {
                 self.erase_profile().await?;
                 return Ok(json!({ "erased": true }));
             }
-            Command::Art { url } => {
+            "art" => {
+                let url = req_str(obj, "url", 2048)?;
                 let path = self.art.fetch_to_disk(&url).await?;
                 return Ok(json!({
                     "path": path.display().to_string(),
                     "url": format!("file://{}", path.display()),
                 }));
             }
-            Command::CacheClear => return Ok(json!({ "removed": self.art.clear().await? })),
-            Command::StartSet { config } => {
+            "cache.clear" => return Ok(json!({ "removed": self.art.clear().await? })),
+            "start.set" => {
+                let config = StartConfig::deserialize(Value::Object(obj.clone()))
+                    .map_err(|e| SwampboxError::bad_args(format!("start.set: {e}")))?;
                 self.set_start_config(config).await;
                 return Ok(json!({ "saved": true }));
             }
-            Command::AudioMove { sink } => {
+            "audio.move" => {
+                let sink = validate_sink(obj)?;
                 let moved = audio::move_engine_streams(std::process::id(), &sink).await?;
                 return Ok(json!({ "moved": moved, "sink": sink }));
             }
-            Command::EqSet { eq } => {
+            "eq.set" => {
+                let eq = parse_eq_config(obj)?;
                 self.playback.write().await.eq = eq.clone();
                 let _ = self.send_player(PlayerCmd::SetEq(eq)).await;
                 self.save_playback_state().await;
                 return Ok(json!({ "applied": true, "built": true }));
             }
-            Command::State => self.build_player_json().await,
-            Command::Transport { action } => {
-                self.handle_transport(action).await?;
+            "state" => self.build_player_json().await,
+            "transport" => {
+                self.handle_transport(parse_enum(obj, "action")?).await?;
                 json!({ "ok": true })
             }
-            Command::Seek { seconds } => {
+            "seek" => {
+                let seconds = req_f64(obj, "seconds", 0.0, 86_400.0)?;
                 {
                     let mut pb = self.playback.write().await;
                     pb.position = if pb.duration > 0.0 {
@@ -698,80 +709,124 @@ impl EngineController {
                 self.save_playback_state().await;
                 json!({ "seconds": seconds })
             }
-            Command::Volume { level } => {
+            "volume" => {
+                let level = req_usize(obj, "level", 100)? as u8;
                 self.playback.write().await.volume = level;
                 self.send_player(PlayerCmd::SetVolume(level)).await?;
                 self.broadcast_player().await;
                 self.save_playback_state().await;
                 json!({ "volume": level })
             }
-            Command::Mute { muted } => {
+            "mute" => {
+                let muted = req_bool(obj, "muted")?;
                 self.playback.write().await.muted = muted;
                 self.send_player(PlayerCmd::SetMuted(muted)).await?;
                 self.broadcast_player().await;
                 self.save_playback_state().await;
                 json!({ "muted": muted })
             }
-            Command::Repeat { mode } => {
+            "repeat" => {
+                let mode = parse_enum(obj, "mode")?;
                 self.playback.write().await.repeat = mode;
                 self.invalidate_prefetch().await;
                 self.broadcast_player().await;
                 json!({ "repeat": mode })
             }
-            Command::Shuffle => {
+            "shuffle" => {
                 self.handle_shuffle().await?;
                 json!({ "shuffled": true })
             }
-            Command::Play { args, is_radio } => self.handle_play(args, is_radio).await?,
-            Command::Search {
-                q,
-                filter,
-                continuation,
-            } => {
+            "play" | "radio" => self.handle_play(obj, op == "radio").await?,
+            "search" => {
+                let continuation = opt_str(obj, "continuation", 1024)?;
+                let q = if continuation.is_some() {
+                    opt_str(obj, "q", 200)?.unwrap_or_default()
+                } else {
+                    req_str(obj, "q", 200)?
+                };
+                let filter = match obj.get("filter") {
+                    Some(v) if !v.is_null() && v != "" => Some(parse_enum(obj, "filter")?),
+                    _ => None,
+                };
                 self.handle_search(&q, filter, continuation.as_deref())
                     .await?
             }
-            Command::Suggest { q } => self.handle_suggest(&q).await?,
-            Command::Browse { id, continuation } => {
+            "suggest" => self.handle_suggest(&req_str(obj, "q", 200)?).await?,
+            "browse" => {
+                let id = req_id(obj, "id", validate_browse_id)?;
+                let continuation = opt_str(obj, "continuation", 1024)?;
                 self.handle_browse(&id, continuation.as_deref()).await?
             }
-            Command::Home => self.handle_home().await?,
-            Command::Library { section } => self.handle_library(section).await?,
-            Command::Queue => self.build_queue_json().await,
-            Command::QueueAdd(args) => self.handle_queue_add(args).await?,
-            Command::QueueMove { from, to } => self.handle_queue_move(from, to).await?,
-            Command::QueueRemove { index } => self.handle_queue_remove(index).await?,
-            Command::QueueJump { index } => {
-                self.play_index(index).await?;
-                json!({ "jumped": true })
+            "home" => self.handle_home().await?,
+            "library" => self.handle_library(parse_enum(obj, "section")?).await?,
+            "queue" => self.build_queue_json().await,
+            "queue.add" => self.handle_queue_add(obj).await?,
+            "queue.move" => {
+                self.handle_queue_move(
+                    req_usize(obj, "from", 10_000)?,
+                    req_usize(obj, "to", 10_000)?,
+                )
+                .await?
             }
-            Command::QueueMore => self.handle_queue_more().await?,
-            Command::Like { video_id, status } => self.handle_like(&video_id, status).await?,
-            Command::Lyrics { video_id } => self.handle_lyrics(&video_id).await?,
-            Command::PlaylistCreate { title, video_ids } => {
-                self.handle_playlist_create(&title, &video_ids).await?
-            }
-            Command::PlaylistOptions { video_id } => {
-                self.handle_playlist_options(&video_id).await?
-            }
-            Command::PlaylistAdd {
-                playlist_id,
-                video_id,
-                force,
-            } => {
-                self.handle_playlist_add(&playlist_id, &video_id, force)
+            "queue.remove" => {
+                self.handle_queue_remove(req_usize(obj, "index", 10_000)?)
                     .await?
             }
-            Command::AccountInfo => self.handle_account_info().await?,
-            Command::OfflineStatus => self.offline.snapshot_json().await,
-            Command::OfflinePin(args) => self.handle_offline_pin(*args).await?,
-            Command::OfflineUnpin(args) => self.handle_offline_unpin(args).await?,
-            Command::OfflinePlay(args) => self.handle_offline_play(args).await?,
-            Command::OfflineClear => self.offline.clear_all().await?,
-            Command::BridgeQuit | Command::VisualizerSubscribe { .. } => {
+            "queue.jump" => {
+                self.play_index(req_usize(obj, "index", 10_000)?).await?;
+                json!({ "jumped": true })
+            }
+            "queue.more" => self.handle_queue_more().await?,
+            "like" => {
+                self.handle_like(
+                    &req_id(obj, "videoId", validate_video_id)?,
+                    parse_enum(obj, "status")?,
+                )
+                .await?
+            }
+            "lyrics" => {
+                self.handle_lyrics(&req_id(obj, "videoId", validate_video_id)?)
+                    .await?
+            }
+            "playlist.create" => {
+                let title = req_str(obj, "title", 150)?;
+                let mut video_ids = Vec::new();
+                if let Some(arr) = obj.get("videoIds").and_then(Value::as_array) {
+                    if arr.len() > 50 {
+                        return Err(SwampboxError::bad_args("too many videoIds"));
+                    }
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .ok_or_else(|| SwampboxError::bad_args("videoIds must be strings"))?;
+                        validate_video_id(s)?;
+                        video_ids.push(s.to_string());
+                    }
+                }
+                self.handle_playlist_create(&title, &video_ids).await?
+            }
+            "playlist.options" => {
+                self.handle_playlist_options(&req_id(obj, "videoId", validate_video_id)?)
+                    .await?
+            }
+            "playlist.add" => {
+                self.handle_playlist_add(
+                    &req_id(obj, "playlistId", validate_list_id)?,
+                    &req_id(obj, "videoId", validate_video_id)?,
+                    opt_bool(obj, "force")?.unwrap_or(false),
+                )
+                .await?
+            }
+            "account.info" => self.handle_account_info().await?,
+            "offline.status" => self.offline.snapshot_json().await,
+            "offline.pin" => self.handle_offline_pin(obj).await?,
+            "offline.unpin" => self.handle_offline_unpin(obj).await?,
+            "offline.play" => self.handle_offline_play(obj).await?,
+            "offline.clear" => self.offline.clear_all().await?,
+            _ => {
                 return Err(SwampboxError::new(
                     ErrorCode::UnknownOp,
-                    "unhandled command",
+                    format!("unknown op: {op}"),
                 ));
             }
         };
@@ -837,11 +892,19 @@ impl EngineController {
         Ok(())
     }
 
-    async fn handle_play(&self, args: PlayArgs, is_radio: bool) -> Result<Value> {
-        let video_id = args.video_id.as_deref().unwrap_or("");
-        let mut playlist_id = args.playlist_id.unwrap_or_default();
-        let params = args.params.as_deref().unwrap_or("");
-        let shuffle = args.shuffle;
+    async fn handle_play(&self, obj: &JsonObj, is_radio: bool) -> Result<Value> {
+        let video_id_opt = opt_id(obj, "videoId", validate_video_id)?;
+        let playlist_id_opt = opt_id(obj, "playlistId", validate_list_id)?;
+        if video_id_opt.is_none() && playlist_id_opt.is_none() {
+            return Err(SwampboxError::bad_args(
+                "play requires videoId or playlistId",
+            ));
+        }
+        let video_id = video_id_opt.as_deref().unwrap_or("");
+        let mut playlist_id = playlist_id_opt.unwrap_or_default();
+        let params_opt = opt_str(obj, "params", 200)?;
+        let params = params_opt.as_deref().unwrap_or("");
+        let shuffle = opt_bool(obj, "shuffle")?.unwrap_or(false);
 
         if is_radio && playlist_id.is_empty() && !video_id.is_empty() {
             playlist_id = format!("RDAMVM{video_id}");
@@ -1334,12 +1397,24 @@ impl EngineController {
         }
     }
 
-    async fn handle_queue_add(&self, args: QueueAddArgs) -> Result<Value> {
+    async fn handle_queue_add(&self, obj: &JsonObj) -> Result<Value> {
+        let video_id = opt_id(obj, "videoId", validate_video_id)?;
+        let playlist_id = opt_id(obj, "playlistId", validate_list_id)?;
+        if video_id.is_none() && playlist_id.is_none() {
+            return Err(SwampboxError::bad_args(
+                "queue.add requires videoId or playlistId",
+            ));
+        }
+        let mode = if obj.contains_key("mode") {
+            parse_enum(obj, "mode")?
+        } else {
+            QueueAddMode::End
+        };
         let mut body = serde_json::Map::new();
-        if let Some(vid) = args.video_id {
+        if let Some(vid) = video_id {
             body.insert("videoIds".into(), json!([vid]));
         }
-        if let Some(pid) = args.playlist_id {
+        if let Some(pid) = playlist_id {
             body.insert("playlistId".into(), Value::String(pid));
         }
 
@@ -1349,7 +1424,7 @@ impl EngineController {
             .await?;
         let entries = parse::parse_queue_entries(&res);
         self.cache_track_likes(&entries).await;
-        let added = self.queue.write().await.add(entries, args.mode);
+        let added = self.queue.write().await.add(entries, mode);
         if added > 0 {
             self.broadcast_queue_changed().await;
         }
