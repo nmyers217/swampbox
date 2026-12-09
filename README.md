@@ -1,6 +1,6 @@
 # 🎵 Swampbox
 
-Fixing everything wrong with YouTube Music on the desktop of the future — native, lightweight, and built right into your [Omarchy](https://omarchy.org) bar. The best way to use YouTube Music ever created, even better than opening it in a browser tab.
+Fixing everything wrong with YouTube Music on the desktop of the future — native, lightweight, and built right into your [Omarchy](https://omarchy.org) bar. The most delightful, lightweight way to use YouTube Music — even better than opening it in a browser tab.
 
 > ✨ **Swampbox v4.0:** *Now with 50% less memory — and 100% of the music.*
 
