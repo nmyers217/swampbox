@@ -665,7 +665,8 @@ Item {
           for (let i = 0; i < items.length; i++) {
             const it = items[i]
             if (!it || !it.title) continue
-            const browseId = it.browseId ? String(it.browseId) : (it.playlistId ? ("VL" + String(it.playlistId)) : "")
+            const rawPl = it.playlistId ? String(it.playlistId) : ""
+            const browseId = it.browseId ? String(it.browseId) : (rawPl ? (rawPl.indexOf("VL") === 0 ? rawPl : ("VL" + rawPl)) : "")
             if (!browseId || seen[browseId]) continue
             seen[browseId] = true
             out.push({

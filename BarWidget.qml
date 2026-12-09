@@ -380,13 +380,13 @@ BarWidget {
     active: root.openSurface === "library" || root._libraryWarm
     source: Qt.resolvedUrl("panel/LibraryPanel.qml")
     onLoaded: {
-      root.bindPopup(item, "library")
       if (item) {
         item.initialTab = Qt.binding(function() { return root.requestedTab })
         item.initialSettingsSection = Qt.binding(function() { return root.requestedSettingsSection })
         item.initialBrowseId = Qt.binding(function() { return root.requestedBrowseId })
         item.backToMiniRequested.connect(function() { root.openMini() })
       }
+      root.bindPopup(item, "library")
     }
   }
 }
