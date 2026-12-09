@@ -173,24 +173,13 @@ impl Track {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct EqConfig {
     pub enabled: bool,
     pub bands: [f64; 10],
     pub preamp: f64,
     pub loudness: bool,
-}
-
-impl Default for EqConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bands: [0.0; 10],
-            preamp: 0.0,
-            loudness: false,
-        }
-    }
 }
 
 const fn default_true() -> bool {
@@ -201,13 +190,22 @@ const fn default_offline_max_mb() -> u64 {
     2048
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn de_start_volume<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u8>, D::Error> {
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v.min(100) as u8),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u8>().ok().map(|v| v.min(100)),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StartConfig {
-    #[serde(default)]
-    pub start_paused: bool,
-    #[serde(default)]
-    pub start_volume: StartVolume,
+    #[serde(default, deserialize_with = "de_start_volume")]
+    pub start_volume: Option<u8>,
     #[serde(default)]
     pub browser: String,
     #[serde(default = "default_true")]
@@ -223,32 +221,12 @@ pub struct StartConfig {
 impl Default for StartConfig {
     fn default() -> Self {
         Self {
-            start_paused: false,
-            start_volume: StartVolume::default(),
+            start_volume: None,
             browser: String::new(),
             normalize_loudness: true,
             crossfade_secs: 0,
             trim_silence: false,
             offline_max_mb: default_offline_max_mb(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum StartVolume {
-    #[default]
-    Last,
-    Percent(u8),
-    Raw(String),
-}
-
-impl StartVolume {
-    pub fn as_percent(&self) -> Option<u8> {
-        match self {
-            Self::Last => None,
-            Self::Percent(v) => Some((*v).min(100)),
-            Self::Raw(s) => s.trim().parse::<u8>().ok().map(|v| v.min(100)),
         }
     }
 }

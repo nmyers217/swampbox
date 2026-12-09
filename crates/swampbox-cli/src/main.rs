@@ -1,44 +1,11 @@
-use std::process::{ExitCode, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::process::{Command, ExitCode, Stdio};
 
 use log::{LevelFilter, Log, Metadata, Record};
 use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths};
 use swampbox_core::{PLUGIN_ID, VERSION};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::process::Command;
-
-#[derive(Debug)]
-enum Sub {
-    Daemon,
-    Toggle,
-    Open,
-    Close,
-    PlayPause,
-    Next,
-    Prev,
-    Like,
-    Volume { level: String },
-    Status,
-    Quit,
-    Call { op: String, args: String },
-    Events,
-    AudioMove { sink: String },
-    Offline { action: OfflineSub },
-    Uninstall,
-}
-
-#[derive(Debug)]
-enum OfflineSub {
-    Status,
-    PinCurrent,
-    PinLiked,
-    Play {
-        collection: Option<String>,
-        shuffle: bool,
-    },
-    Clear,
-}
 
 const USAGE: &str = "\
 Swampbox YouTube Music daemon and CLI for Omarchy
@@ -64,107 +31,6 @@ Commands:
   uninstall      Stop daemon and remove all local data/caches
   -V, --version  Print version
   -h, --help     Print help";
-
-enum ParseOutcome {
-    Run(Sub),
-    PrintAndExit(String),
-}
-
-fn parse_args() -> Result<ParseOutcome, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(first) = args.first().map(String::as_str) else {
-        return Err(USAGE.to_string());
-    };
-    match first {
-        "-V" | "--version" => Ok(ParseOutcome::PrintAndExit(format!("swampbox {VERSION}"))),
-        "-h" | "--help" | "help" => Ok(ParseOutcome::PrintAndExit(USAGE.to_string())),
-        "daemon" => Ok(ParseOutcome::Run(Sub::Daemon)),
-        "toggle" => Ok(ParseOutcome::Run(Sub::Toggle)),
-        "open" => Ok(ParseOutcome::Run(Sub::Open)),
-        "close" => Ok(ParseOutcome::Run(Sub::Close)),
-        "play-pause" => Ok(ParseOutcome::Run(Sub::PlayPause)),
-        "next" => Ok(ParseOutcome::Run(Sub::Next)),
-        "prev" => Ok(ParseOutcome::Run(Sub::Prev)),
-        "like" => Ok(ParseOutcome::Run(Sub::Like)),
-        "status" => Ok(ParseOutcome::Run(Sub::Status)),
-        "quit" => Ok(ParseOutcome::Run(Sub::Quit)),
-        "events" => Ok(ParseOutcome::Run(Sub::Events)),
-        "uninstall" => Ok(ParseOutcome::Run(Sub::Uninstall)),
-        "volume" => {
-            let level = args
-                .get(1)
-                .cloned()
-                .ok_or_else(|| "usage: swampbox volume <0-100|+N|-N>".to_string())?;
-            Ok(ParseOutcome::Run(Sub::Volume { level }))
-        }
-        "audio-move" => {
-            let sink = args
-                .get(1)
-                .cloned()
-                .ok_or_else(|| "usage: swampbox audio-move <sink>".to_string())?;
-            Ok(ParseOutcome::Run(Sub::AudioMove { sink }))
-        }
-        "call" => {
-            let op = args
-                .get(1)
-                .cloned()
-                .ok_or_else(|| "usage: swampbox call <op> [json]".to_string())?;
-            let json_args = args.get(2).cloned().unwrap_or_else(|| "{}".to_string());
-            Ok(ParseOutcome::Run(Sub::Call {
-                op,
-                args: json_args,
-            }))
-        }
-        "offline" => parse_offline_args(&args[1..]),
-        other => Err(format!("unknown command: {other}\n\n{USAGE}")),
-    }
-}
-
-fn parse_offline_args(args: &[String]) -> Result<ParseOutcome, String> {
-    let sub = args.first().map_or("status", String::as_str);
-    let action = match sub {
-        "status" => OfflineSub::Status,
-        "pin-current" => OfflineSub::PinCurrent,
-        "pin-liked" => OfflineSub::PinLiked,
-        "clear" => OfflineSub::Clear,
-        "play" => {
-            let mut collection = None;
-            let mut shuffle = false;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--shuffle" => shuffle = true,
-                    "--collection" => {
-                        i += 1;
-                        collection = Some(
-                            args.get(i)
-                                .cloned()
-                                .ok_or_else(|| "--collection requires a value".to_string())?,
-                        );
-                    }
-                    other => {
-                        if let Some(val) = other.strip_prefix("--collection=") {
-                            collection = Some(val.to_string());
-                        } else {
-                            return Err(format!("unknown offline play option: {other}"));
-                        }
-                    }
-                }
-                i += 1;
-            }
-            OfflineSub::Play {
-                collection,
-                shuffle,
-            }
-        }
-        other => {
-            return Err(format!(
-                "unknown offline subcommand: {other} (expected status|pin-current|pin-liked|play|clear)"
-            ));
-        }
-    };
-    Ok(ParseOutcome::Run(Sub::Offline { action }))
-}
 
 struct StderrLogger;
 
@@ -223,35 +89,26 @@ fn main() -> ExitCode {
     #[cfg(target_env = "gnu")]
     configure_allocator();
 
-    let cmd = match parse_args() {
-        Ok(ParseOutcome::PrintAndExit(msg)) => {
-            println!("{msg}");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        eprintln!("swampbox: {USAGE}");
+        return ExitCode::FAILURE;
+    };
+    match cmd {
+        "-V" | "--version" => {
+            println!("swampbox {VERSION}");
             return ExitCode::SUCCESS;
         }
-        Ok(ParseOutcome::Run(c)) => c,
-        Err(msg) => {
-            eprintln!("swampbox: {msg}");
-            return ExitCode::FAILURE;
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
         }
-    };
+        _ => {}
+    }
 
     init_logger();
     let paths = Paths::from_env();
-
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(2)
-        .thread_keep_alive(std::time::Duration::from_secs(5))
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("swampbox: failed to start runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match rt.block_on(run(cmd, paths)) {
+    match run(cmd, &args[1..], paths) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("swampbox: {msg}");
@@ -260,79 +117,66 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(cmd: Sub, paths: Paths) -> Result<(), String> {
+fn run(cmd: &str, rest: &[String], paths: Paths) -> Result<(), String> {
     match cmd {
-        Sub::Daemon => swampbox_daemon::run_daemon(paths, DaemonTuning::from_env())
-            .await
-            .map_err(|e| e.to_string()),
-        Sub::Toggle => shell_ipc("toggle").await,
-        Sub::Open => shell_ipc("open").await,
-        Sub::Close => shell_ipc("close").await,
-        Sub::PlayPause => rpc_call(&paths, "transport", json!({ "action": "toggle" }))
-            .await
-            .map(|_| ()),
-        Sub::Next => rpc_call(&paths, "transport", json!({ "action": "next" }))
-            .await
-            .map(|_| ()),
-        Sub::Prev => rpc_call(&paths, "transport", json!({ "action": "previous" }))
-            .await
-            .map(|_| ()),
-        Sub::Like => {
-            let hello = rpc_call(&paths, "hello", json!({})).await?;
-            let vid = hello
-                .pointer("/data/player/videoId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if vid.is_empty() {
-                return Err("no track loaded".into());
-            }
-            let cur = hello
-                .pointer("/data/player/like")
-                .or_else(|| hello.pointer("/data/player/likeStatus"))
-                .and_then(Value::as_str)
-                .unwrap_or("INDIFFERENT");
-            let next = if cur == "LIKE" { "INDIFFERENT" } else { "LIKE" };
-            rpc_call(&paths, "like", json!({ "videoId": vid, "status": next }))
-                .await
-                .map(|_| ())
+        "daemon" => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(2)
+                .thread_keep_alive(std::time::Duration::from_secs(5))
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to start runtime: {e}"))?;
+            rt.block_on(swampbox_daemon::run_daemon(paths, DaemonTuning::from_env()))
+                .map_err(|e| e.to_string())
         }
-        Sub::Volume { level } => {
-            let target: i64 = if let Some(d) = level.strip_prefix('+') {
-                current_volume(&paths).await?
-                    + d.parse::<i64>().map_err(|_| "invalid volume delta")?
-            } else if let Some(d) = level.strip_prefix('-') {
-                current_volume(&paths).await?
-                    - d.parse::<i64>().map_err(|_| "invalid volume delta")?
+        "toggle" | "open" | "close" => shell_ipc(cmd),
+        "play-pause" | "next" | "prev" => {
+            let action = match cmd {
+                "play-pause" => "toggle",
+                "next" => "next",
+                _ => "previous",
+            };
+            rpc_call(&paths, "transport", &json!({ "action": action })).map(|_| ())
+        }
+        "like" => {
+            let hello = rpc_call(&paths, "hello", &json!({}))?;
+            let vid = require_video_id(&hello)?;
+            let next = if ptr_str(&hello, "/data/player/like", "INDIFFERENT") == "LIKE" {
+                "INDIFFERENT"
+            } else {
+                "LIKE"
+            };
+            rpc_call(&paths, "like", &json!({ "videoId": vid, "status": next })).map(|_| ())
+        }
+        "volume" => {
+            let level = rest.first().ok_or("usage: swampbox volume <0-100|+N|-N>")?;
+            let target: i64 = if level.starts_with(['+', '-']) {
+                let hello = rpc_call(&paths, "hello", &json!({}))?;
+                let cur = hello
+                    .pointer("/data/player/volume")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(50);
+                cur + level.parse::<i64>().map_err(|_| "invalid volume delta")?
             } else {
                 level.parse().map_err(|_| "invalid volume percent")?
             };
-            rpc_call(&paths, "volume", json!({ "level": target.clamp(0, 100) }))
-                .await
-                .map(|_| ())
+            rpc_call(&paths, "volume", &json!({ "level": target.clamp(0, 100) })).map(|_| ())
         }
-        Sub::Status => {
-            let resp = rpc_call(&paths, "hello", json!({})).await?;
-            let eng = resp
-                .pointer("/data/engine/status")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let signed_in = resp
+        "status" => {
+            let hello = rpc_call(&paths, "hello", &json!({}))?;
+            let eng = ptr_str(&hello, "/data/engine/status", "unknown");
+            let acct = if hello
                 .pointer("/data/account/signedIn")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let acct = if signed_in { "signed in" } else { "signed out" };
-            let pstate = resp
-                .pointer("/data/player/state")
-                .and_then(Value::as_str)
-                .unwrap_or("idle");
-            let title = resp
-                .pointer("/data/player/title")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let artist = resp
-                .pointer("/data/player/artist")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+                .unwrap_or(false)
+            {
+                "signed in"
+            } else {
+                "signed out"
+            };
+            let pstate = ptr_str(&hello, "/data/player/state", "idle");
+            let title = ptr_str(&hello, "/data/player/title", "");
+            let artist = ptr_str(&hello, "/data/player/artist", "");
             if title.is_empty() {
                 println!("engine {eng} · {acct} · {pstate}");
             } else {
@@ -340,58 +184,87 @@ async fn run(cmd: Sub, paths: Paths) -> Result<(), String> {
             }
             Ok(())
         }
-        Sub::Quit => rpc_call(&paths, "bridge.quit", json!({})).await.map(|_| ()),
-        Sub::Call { op, args } => {
+        "quit" => rpc_call(&paths, "bridge.quit", &json!({})).map(|_| ()),
+        "call" => {
+            let op = rest.first().ok_or("usage: swampbox call <op> [json]")?;
+            let raw = rest.get(1).map_or("{}", String::as_str);
             let parsed: Value =
-                serde_json::from_str(&args).map_err(|e| format!("invalid JSON args: {e}"))?;
-            print_json(&rpc_call(&paths, &op, parsed).await?)
+                serde_json::from_str(raw).map_err(|e| format!("invalid JSON args: {e}"))?;
+            print_json(&rpc_call(&paths, op, &parsed)?)
         }
-        Sub::Events => stream_events(&paths).await,
-        Sub::AudioMove { sink } => {
-            print_json(&rpc_call(&paths, "audio.move", json!({ "sink": sink })).await?)
+        "events" => stream_events(&paths),
+        "audio-move" => {
+            let sink = rest.first().ok_or("usage: swampbox audio-move <sink>")?;
+            print_json(&rpc_call(&paths, "audio.move", &json!({ "sink": sink }))?)
         }
-        Sub::Offline { action } => match action {
-            OfflineSub::Status => print_json(&rpc_call(&paths, "offline.status", json!({})).await?),
-            OfflineSub::PinCurrent => {
-                let hello = rpc_call(&paths, "hello", json!({})).await?;
-                let vid = hello
-                    .pointer("/data/player/videoId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if vid.is_empty() {
-                    return Err("no track loaded".into());
+        "offline" => run_offline(rest, &paths),
+        "uninstall" => {
+            run_uninstall(&paths);
+            Ok(())
+        }
+        other => Err(format!("unknown command: {other}\n\n{USAGE}")),
+    }
+}
+
+fn run_offline(args: &[String], paths: &Paths) -> Result<(), String> {
+    match args.first().map_or("status", String::as_str) {
+        "status" => print_json(&rpc_call(paths, "offline.status", &json!({}))?),
+        "pin-current" => {
+            let hello = rpc_call(paths, "hello", &json!({}))?;
+            let vid = require_video_id(&hello)?;
+            print_json(&rpc_call(paths, "offline.pin", &json!({ "videoId": vid }))?)
+        }
+        "pin-liked" => print_json(&rpc_call(
+            paths,
+            "offline.pin",
+            &json!({ "collectionId": "liked", "kind": "liked", "title": "Liked Songs" }),
+        )?),
+        "play" => {
+            let mut out = serde_json::Map::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--shuffle" => {
+                        out.insert("shuffle".into(), Value::Bool(true));
+                    }
+                    "--collection" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--collection requires a value")?;
+                        out.insert("collectionId".into(), Value::String(val.clone()));
+                    }
+                    other => {
+                        if let Some(val) = other.strip_prefix("--collection=") {
+                            out.insert("collectionId".into(), Value::String(val.to_string()));
+                        } else {
+                            return Err(format!("unknown offline play option: {other}"));
+                        }
+                    }
                 }
-                print_json(&rpc_call(&paths, "offline.pin", json!({ "videoId": vid })).await?)
+                i += 1;
             }
-            OfflineSub::PinLiked => print_json(
-                &rpc_call(
-                    &paths,
-                    "offline.pin",
-                    json!({ "collectionId": "liked", "kind": "liked", "title": "Liked Songs" }),
-                )
-                .await?,
-            ),
-            OfflineSub::Play {
-                collection,
-                shuffle,
-            } => {
-                let mut args = serde_json::Map::new();
-                if let Some(c) = collection {
-                    args.insert("collectionId".into(), Value::String(c));
-                }
-                if shuffle {
-                    args.insert("shuffle".into(), Value::Bool(true));
-                }
-                print_json(&rpc_call(&paths, "offline.play", Value::Object(args)).await?)
-            }
-            OfflineSub::Clear => print_json(&rpc_call(&paths, "offline.clear", json!({})).await?),
-        },
-        Sub::Uninstall => run_uninstall(&paths).await,
+            print_json(&rpc_call(paths, "offline.play", &Value::Object(out))?)
+        }
+        "clear" => print_json(&rpc_call(paths, "offline.clear", &json!({}))?),
+        other => Err(format!(
+            "unknown offline subcommand: {other} (expected status|pin-current|pin-liked|play|clear)"
+        )),
+    }
+}
+
+fn ptr_str<'a>(val: &'a Value, path: &str, default: &'a str) -> &'a str {
+    val.pointer(path).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn require_video_id(hello: &Value) -> Result<&str, String> {
+    let vid = ptr_str(hello, "/data/player/videoId", "");
+    if vid.is_empty() {
+        Err("no track loaded".into())
+    } else {
+        Ok(vid)
     }
 }
 
 fn print_json(val: &Value) -> Result<(), String> {
-    use std::io::Write;
     let pretty = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
     let mut out = std::io::stdout().lock();
     if let Err(e) = writeln!(out, "{pretty}")
@@ -402,16 +275,15 @@ fn print_json(val: &Value) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_uninstall(paths: &Paths) -> Result<(), String> {
-    let _ = rpc_call(paths, "bridge.quit", json!({})).await;
+fn run_uninstall(paths: &Paths) {
+    let _ = rpc_call(paths, "bridge.quit", &json!({}));
     for action in ["stop", "reset-failed"] {
         let _ = Command::new("systemctl")
             .args(["--user", action, "ogremagi-swampbox-engine"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .await;
+            .status();
     }
 
     for dir in [&paths.data_dir, &paths.cache_dir, &paths.runtime_dir] {
@@ -429,20 +301,10 @@ async fn run_uninstall(paths: &Paths) -> Result<(), String> {
          omarchy plugin remove {PLUGIN_ID}\n  \
          omarchy restart shell"
     );
-    Ok(())
 }
 
-async fn current_volume(paths: &Paths) -> Result<i64, String> {
-    let resp = rpc_call(paths, "hello", json!({})).await?;
-    Ok(resp
-        .pointer("/data/player/volume")
-        .and_then(Value::as_i64)
-        .unwrap_or(50))
-}
-
-async fn rpc_call(paths: &Paths, op: &str, args: Value) -> Result<Value, String> {
+fn rpc_call(paths: &Paths, op: &str, args: &Value) -> Result<Value, String> {
     let mut stream = UnixStream::connect(&paths.socket_path)
-        .await
         .map_err(|e| format!("cannot connect to {}: {e}", paths.socket_path.display()))?;
 
     let req = json!({ "id": 1, "op": op, "args": args });
@@ -450,12 +312,11 @@ async fn rpc_call(paths: &Paths, op: &str, args: Value) -> Result<Value, String>
     line.push('\n');
     stream
         .write_all(line.as_bytes())
-        .await
         .map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream).lines();
-    while let Ok(Some(resp_line)) = reader.next_line().await {
+    for line in BufReader::new(stream).lines() {
+        let resp_line = line.map_err(|e| e.to_string())?;
         let val: Value = serde_json::from_str(&resp_line).map_err(|e| e.to_string())?;
         if val.get("id").and_then(Value::as_u64) == Some(1) {
             return Ok(val);
@@ -464,25 +325,22 @@ async fn rpc_call(paths: &Paths, op: &str, args: Value) -> Result<Value, String>
     Err("daemon closed socket before replying".into())
 }
 
-async fn stream_events(paths: &Paths) -> Result<(), String> {
+fn stream_events(paths: &Paths) -> Result<(), String> {
     let stream = UnixStream::connect(&paths.socket_path)
-        .await
         .map_err(|e| format!("cannot connect to {}: {e}", paths.socket_path.display()))?;
-    let mut lines = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        println!("{line}");
+    for line in BufReader::new(stream).lines() {
+        println!("{}", line.map_err(|e| e.to_string())?);
     }
     Ok(())
 }
 
-async fn shell_ipc(action: &str) -> Result<(), String> {
+fn shell_ipc(action: &str) -> Result<(), String> {
     let status = Command::new("/usr/share/omarchy/bin/omarchy-shell")
         .args([PLUGIN_ID, action])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .status()
-        .await
         .map_err(|e| format!("omarchy-shell failed: {e}"))?;
 
     if status.success() {

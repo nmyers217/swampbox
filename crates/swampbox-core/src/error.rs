@@ -1,9 +1,6 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     BadArgs,
     UnknownOp,
@@ -41,47 +38,34 @@ impl ErrorCode {
 }
 
 #[derive(Debug)]
-pub enum SwampboxError {
-    Coded { code: ErrorCode, message: String },
-    Io(std::io::Error),
-    Json(serde_json::Error),
+pub struct SwampboxError {
+    pub code: ErrorCode,
+    pub message: String,
 }
 
 impl fmt::Display for SwampboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Coded { code, message } => write!(f, "{code:?}: {message}"),
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::Json(e) => write!(f, "JSON error: {e}"),
-        }
+        write!(f, "{:?}: {}", self.code, self.message)
     }
 }
 
-impl std::error::Error for SwampboxError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Coded { .. } => None,
-            Self::Io(e) => Some(e),
-            Self::Json(e) => Some(e),
-        }
-    }
-}
+impl std::error::Error for SwampboxError {}
 
 impl From<std::io::Error> for SwampboxError {
     fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
+        Self::new(ErrorCode::Internal, e.to_string())
     }
 }
 
 impl From<serde_json::Error> for SwampboxError {
     fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
+        Self::new(ErrorCode::Internal, e.to_string())
     }
 }
 
 impl SwampboxError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self::Coded {
+        Self {
             code,
             message: message.into(),
         }
@@ -91,19 +75,12 @@ impl SwampboxError {
         Self::new(ErrorCode::BadArgs, message)
     }
 
-    pub fn code(&self) -> ErrorCode {
-        match self {
-            Self::Coded { code, .. } => *code,
-            Self::Io(_) | Self::Json(_) => ErrorCode::Internal,
-        }
+    pub const fn code(&self) -> ErrorCode {
+        self.code
     }
 
-    pub fn message(&self) -> String {
-        match self {
-            Self::Coded { message, .. } => message.clone(),
-            Self::Io(e) => e.to_string(),
-            Self::Json(e) => e.to_string(),
-        }
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 

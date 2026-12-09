@@ -1019,7 +1019,6 @@ version = "3.4.0"
 dependencies = [
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]

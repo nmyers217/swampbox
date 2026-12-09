@@ -1,14 +1,17 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::error::{Result, SwampboxError};
 use crate::model::EqConfig;
 
 pub const MAX_RPC_LINE_BYTES: usize = 1 << 20;
+pub const VIDEO_ID: (usize, usize) = (6, 20);
+pub const LIST_ID: (usize, usize) = (2, 100);
+pub const BROWSE_ID: (usize, usize) = (1, 128);
 
 pub type JsonObj = Map<String, Value>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RpcRequest {
     pub id: u64,
     pub op: String,
@@ -16,38 +19,24 @@ pub struct RpcRequest {
     pub args: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RpcResponse {
-    Ok {
-        id: u64,
-        ok: bool,
-        data: Value,
-    },
-    Err {
-        id: u64,
-        ok: bool,
-        error: String,
-        message: String,
-    },
+pub fn rpc_ok(id: u64, data: Value) -> Value {
+    let mut map = JsonObj::with_capacity(3);
+    map.insert("id".into(), Value::from(id));
+    map.insert("ok".into(), Value::Bool(true));
+    map.insert("data".into(), data);
+    Value::Object(map)
 }
 
-impl RpcResponse {
-    pub fn ok(id: u64, data: Value) -> Self {
-        Self::Ok { id, ok: true, data }
-    }
-
-    pub fn err(id: u64, err: &SwampboxError) -> Self {
-        Self::Err {
-            id,
-            ok: false,
-            error: err.code().as_str().to_string(),
-            message: err.message(),
-        }
-    }
+pub fn rpc_err(id: u64, err: &SwampboxError) -> Value {
+    json!({
+        "id": id,
+        "ok": false,
+        "error": err.code().as_str(),
+        "message": err.message(),
+    })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ServerEvent {
     pub event: String,
     pub data: Value,
@@ -122,27 +111,28 @@ pub fn parse_enum<T: for<'de> Deserialize<'de>>(obj: &JsonObj, key: &str) -> Res
     T::deserialize(raw).map_err(|_| SwampboxError::bad_args(key))
 }
 
-fn is_id_chars(s: &str) -> bool {
-    s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+pub fn validate_id(s: &str, (min, max): (usize, usize), field: &str) -> Result<()> {
+    ((min..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    .then_some(())
+    .ok_or_else(|| SwampboxError::bad_args(field))
 }
 
-pub fn validate_video_id(s: &str) -> Result<()> {
-    ((6..=20).contains(&s.len()) && is_id_chars(s))
-        .then_some(())
-        .ok_or_else(|| SwampboxError::bad_args("videoId"))
+pub fn req_id(obj: &JsonObj, key: &str, range: (usize, usize)) -> Result<String> {
+    let s = req_str(obj, key, range.1)?;
+    validate_id(&s, range, key)?;
+    Ok(s)
 }
 
-pub fn validate_list_id(s: &str) -> Result<()> {
-    ((2..=100).contains(&s.len()) && is_id_chars(s))
-        .then_some(())
-        .ok_or_else(|| SwampboxError::bad_args("playlistId"))
-}
-
-pub fn validate_browse_id(s: &str) -> Result<()> {
-    (!s.is_empty() && s.len() <= 128 && is_id_chars(s))
-        .then_some(())
-        .ok_or_else(|| SwampboxError::bad_args("id"))
+pub fn opt_id(obj: &JsonObj, key: &str, range: (usize, usize)) -> Result<Option<String>> {
+    match opt_str(obj, key, range.1)? {
+        None => Ok(None),
+        Some(s) => {
+            validate_id(&s, range, key)?;
+            Ok(Some(s))
+        }
+    }
 }
 
 pub fn validate_sink(obj: &JsonObj) -> Result<String> {
@@ -156,50 +146,14 @@ pub fn validate_sink(obj: &JsonObj) -> Result<String> {
     Ok(sink)
 }
 
-pub fn req_id(obj: &JsonObj, key: &str, check: fn(&str) -> Result<()>) -> Result<String> {
-    let s = req_str(obj, key, 128)?;
-    check(&s)?;
-    Ok(s)
-}
-
-pub fn opt_id(obj: &JsonObj, key: &str, check: fn(&str) -> Result<()>) -> Result<Option<String>> {
-    match opt_str(obj, key, 128)? {
-        None => Ok(None),
-        Some(s) => {
-            check(&s)?;
-            Ok(Some(s))
-        }
-    }
-}
-
 pub fn parse_eq_config(obj: &JsonObj) -> Result<EqConfig> {
-    let enabled = opt_bool(obj, "enabled")?.unwrap_or(false);
-    let loudness = opt_bool(obj, "loudness")?.unwrap_or(false);
-    let preamp = obj
-        .get("preamp")
-        .and_then(Value::as_f64)
-        .filter(|f| f.is_finite())
-        .unwrap_or(0.0)
-        .clamp(-12.0, 12.0);
-    let mut bands = [0.0; 10];
-    if let Some(arr) = obj.get("bands").and_then(Value::as_array) {
-        if arr.len() != 10 {
-            return Err(SwampboxError::bad_args("bands must have 10 items"));
-        }
-        for (slot, item) in bands.iter_mut().zip(arr.iter()) {
-            let v = item
-                .as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| SwampboxError::bad_args("bands"))?;
-            *slot = v.clamp(-12.0, 12.0);
-        }
+    let mut eq = EqConfig::deserialize(Value::Object(obj.clone()))
+        .map_err(|_| SwampboxError::bad_args("eq"))?;
+    eq.preamp = eq.preamp.clamp(-12.0, 12.0);
+    for b in &mut eq.bands {
+        *b = b.clamp(-12.0, 12.0);
     }
-    Ok(EqConfig {
-        enabled,
-        bands,
-        preamp,
-        loudness,
-    })
+    Ok(eq)
 }
 
 #[cfg(test)]
@@ -209,10 +163,10 @@ mod tests {
 
     #[test]
     fn validates_ids_and_sinks() {
-        assert!(validate_video_id("dQw4w9WgXcQ").is_ok());
-        assert!(validate_video_id("../etc/passwd").is_err());
-        assert!(validate_list_id("LM").is_ok());
-        assert!(validate_browse_id("VLPL123").is_ok());
+        assert!(validate_id("dQw4w9WgXcQ", VIDEO_ID, "videoId").is_ok());
+        assert!(validate_id("../etc/passwd", VIDEO_ID, "videoId").is_err());
+        assert!(validate_id("LM", LIST_ID, "playlistId").is_ok());
+        assert!(validate_id("VLPL123", BROWSE_ID, "id").is_ok());
 
         let ok_sink = json!({"sink": "alsa_output.pci-0000_01_00.1.hdmi-stereo"});
         assert!(validate_sink(ok_sink.as_object().unwrap()).is_ok());

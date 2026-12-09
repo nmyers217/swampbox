@@ -10,14 +10,14 @@ use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::protocol::{
-    JsonObj, MAX_RPC_LINE_BYTES, RpcRequest, RpcResponse, ServerEvent, as_obj, opt_bool,
+    JsonObj, MAX_RPC_LINE_BYTES, RpcRequest, ServerEvent, as_obj, opt_bool, rpc_err, rpc_ok,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 use crate::art::ArtCache;
-use crate::engine::{BroadcastMsg, EngineController};
+use crate::engine::EngineController;
 
 /// Run the Swampbox daemon until `SIGTERM`, `SIGINT`, or `bridge.quit`.
 pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
@@ -46,9 +46,10 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
         http.clone(),
     )
     .await?;
+    let art_url = art_cache.base_url().to_string();
 
-    let (events_tx, _) = broadcast::channel::<BroadcastMsg>(256);
-    let engine = EngineController::new(paths.clone(), tuning, http, art_cache, events_tx.clone());
+    let (events_tx, _) = broadcast::channel::<ServerEvent>(256);
+    let engine = EngineController::new(paths.clone(), &tuning, http, art_cache, events_tx.clone());
     if let Err(e) = engine.start().await {
         warn!("initial native engine start failed: {e}");
     }
@@ -56,10 +57,9 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
     let hypr_watcher = spawn_hypr_reload_watcher(events_tx.clone());
 
     let shutdown = Arc::new(Notify::new());
-    let sock_display = paths.socket_path.display().to_string();
     info!(
-        "swampbox daemon listening on {sock_display} (art cache at {})",
-        engine.art_cache().base_url()
+        "swampbox daemon listening on {} (art cache at {art_url})",
+        paths.socket_path.display()
     );
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -105,14 +105,20 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
     Ok(())
 }
 
+async fn send_json(tx: &mpsc::Sender<String>, val: &Value) {
+    if let Ok(text) = serde_json::to_string(val) {
+        let _ = tx.send(text).await;
+    }
+}
+
 async fn handle_client(
     stream: UnixStream,
     engine: EngineController,
-    mut events_rx: broadcast::Receiver<BroadcastMsg>,
+    mut events_rx: broadcast::Receiver<ServerEvent>,
     shutdown: Arc<Notify>,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(128);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
 
     // Writer task: drops slow clients if channel backs up instead of stalling the daemon.
     let writer_task = tokio::spawn(async move {
@@ -137,8 +143,7 @@ async fn handle_client(
                     if msg.event == "visualizer" && !evt_viz.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let frame = ServerEvent::new(msg.event, msg.data);
-                    if let Ok(line) = serde_json::to_string(&frame)
+                    if let Ok(line) = serde_json::to_string(&msg)
                         && evt_tx.try_send(line).is_err()
                     {
                         debug!("dropping slow event subscriber");
@@ -155,27 +160,20 @@ async fn handle_client(
 
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        if line.len() > MAX_RPC_LINE_BYTES {
-            let err = SwampboxError::bad_args("request exceeds 1 MiB limit");
-            let resp = RpcResponse::err(0, &err);
-            if let Ok(text) = serde_json::to_string(&resp) {
-                let _ = out_tx.send(text).await;
+        let req = if line.len() > MAX_RPC_LINE_BYTES {
+            Err(SwampboxError::bad_args("request exceeds 1 MiB limit"))
+        } else {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let req: RpcRequest = match serde_json::from_str(trimmed) {
+            serde_json::from_str::<RpcRequest>(trimmed)
+                .map_err(|e| SwampboxError::bad_args(format!("invalid json: {e}")))
+        };
+        let req = match req {
             Ok(r) => r,
-            Err(e) => {
-                let err = SwampboxError::bad_args(format!("invalid json: {e}"));
-                let resp = RpcResponse::err(0, &err);
-                if let Ok(text) = serde_json::to_string(&resp) {
-                    let _ = out_tx.send(text).await;
-                }
+            Err(err) => {
+                send_json(&out_tx, &rpc_err(0, &err)).await;
                 continue;
             }
         };
@@ -186,12 +184,10 @@ async fn handle_client(
         let viz = Arc::clone(&viz_subscribed);
         tokio::spawn(async move {
             let resp = match dispatch_request(&req, &eng, &sd, &viz).await {
-                Ok(data) => RpcResponse::ok(req.id, data),
-                Err(err) => RpcResponse::err(req.id, &err),
+                Ok(data) => rpc_ok(req.id, data),
+                Err(err) => rpc_err(req.id, &err),
             };
-            if let Ok(text) = serde_json::to_string(&resp) {
-                let _ = tx.send(text).await;
-            }
+            send_json(&tx, &resp).await;
         });
     }
 
@@ -265,7 +261,7 @@ fn find_hypr_socket2() -> Option<std::path::PathBuf> {
 }
 
 fn spawn_hypr_reload_watcher(
-    events_tx: broadcast::Sender<BroadcastMsg>,
+    events_tx: broadcast::Sender<ServerEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -278,16 +274,11 @@ fn spawn_hypr_reload_watcher(
                     let mut lines = BufReader::new(stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         if line.starts_with("configreloaded>>") {
-                            let _ = events_tx.send(BroadcastMsg {
-                                event: "hypr.reloaded".to_string(),
-                                data: json!({}),
-                            });
+                            let _ = events_tx.send(ServerEvent::new("hypr.reloaded", json!({})));
                         }
                     }
                 }
-                Err(e) => {
-                    debug!("hypr socket2 connect failed: {e}");
-                }
+                Err(e) => debug!("hypr socket2 connect failed: {e}"),
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }

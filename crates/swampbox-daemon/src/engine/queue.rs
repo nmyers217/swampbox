@@ -1,27 +1,12 @@
-#![allow(clippy::cast_possible_wrap)]
-
 use swampbox_core::error::{Result, SwampboxError};
 use swampbox_core::model::{QueueAddMode, RepeatMode, Track};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct QueueState {
     pub(crate) items: Vec<Track>,
-    pub(crate) index: i64,
+    pub(crate) index: Option<usize>,
     pub(crate) continuation: String,
     pub(crate) version: u64,
-    pub(crate) playlist_id: String,
-}
-
-impl Default for QueueState {
-    fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            index: -1,
-            continuation: String::new(),
-            version: 0,
-            playlist_id: String::new(),
-        }
-    }
 }
 
 /// Deterministic-seed Fisher-Yates shuffle over a slice of tracks.
@@ -37,15 +22,17 @@ pub(crate) fn shuffle_slice(slice: &mut [Track], mut seed: u64) {
 impl QueueState {
     pub(crate) fn clear(&mut self) {
         self.items.clear();
-        self.index = -1;
+        self.index = None;
         self.continuation.clear();
         self.version += 1;
     }
 
+    pub(crate) fn json_index(&self) -> i64 {
+        self.index.and_then(|i| i64::try_from(i).ok()).unwrap_or(-1)
+    }
+
     pub(crate) fn current_track(&self) -> Option<&Track> {
-        (self.index >= 0)
-            .then(|| self.items.get(self.index as usize))
-            .flatten()
+        self.index.and_then(|i| self.items.get(i))
     }
 
     pub(crate) fn current_video_id(&self) -> Option<String> {
@@ -61,14 +48,10 @@ impl QueueState {
         }
         match mode {
             QueueAddMode::Next => {
-                let insert_at = ((self.index + 1).max(0) as usize).min(self.items.len());
-                for (offset, item) in entries.into_iter().enumerate() {
-                    self.items.insert(insert_at + offset, item);
-                }
+                let insert_at = self.index.map_or(0, |i| i + 1).min(self.items.len());
+                self.items.splice(insert_at..insert_at, entries);
             }
-            QueueAddMode::End => {
-                self.items.extend(entries);
-            }
+            QueueAddMode::End => self.items.extend(entries),
         }
         self.version += 1;
         added
@@ -81,17 +64,18 @@ impl QueueState {
         if from == to {
             return Ok(false);
         }
-        let active_vid = self
-            .items
-            .get(self.index.max(0) as usize)
-            .map(|t| t.video_id.clone())
-            .filter(|v| !v.is_empty());
         let item = self.items.remove(from);
         self.items.insert(to, item);
-        if let Some(vid) = active_vid
-            && let Some(pos) = self.items.iter().position(|t| t.video_id == vid)
-        {
-            self.index = pos as i64;
+        if let Some(cur) = self.index {
+            self.index = Some(if cur == from {
+                to
+            } else if from < cur && cur <= to {
+                cur - 1
+            } else if to <= cur && cur < from {
+                cur + 1
+            } else {
+                cur
+            });
         }
         self.version += 1;
         Ok(true)
@@ -101,12 +85,14 @@ impl QueueState {
         if index >= self.items.len() {
             return Err(SwampboxError::bad_args("out-of-range"));
         }
-        if index as i64 == self.index {
+        if self.index == Some(index) {
             return Err(SwampboxError::bad_args("cannot remove active song"));
         }
         self.items.remove(index);
-        if (index as i64) < self.index {
-            self.index -= 1;
+        if let Some(cur) = self.index
+            && index < cur
+        {
+            self.index = Some(cur - 1);
         }
         self.version += 1;
         Ok(())
@@ -117,7 +103,7 @@ impl QueueState {
         if self.items.len() <= 2 {
             return false;
         }
-        let cur_idx = self.index.max(0) as usize;
+        let cur_idx = self.index.unwrap_or(0);
         if cur_idx + 1 < self.items.len() {
             shuffle_slice(&mut self.items[cur_idx + 1..], seed);
             self.version += 1;
@@ -129,22 +115,17 @@ impl QueueState {
 
     /// Compute the next track index and videoId for prefetch / gapless transitions.
     pub(crate) fn next_track_target(&self, repeat: RepeatMode) -> Option<(usize, String)> {
-        if self.items.is_empty() || self.index < 0 {
+        let cur = self.index?;
+        if self.items.is_empty() {
             return None;
         }
         let idx = match repeat {
-            RepeatMode::One => Some(self.index as usize),
-            RepeatMode::All => Some(((self.index + 1) as usize) % self.items.len()),
-            RepeatMode::None => {
-                let next = (self.index + 1) as usize;
-                (next < self.items.len()).then_some(next)
-            }
+            RepeatMode::One => Some(cur),
+            RepeatMode::All => Some((cur + 1) % self.items.len()),
+            RepeatMode::None => (cur + 1 < self.items.len()).then_some(cur + 1),
         }?;
         let vid = self.items.get(idx)?.video_id.as_str();
-        if vid.is_empty() {
-            return None;
-        }
-        Some((idx, vid.to_string()))
+        (!vid.is_empty()).then(|| (idx, vid.to_string()))
     }
 }
 
@@ -152,14 +133,14 @@ impl QueueState {
 mod tests {
     use super::*;
 
-    fn sample_queue(index: i64) -> QueueState {
+    fn sample_queue(index: usize) -> QueueState {
         QueueState {
             items: vec![
                 Track::minimal("aaa", "", ""),
                 Track::minimal("bbb", "", ""),
                 Track::minimal("ccc", "", ""),
             ],
-            index,
+            index: Some(index),
             ..QueueState::default()
         }
     }
@@ -211,7 +192,7 @@ mod tests {
         );
         assert_eq!(added, 2);
         assert_eq!(ids(&q), vec!["aaa", "bbb", "x1", "x2", "ccc"]);
-        assert_eq!(q.index, 1);
+        assert_eq!(q.index, Some(1));
         assert_eq!(q.version, v0 + 1);
 
         // Add End appends at tail
@@ -241,13 +222,13 @@ mod tests {
         // Moving active track from 1 -> 2 updates index to 2
         assert!(q.move_item(1, 2).unwrap());
         assert_eq!(ids(&q), vec!["aaa", "ccc", "bbb"]);
-        assert_eq!(q.index, 2);
+        assert_eq!(q.index, Some(2));
         assert_eq!(q.version, v0 + 1);
 
         // Moving track before active (0 -> 2) shifts active left to 1
         assert!(q.move_item(0, 2).unwrap());
         assert_eq!(ids(&q), vec!["ccc", "bbb", "aaa"]);
-        assert_eq!(q.index, 1);
+        assert_eq!(q.index, Some(1));
 
         // Same index is a no-op
         assert!(!q.move_item(1, 1).unwrap());
@@ -273,13 +254,13 @@ mod tests {
         // Removing item before active decrements index
         q.remove(0).unwrap();
         assert_eq!(ids(&q), vec!["bbb", "ccc"]);
-        assert_eq!(q.index, 0);
+        assert_eq!(q.index, Some(0));
         assert_eq!(q.version, v0 + 1);
 
         // Removing item after active keeps index unchanged
         q.remove(1).unwrap();
         assert_eq!(ids(&q), vec!["bbb"]);
-        assert_eq!(q.index, 0);
+        assert_eq!(q.index, Some(0));
         assert_eq!(q.version, v0 + 2);
     }
 
@@ -289,29 +270,26 @@ mod tests {
             items: (0..10)
                 .map(|i| Track::minimal(format!("v{i}"), "", ""))
                 .collect(),
-            index: 2,
+            index: Some(2),
             ..QueueState::default()
         };
         let v0 = q.version;
 
         assert!(q.shuffle_tail(42));
         assert_eq!(q.version, v0 + 1);
-        // Tracks 0..=2 stay fixed
         assert_eq!(q.items[0].video_id, "v0");
         assert_eq!(q.items[1].video_id, "v1");
         assert_eq!(q.items[2].video_id, "v2");
 
-        // Tail contains the exact same set of tracks, permuted
         let mut tail_ids: Vec<String> = q.items[3..].iter().map(|t| t.video_id.clone()).collect();
         let original_tail: Vec<String> = (3..10).map(|i| format!("v{i}")).collect();
         assert_ne!(tail_ids, original_tail);
         tail_ids.sort();
         assert_eq!(tail_ids, original_tail);
 
-        // Queue with <= 2 items does not shuffle
         let mut tiny = QueueState {
             items: vec![Track::minimal("a", "", ""), Track::minimal("b", "", "")],
-            index: 0,
+            index: Some(0),
             ..QueueState::default()
         };
         assert!(!tiny.shuffle_tail(42));

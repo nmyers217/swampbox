@@ -129,7 +129,7 @@ impl StreamResolver {
             }
             Err(e) => {
                 warn!("WEB_REMIX+EJS resolve failed for {video_id}: {e}");
-                e.message()
+                e.message
             }
         };
 
@@ -145,7 +145,7 @@ impl StreamResolver {
                         "stream resolve ({}) failed for {video_id}: {e}",
                         profile.label
                     );
-                    last_err = e.message();
+                    last_err = e.message;
                 }
             }
         }

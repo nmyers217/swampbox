@@ -5,11 +5,8 @@ use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::{LibrarySection, LikeStatus, SearchFilter, Track};
 use swampbox_core::now_ms;
-use swampbox_core::protocol::{
-    JsonObj, opt_bool, opt_id, opt_str, validate_browse_id, validate_list_id, validate_video_id,
-};
+use swampbox_core::protocol::{BROWSE_ID, JsonObj, LIST_ID, VIDEO_ID, opt_bool, opt_id, opt_str};
 
-use super::queue::shuffle_slice;
 use super::{EngineController, cache_track_likes_in};
 use crate::offline::PinnedCollection;
 use crate::parse;
@@ -18,7 +15,7 @@ const LIBRARY_PAGING_BUDGET: Duration = Duration::from_secs(30);
 
 impl EngineController {
     pub(super) async fn require_signed_in(&self, msg: &str) -> Result<()> {
-        if !self.auth.is_signed_in().await {
+        if !self.0.auth.is_signed_in().await {
             return Err(SwampboxError::new(ErrorCode::NotSignedIn, msg));
         }
         Ok(())
@@ -43,6 +40,7 @@ impl EngineController {
             );
         }
         let data = self
+            .0
             .innertube
             .call("search", Value::Object(body), 20)
             .await?;
@@ -51,6 +49,7 @@ impl EngineController {
 
     pub(super) async fn handle_suggest(&self, q: &str) -> Result<Value> {
         let data = self
+            .0
             .innertube
             .call("music/get_search_suggestions", json!({ "input": q }), 8)
             .await?;
@@ -66,22 +65,15 @@ impl EngineController {
             || json!({ "browseId": id }),
             |c| json!({ "continuation": c }),
         );
-        let data = self.innertube.call("browse", body, 20).await?;
+        let data = self.0.innertube.call("browse", body, 20).await?;
         Ok(parse::parse_browse(id, &data))
-    }
-
-    pub(super) async fn handle_home(&self) -> Result<Value> {
-        let data = self
-            .innertube
-            .call("browse", json!({ "browseId": "FEmusic_home" }), 20)
-            .await?;
-        Ok(parse::parse_browse("FEmusic_home", &data))
     }
 
     pub(super) async fn handle_library(&self, section: LibrarySection) -> Result<Value> {
         self.require_signed_in("sign in to access library").await?;
         let id = parse::library_browse_id(section);
         let data = self
+            .0
             .innertube
             .call("browse", json!({ "browseId": id }), 15)
             .await?;
@@ -105,6 +97,7 @@ impl EngineController {
                     break;
                 }
                 let Ok(more) = self
+                    .0
                     .innertube
                     .call("browse", json!({ "continuation": token }), 12)
                     .await
@@ -135,7 +128,7 @@ impl EngineController {
         if section == LibrarySection::Songs
             && let Some(tracks) = out.get("tracks").and_then(Value::as_array)
         {
-            let mut st = self.state.write().await;
+            let mut st = self.0.state.write().await;
             for t in tracks {
                 if let Some(vid) = t.get("videoId").and_then(Value::as_str)
                     && !vid.is_empty()
@@ -154,12 +147,13 @@ impl EngineController {
         let this = self.clone();
         tokio::spawn(async move {
             {
-                let st = this.state.read().await;
+                let st = this.0.state.read().await;
                 if !st.account.signed_in || st.pb.like_cache.contains_key(&video_id) {
                     return;
                 }
             }
             let Ok(data) = this
+                .0
                 .innertube
                 .call(
                     "next",
@@ -179,7 +173,7 @@ impl EngineController {
                 .filter(|ls| !ls.is_empty())
                 .or_else(|| (!watch.like_status.is_empty()).then_some(watch.like_status));
             let is_current = {
-                let mut st = this.state.write().await;
+                let mut st = this.0.state.write().await;
                 cache_track_likes_in(&mut st.pb.like_cache, &watch.queue);
                 if let Some(ls) = status {
                     st.pb.like_cache.insert(video_id.clone(), ls);
@@ -201,10 +195,12 @@ impl EngineController {
             LikeStatus::Dislike => ("like/dislike", "DISLIKE"),
             LikeStatus::Indifferent => ("like/removelike", "INDIFFERENT"),
         };
-        self.innertube
+        self.0
+            .innertube
             .call(ep, json!({ "target": { "videoId": vid } }), 10)
             .await?;
-        self.state
+        self.0
+            .state
             .write()
             .await
             .pb
@@ -216,6 +212,7 @@ impl EngineController {
 
     pub(super) async fn handle_lyrics(&self, vid: &str) -> Result<Value> {
         let next = self
+            .0
             .innertube
             .call("next", json!({ "videoId": vid, "isAudioOnly": true }), 20)
             .await?;
@@ -224,6 +221,7 @@ impl EngineController {
             return Ok(json!({ "kind": "none", "lines": [], "text": "", "source": "" }));
         }
         if let Ok(timed) = self
+            .0
             .innertube
             .call_mobile("browse", json!({ "browseId": info.lyrics_id }), 20)
             .await
@@ -234,6 +232,7 @@ impl EngineController {
             }
         }
         let plain = self
+            .0
             .innertube
             .call("browse", json!({ "browseId": info.lyrics_id }), 20)
             .await?;
@@ -250,7 +249,7 @@ impl EngineController {
         if !video_ids.is_empty() {
             body["videoIds"] = json!(video_ids);
         }
-        let res = self.innertube.call("playlist/create", body, 15).await?;
+        let res = self.0.innertube.call("playlist/create", body, 15).await?;
         let pid = res
             .get("playlistId")
             .and_then(Value::as_str)
@@ -261,6 +260,7 @@ impl EngineController {
     pub(super) async fn handle_playlist_options(&self, vid: &str) -> Result<Value> {
         self.require_signed_in("sign in required").await?;
         let res = self
+            .0
             .innertube
             .call(
                 "playlist/get_add_to_playlist",
@@ -279,6 +279,7 @@ impl EngineController {
     ) -> Result<Value> {
         self.require_signed_in("sign in required").await?;
         let res = self
+            .0
             .innertube
             .call(
                 "browse/edit_playlist",
@@ -306,6 +307,7 @@ impl EngineController {
     pub(super) async fn handle_account_info(&self) -> Result<Value> {
         self.require_signed_in("sign in required").await?;
         let res = self
+            .0
             .innertube
             .call("account/account_menu", json!({}), 10)
             .await?;
@@ -313,8 +315,8 @@ impl EngineController {
     }
 
     pub(super) async fn handle_offline_pin(&self, obj: &JsonObj) -> Result<Value> {
-        let video_id = opt_id(obj, "videoId", validate_video_id)?;
-        let collection_id = opt_id(obj, "collectionId", validate_browse_id)?;
+        let video_id = opt_id(obj, "videoId", VIDEO_ID)?;
+        let collection_id = opt_id(obj, "collectionId", BROWSE_ID)?;
         if let Some(collection_id) = collection_id {
             let mut kind = opt_str(obj, "kind", 32)?.unwrap_or_else(|| {
                 if collection_id == "liked" || collection_id == "LM" {
@@ -326,7 +328,7 @@ impl EngineController {
             let mut title = opt_str(obj, "title", 256)?.unwrap_or_default();
             let mut subtitle = opt_str(obj, "subtitle", 256)?.unwrap_or_default();
             let mut thumb = opt_str(obj, "thumb", 2048)?.unwrap_or_default();
-            let mut playlist_id = opt_id(obj, "playlistId", validate_list_id)?.unwrap_or_default();
+            let mut playlist_id = opt_id(obj, "playlistId", LIST_ID)?.unwrap_or_default();
             let mut tracks = Vec::new();
             if let Some(arr) = obj.get("tracks").and_then(Value::as_array) {
                 if arr.len() > 2000 {
@@ -336,38 +338,38 @@ impl EngineController {
             }
 
             if tracks.is_empty() {
+                let fill = |dst: &mut String, val: Option<&str>| {
+                    if dst.is_empty()
+                        && let Some(v) = val
+                        && !v.is_empty()
+                    {
+                        *dst = v.to_string();
+                    }
+                };
                 if collection_id == "liked" || kind == "liked" {
                     let lib = self.handle_library(LibrarySection::Songs).await?;
                     extend_tracks_from(&mut tracks, &lib);
-                    fill_if_empty(&mut title, Some("Liked Songs"));
-                    fill_if_empty(&mut playlist_id, Some("LM"));
+                    fill(&mut title, Some("Liked Songs"));
+                    fill(&mut playlist_id, Some("LM"));
                     kind = "liked".to_string();
                 } else {
                     let first = self.handle_browse(&collection_id, None).await?;
-                    fill_if_empty(&mut title, first.get("title").and_then(Value::as_str));
-                    fill_if_empty(
+                    fill(&mut title, first["title"].as_str());
+                    fill(
                         &mut subtitle,
-                        first
-                            .get("author")
-                            .or_else(|| first.get("subtitle"))
-                            .and_then(Value::as_str),
+                        first["author"]
+                            .as_str()
+                            .or_else(|| first["subtitle"].as_str()),
                     );
-                    fill_if_empty(&mut thumb, first.get("thumb").and_then(Value::as_str));
-                    fill_if_empty(
-                        &mut playlist_id,
-                        first.get("playlistId").and_then(Value::as_str),
-                    );
-                    if let Some(k) = first.get("kind").and_then(Value::as_str)
+                    fill(&mut thumb, first["thumb"].as_str());
+                    fill(&mut playlist_id, first["playlistId"].as_str());
+                    if let Some(k) = first["kind"].as_str()
                         && !k.is_empty()
                     {
                         kind = k.to_string();
                     }
                     extend_tracks_from(&mut tracks, &first);
-                    let mut cont = first
-                        .get("continuation")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let mut cont = first["continuation"].as_str().unwrap_or("").to_string();
                     let deadline = Instant::now() + Duration::from_secs(20);
                     for _ in 0..20 {
                         if cont.is_empty() || Instant::now() >= deadline {
@@ -381,11 +383,7 @@ impl EngineController {
                         if tracks.len() == before {
                             break;
                         }
-                        cont = more
-                            .get("continuation")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
+                        cont = more["continuation"].as_str().unwrap_or("").to_string();
                     }
                 }
             }
@@ -410,19 +408,14 @@ impl EngineController {
                 track_ids: Vec::new(),
                 pinned_at_ms: now_ms(),
             };
-            return self.offline.pin_collection(col, tracks).await;
+            return self.0.offline.pin_collection(col, tracks).await;
         }
 
         if let Some(vid) = video_id {
-            let track = obj
-                .get("track")
-                .filter(|v| !v.is_null())
-                .cloned()
-                .and_then(Track::from_value);
-            let track = if let Some(t) = track {
-                t
-            } else {
-                let from_q = self
+            let track = match obj.get("track").cloned().and_then(Track::from_value) {
+                Some(t) => t,
+                None => self
+                    .0
                     .state
                     .read()
                     .await
@@ -430,10 +423,10 @@ impl EngineController {
                     .items
                     .iter()
                     .find(|t| t.video_id == vid)
-                    .cloned();
-                from_q.unwrap_or_else(|| Track::minimal(&vid, "", ""))
+                    .cloned()
+                    .unwrap_or_else(|| Track::minimal(&vid, "", "")),
             };
-            return self.offline.pin_track(track).await;
+            return self.0.offline.pin_track(track).await;
         }
 
         Err(SwampboxError::bad_args(
@@ -442,11 +435,11 @@ impl EngineController {
     }
 
     pub(super) async fn handle_offline_unpin(&self, obj: &JsonObj) -> Result<Value> {
-        if let Some(cid) = opt_id(obj, "collectionId", validate_browse_id)? {
-            return self.offline.unpin_collection(&cid).await;
+        if let Some(cid) = opt_id(obj, "collectionId", BROWSE_ID)? {
+            return self.0.offline.unpin_collection(&cid).await;
         }
-        if let Some(vid) = opt_id(obj, "videoId", validate_video_id)? {
-            return self.offline.unpin_track(&vid).await;
+        if let Some(vid) = opt_id(obj, "videoId", VIDEO_ID)? {
+            return self.0.offline.unpin_track(&vid).await;
         }
         Err(SwampboxError::bad_args(
             "offline.unpin requires videoId or collectionId",
@@ -454,10 +447,11 @@ impl EngineController {
     }
 
     pub(super) async fn handle_offline_play(&self, obj: &JsonObj) -> Result<Value> {
-        let collection_id = opt_id(obj, "collectionId", validate_browse_id)?;
-        let video_id = opt_id(obj, "videoId", validate_video_id)?;
+        let collection_id = opt_id(obj, "collectionId", BROWSE_ID)?;
+        let video_id = opt_id(obj, "videoId", VIDEO_ID)?;
         let shuffle = opt_bool(obj, "shuffle")?.unwrap_or(false);
-        let mut tracks = self
+        let tracks = self
+            .0
             .offline
             .tracks_for_playback(collection_id.as_deref())
             .await;
@@ -467,48 +461,14 @@ impl EngineController {
                 "no offline tracks cached",
             ));
         }
-
-        let target_vid = video_id.as_deref().unwrap_or("");
-        if shuffle && tracks.len() > 1 {
-            if !target_vid.is_empty()
-                && let Some(pos) = tracks.iter().position(|t| t.video_id == target_vid)
-            {
-                tracks.swap(0, pos);
-                shuffle_slice(&mut tracks[1..], now_ms());
-            } else {
-                shuffle_slice(&mut tracks, now_ms());
-            }
-        }
-
-        let start_idx = if target_vid.is_empty() {
-            0
-        } else {
-            tracks
-                .iter()
-                .position(|t| t.video_id == target_vid)
-                .unwrap_or(0)
-        };
-
-        {
-            let mut st = self.state.write().await;
-            st.queue.items = tracks;
-            st.queue.index = start_idx as i64;
-            st.queue.continuation.clear();
-            st.queue.playlist_id = collection_id.unwrap_or_else(|| "offline".to_string());
-            st.queue.version += 1;
-            st.pb.shuffled = shuffle;
-        }
-        self.play_index(start_idx).await?;
-        Ok(self.build_player_json().await)
-    }
-}
-
-fn fill_if_empty(dst: &mut String, val: Option<&str>) {
-    if dst.is_empty()
-        && let Some(v) = val
-        && !v.is_empty()
-    {
-        *dst = v.to_string();
+        self.start_queue(
+            tracks,
+            video_id.as_deref().unwrap_or(""),
+            String::new(),
+            shuffle,
+            None,
+        )
+        .await
     }
 }
 

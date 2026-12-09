@@ -17,8 +17,8 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinSet;
 
 use crate::art::ArtCache;
-use crate::engine::BroadcastMsg;
 use crate::stream::{ResolvedStream, StreamResolver};
+use swampbox_core::protocol::ServerEvent;
 
 const INDEX_VERSION: u32 = 1;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -178,7 +178,7 @@ struct OfflineStoreInner {
     http: reqwest::Client,
     streams: StreamResolver,
     art: ArtCache,
-    events_tx: broadcast::Sender<BroadcastMsg>,
+    events_tx: broadcast::Sender<ServerEvent>,
     state: Mutex<OfflineState>,
     generation: AtomicU64,
     worker_running: AtomicBool,
@@ -192,7 +192,7 @@ impl OfflineStore {
         http: reqwest::Client,
         streams: StreamResolver,
         art: ArtCache,
-        events_tx: broadcast::Sender<BroadcastMsg>,
+        events_tx: broadcast::Sender<ServerEvent>,
     ) -> Self {
         let tracks_dir = dir.join("tracks");
         let index_path = dir.join("index.json");
@@ -572,10 +572,10 @@ impl OfflineStore {
 
     async fn snapshot_and_broadcast(&self) -> Value {
         let snap = self.snapshot_json().await;
-        let _ = self.inner.events_tx.send(BroadcastMsg {
-            event: "offline".to_string(),
-            data: snap.clone(),
-        });
+        let _ = self
+            .inner
+            .events_tx
+            .send(ServerEvent::new("offline", snap.clone()));
         snap
     }
 
@@ -714,7 +714,7 @@ impl OfflineStore {
             .streams
             .resolve(&job.video_id)
             .await
-            .map_err(|e| e.message())?;
+            .map_err(|e| e.message)?;
 
         if self.inner.generation.load(Ordering::Acquire) != epoch {
             return Err("cancelled".to_string());
