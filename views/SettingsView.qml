@@ -632,11 +632,11 @@ Item {
                 settingKey: "offlineMaxMb"
                 fallback: "2048"
                 options: [
-                  { value: "500", label: "500 MB" },
-                  { value: "1024", label: "1 GB" },
-                  { value: "2048", label: "2 GB" },
-                  { value: "5120", label: "5 GB" },
-                  { value: "0", label: SwampTheme.Strings.t("settings.engine.offlineUnlimited") }
+                  { k: "500", l: "500 MB" },
+                  { k: "1024", l: "1 GB" },
+                  { k: "2048", l: "2 GB" },
+                  { k: "5120", l: "5 GB" },
+                  { k: "0", l: SwampTheme.Strings.t("settings.engine.offlineUnlimited") }
                 ]
               }
 
