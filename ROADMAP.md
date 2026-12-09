@@ -5,7 +5,6 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 ## Keyboard & Quality-of-Life Experiments
 
 - [ ] **Annotated quick-jump key hints (Hint Mode)** — Toggleable overlay (e.g. `f` or `Alt`) that stamps compact keycap badges onto buttons, drawers, tabs, and visible rows/cards so you can jump to or activate any part of the screen in 1–2 keystrokes (Vimium-style).
-- [ ] **Command palette** — Fuzzy-search launcher (`Ctrl+K` or `:`) to jump straight to tabs, playlists, EQ presets, PipeWire audio outputs, sleep timer presets, visualizer modes, and playback or settings actions from anywhere in the UI.
 - [ ] **Context-aware shortcut cheat-sheet** — Press `?` in the Mini-Player or Library Panel to pop up a lightweight keybinding reference for the current view.
 - [ ] **Customizable global & in-app hotkeys** — Remap Hyprland global shortcuts and in-app keybindings directly in Settings.
 
@@ -17,6 +16,7 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 
 ## Recently Shipped
 
+- [x] **Command palette (`Ctrl+K` or `:`)** — Added a shared fuzzy-search launcher (`ui/CommandPalette.qml` + `fuzzyScore`/`filterCommands` in `lib/Model.js`) available in both Mini-Player and Library Panel to jump straight to tabs, settings sections, cached YouTube Music playlists, Mini-Player drawers, EQ presets, PipeWire audio outputs, sleep timer presets, visualizer/showcase modes, and playback or engine actions.
 - [x] **Live audio visualizer** — Added a hybrid live audio visualizer (`player/AudioVisualizer.qml`) fed directly from `player/`'s PipeWire RT PCM tap via an on-demand 30 Hz `visualizer.subscribe` stream (zero CPU/IPC when closed, paused, or disabled): a silky ambient backdrop wave rising softly behind the frosted-glass Mini-Player in Full/Compact sizes, plus a dedicated 212 px Showcase mode (alongside CD Wheel & Cover Flow) with Spectrum (peak-hold caps & glass reflection), Liquid Waveform, and Radial Album Halo views.
 - [x] **Crossfade & silence trimming** — Added optional equal-power track crossfade (`Off`, `2s`, `4s`, `6s`, `8s`, `12s`, loudness-matched across track boundaries) and leading/trailing silence trimming (`-50 dBFS` threshold with 5 ms de-click fade-in and safety caps) in `player/` and Settings (off by default to preserve album pacing).
 - [x] **Drop the Node.js dependency (`rquickjs`)** — Replaced the Node.js subprocess worker in `ejs.rs` with an embedded, idle-exiting QuickJS (`rquickjs`) worker thread running the bundled `yt-dlp/ejs` solver directly inside the Rust binary (`0 MB` steady-state JS heap after 30s idle, `6.6 MB` single binary, zero runtime dependency on Node.js).

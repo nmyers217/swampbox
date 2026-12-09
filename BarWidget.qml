@@ -51,10 +51,14 @@ BarWidget {
   // Popup state: "none" | "mini" | "library"
   property string openSurface: "none"
   property string requestedTab: "library"
+  property string requestedSettingsSection: ""
+  property string requestedBrowseId: ""
 
   function openMini() { openSurface = "mini" }
-  function openLibrary(tab) {
-    if (tab) requestedTab = tab
+  function openLibrary(tab, settingsSection, browseId) {
+    requestedTab = tab || "library"
+    requestedSettingsSection = settingsSection || ""
+    requestedBrowseId = browseId || ""
     openSurface = "library"
   }
   function close() { openSurface = "none" }
@@ -364,7 +368,10 @@ BarWidget {
     source: Qt.resolvedUrl("player/MiniPlayer.qml")
     onLoaded: {
       root.bindPopup(item, "mini")
-      if (item) item.openLibraryRequested.connect(function(tab) { root.openLibrary(tab) })
+      if (item) {
+        item.openLibraryRequested.connect(function(tab) { root.openLibrary(tab, "", "") })
+        item.openLibraryTargetRequested.connect(function(tab, sub, browseId) { root.openLibrary(tab, sub, browseId) })
+      }
     }
   }
 
@@ -376,6 +383,8 @@ BarWidget {
       root.bindPopup(item, "library")
       if (item) {
         item.initialTab = Qt.binding(function() { return root.requestedTab })
+        item.initialSettingsSection = Qt.binding(function() { return root.requestedSettingsSection })
+        item.initialBrowseId = Qt.binding(function() { return root.requestedBrowseId })
         item.backToMiniRequested.connect(function() { root.openMini() })
       }
     }

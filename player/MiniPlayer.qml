@@ -11,6 +11,7 @@ UI.GlassPopup {
 
   property var svc: null
   signal openLibraryRequested(string tab)
+  signal openLibraryTargetRequested(string tab, string subSection, string browseId)
 
   readonly property string playerSize: {
     const v = svc ? String(svc.setting("playerSize", "full")) : "full"
@@ -46,13 +47,18 @@ UI.GlassPopup {
 
   calmMotion: calmMotionSetting
   cardWidth: small ? 324 : 364
-  cardHeight: Math.round(mainCol.implicitHeight + 28)
+  cardHeight: Math.max(Math.round(mainCol.implicitHeight + 28), commandPalette.opened ? 396 : 0)
   dismissOnEscape: false
   focusTarget: miniKeyRoot
+  modalFocusRoot: commandPalette
 
   onOpenChanged: {
-    if (!open) activeDrawer = ""
-    else Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
+    if (!open) {
+      activeDrawer = ""
+      commandPalette.closePalette()
+    } else {
+      Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
+    }
     if (svc) svc.positionObservers += open ? 1 : -1
   }
   onWantsVisualizerChanged: {
@@ -131,7 +137,9 @@ UI.GlassPopup {
       const ctrl = !!(event.modifiers & Qt.ControlModifier)
 
       if (k === Qt.Key_Escape) {
-        if (root.activeDrawer !== "") {
+        if (commandPalette.opened) {
+          commandPalette.closePalette()
+        } else if (root.activeDrawer !== "") {
           root.activeDrawer = ""
           miniKeyRoot.forceActiveFocus()
         } else {
@@ -140,6 +148,15 @@ UI.GlassPopup {
         event.accepted = true
         return
       }
+
+      if ((ctrl && k === Qt.Key_K) || k === Qt.Key_Colon) {
+        if (commandPalette.opened) commandPalette.closePalette()
+        else commandPalette.openPalette()
+        event.accepted = true
+        return
+      }
+
+      if (commandPalette.opened) return
 
       if (k === Qt.Key_Slash || (ctrl && k === Qt.Key_F)) {
         root.openLibraryRequested("search")
@@ -422,5 +439,17 @@ UI.GlassPopup {
       onOpenFullQueueRequested: root.openLibraryRequested("queue")
     }
   }
+
+    // ---- Command Palette overlay (Ctrl+K or :) ----
+    UI.CommandPalette {
+      id: commandPalette
+      anchors.fill: parent
+      svc: root.svc
+      surface: "mini"
+      onOpenLibraryRequested: function(tab, sub) { root.openLibraryTargetRequested(tab, sub, "") }
+      onOpenDetailRequested: function(browseId) { root.openLibraryTargetRequested("library", "", browseId) }
+      onToggleDrawerRequested: function(drawer) { root.toggleDrawer(drawer) }
+      onClosed: miniKeyRoot.forceActiveFocus()
+    }
   }
 }

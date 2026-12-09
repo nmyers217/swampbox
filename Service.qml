@@ -639,6 +639,48 @@ Item {
 
   function fetchHome(cb) { rpc("home", {}, cb) }
   function fetchLibrary(section, cb) { rpc("library", { section: section }, cb) }
+
+  // Cached user playlists for instant Command Palette access (cleared on account switch)
+  property var cachedPlaylists: []
+  property bool _playlistsLoading: false
+  property double _playlistsFetchedAt: 0
+
+  onAccountKeyChanged: {
+    cachedPlaylists = []
+    _playlistsFetchedAt = 0
+  }
+
+  function ensurePlaylists(force) {
+    if (!connected || !engineReady || !signedIn || _playlistsLoading) return
+    const now = Date.now()
+    if (!force && cachedPlaylists.length > 0 && (now - _playlistsFetchedAt) < 120000) return
+    _playlistsLoading = true
+    fetchLibrary("playlists", function(ok, data) {
+      root._playlistsLoading = false
+      if (ok && data && Array.isArray(data.sections)) {
+        const out = []
+        const seen = {}
+        for (let s = 0; s < data.sections.length; s++) {
+          const items = (data.sections[s] && Array.isArray(data.sections[s].items)) ? data.sections[s].items : []
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i]
+            if (!it || !it.title) continue
+            const browseId = it.browseId ? String(it.browseId) : (it.playlistId ? ("VL" + String(it.playlistId)) : "")
+            if (!browseId || seen[browseId]) continue
+            seen[browseId] = true
+            out.push({
+              title: String(it.title),
+              subtitle: String(it.subtitle || ""),
+              browseId: browseId,
+              playlistId: String(it.playlistId || "")
+            })
+          }
+        }
+        root.cachedPlaylists = out
+        root._playlistsFetchedAt = Date.now()
+      }
+    })
+  }
   function fetchBrowse(id, continuation, cb) {
     const args = { id: id }
     if (continuation) args.continuation = continuation

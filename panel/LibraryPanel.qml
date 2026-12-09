@@ -11,6 +11,8 @@ UI.GlassPopup {
 
   property var svc: null
   property string initialTab: "library"
+  property string initialSettingsSection: ""
+  property string initialBrowseId: ""
   signal backToMiniRequested()
 
   property string tab: "library"
@@ -26,20 +28,28 @@ UI.GlassPopup {
   cardHeight: 560
   dismissOnEscape: false
   focusTarget: keyRoot
-  modalFocusRoot: saveDialog
+  modalFocusRoot: commandPalette.opened ? commandPalette : saveDialog
 
   onOpenChanged: {
     if (open) {
       detailStack = []
-      if (initialTab === "search") {
+      if (initialBrowseId) {
+        tab = "library"
+        openDetail(initialBrowseId)
+        Qt.callLater(function() { keyRoot.forceActiveFocus() })
+      } else if (initialTab === "search") {
         tab = "home"
         Qt.callLater(function() { homeView.focusSearch() })
       } else {
         if (initialTab) tab = initialTab
+        if (tab === "settings" && initialSettingsSection) {
+          settingsView.section = initialSettingsSection
+        }
         Qt.callLater(function() { keyRoot.forceActiveFocus() })
       }
       if (svc) svc.positionObservers += 1
     } else {
+      commandPalette.closePalette()
       if (svc) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
     }
   }
@@ -114,13 +124,22 @@ UI.GlassPopup {
       const ctrl = !!(event.modifiers & Qt.ControlModifier)
 
       if (k === Qt.Key_Escape) {
-        if (saveDialog.visible) { saveDialog.track = null; keyRoot.forceActiveFocus() }
+        if (commandPalette.opened) { commandPalette.closePalette() }
+        else if (saveDialog.visible) { saveDialog.track = null; keyRoot.forceActiveFocus() }
         else if (root.showingDetail) { root.popDetail() }
         else { root.close() }
         event.accepted = true
         return
       }
       if (saveDialog.visible) return
+
+      if ((ctrl && k === Qt.Key_K) || k === Qt.Key_Colon) {
+        if (commandPalette.opened) commandPalette.closePalette()
+        else commandPalette.openPalette()
+        event.accepted = true
+        return
+      }
+      if (commandPalette.opened) return
 
       const tabKeys = [Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6]
       const tabNames = ["home", "library", "queue", "lyrics", "history", "settings"]
@@ -405,6 +424,31 @@ UI.GlassPopup {
       id: saveDialog
       anchors.fill: parent
       svc: root.svc
+      onClosed: keyRoot.forceActiveFocus()
+    }
+
+    // Command Palette overlay (Ctrl+K or :)
+    UI.CommandPalette {
+      id: commandPalette
+      anchors.fill: parent
+      svc: root.svc
+      surface: "library"
+      onOpenLibraryRequested: function(tab, sub) {
+        root.detailStack = []
+        if (tab === "search") {
+          root.tab = "home"
+          Qt.callLater(function() { homeView.focusSearch() })
+        } else {
+          root.tab = tab || "home"
+          if (root.tab === "settings" && sub) settingsView.section = sub
+          keyRoot.forceActiveFocus()
+        }
+      }
+      onOpenDetailRequested: function(browseId) {
+        root.openDetail(browseId)
+        keyRoot.forceActiveFocus()
+      }
+      onOpenMiniRequested: root.backToMiniRequested()
       onClosed: keyRoot.forceActiveFocus()
     }
   }
