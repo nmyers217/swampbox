@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use log::warn;
 use swampbox_core::error::{ErrorCode, SwampboxError};
-use symphonia::core::io::MediaSource;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::Notify;
 
@@ -270,20 +269,9 @@ impl Seek for HttpRangeSource {
     }
 }
 
-impl MediaSource for HttpRangeSource {
-    fn is_seekable(&self) -> bool {
-        self.total_len.is_some()
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.total_len
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 
     #[test]
     fn parses_content_range_total() {
@@ -311,14 +299,14 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_media_source_stream_exits_without_spinning() {
+    fn cancelled_range_source_exits_without_spinning() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let cancel = CancelToken::new();
         cancel.cancel();
-        let src = HttpRangeSource {
+        let mut src = HttpRangeSource {
             client: HttpClient::new(),
             rt: rt.handle().clone(),
             url: "http://127.0.0.1:1/unused".to_string(),
@@ -329,8 +317,8 @@ mod tests {
             buf: Vec::new(),
             buf_start: 0,
         };
-        let mut mss = MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default());
-        let err = symphonia::core::io::ReadBytes::read_byte(&mut mss).unwrap_err();
+        let mut byte = [0u8; 1];
+        let err = src.read(&mut byte).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
     }
 }

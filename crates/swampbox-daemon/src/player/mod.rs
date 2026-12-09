@@ -1,4 +1,5 @@
 mod decoder;
+mod demux;
 mod dsp;
 mod http_source;
 mod pipewire;

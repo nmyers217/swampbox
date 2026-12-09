@@ -1,22 +1,16 @@
 #![allow(unsafe_code)]
 
-use std::ffi::{c_float, c_int, c_uchar};
+use std::ffi::{CStr, c_float, c_int, c_uchar, c_uint, c_void};
 use std::fs::File;
-use std::io;
+use std::io::BufReader;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use log::debug;
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, Decoder, DecoderOptions};
-use symphonia::core::errors::Error as SymphError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
-use symphonia::core::units::{Time, TimeBase};
 use tokio::runtime::Handle as TokioHandle;
 
+use super::demux::{AudioCodec, Demuxer, ReadSeek};
 use super::dsp::{
     SILENCE_THRESHOLD, apply_fade_in, find_first_non_silent_frame, update_trailing_silence,
 };
@@ -48,13 +42,16 @@ unsafe extern "C" {
     fn opus_decoder_destroy(st: *mut OpusDecoderRaw);
 }
 
-struct OpusDec(*mut OpusDecoderRaw);
+struct OpusDec {
+    raw: *mut OpusDecoderRaw,
+    pre_skip_rem: usize,
+}
 
-// SAFETY: `OpusDecoder` holds no thread-local state and is only ever accessed by its single owner.
+// SAFETY: `OpusDec` holds no thread-local state and is only ever accessed by its single owner.
 unsafe impl Send for OpusDec {}
 
 impl OpusDec {
-    fn new() -> Result<Self> {
+    fn new(pre_skip: u16) -> Result<Self> {
         let mut err: c_int = 0;
         let raw = unsafe { opus_decoder_create(48_000, 2, &raw mut err) };
         if raw.is_null() || err != 0 {
@@ -63,7 +60,21 @@ impl OpusDec {
                 format!("opus_decoder_create failed: {err}"),
             ));
         }
-        Ok(Self(raw))
+        Ok(Self {
+            raw,
+            pre_skip_rem: usize::from(pre_skip),
+        })
+    }
+
+    fn reset(&mut self) {
+        self.pre_skip_rem = 0;
+        if let Ok(fresh) = Self::new(0) {
+            let old = std::mem::replace(&mut self.raw, fresh.raw);
+            std::mem::forget(fresh);
+            if !old.is_null() {
+                unsafe { opus_decoder_destroy(old) };
+            }
+        }
     }
 
     fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<bool> {
@@ -76,7 +87,7 @@ impl OpusDec {
         out.resize(OPUS_MAX_FRAME_SAMPLES as usize * 2, 0.0);
         let frames = unsafe {
             opus_decode_float(
-                self.0,
+                self.raw,
                 packet.as_ptr(),
                 pkt_len,
                 out.as_mut_ptr(),
@@ -91,38 +102,244 @@ impl OpusDec {
                 format!("opus_decode_float error: {frames}"),
             ));
         }
-        out.truncate(frames as usize * 2);
-        Ok(frames > 0)
+        let nframes = frames as usize;
+        out.truncate(nframes * 2);
+        if self.pre_skip_rem > 0 {
+            let skip = self.pre_skip_rem.min(nframes);
+            self.pre_skip_rem -= skip;
+            if skip > 0 {
+                out.drain(..skip * 2);
+            }
+        }
+        Ok(!out.is_empty())
     }
 }
 
 impl Drop for OpusDec {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { opus_decoder_destroy(self.0) };
+        if !self.raw.is_null() {
+            unsafe { opus_decoder_destroy(self.raw) };
         }
     }
 }
 
-fn symph_to_track_err(ctx: &str, e: &SymphError) -> TrackErr {
-    match e {
-        SymphError::IoError(io_e) => TrackErr::from_io(ctx, io_e),
-        _ => TrackErr::failed(format!("{ctx}: {e}")),
+// ---------------------------------------------------------------------------
+// Lazy dlopen("libfdk-aac.so.2") FFI (0 KB overhead for Opus playback)
+// ---------------------------------------------------------------------------
+
+const TT_MP4_RAW: c_int = 0;
+const AAC_DEC_OK: c_int = 0;
+const AAC_DEC_NOT_ENOUGH_BITS: c_int = 0x1002;
+const AACDEC_CLRHIST: c_uint = 8;
+const AAC_PCM_BUF_SAMPLES: usize = 4096 * 8;
+
+#[repr(C)]
+struct FdkStreamInfoHead {
+    sample_rate: c_int,
+    frame_size: c_int,
+    num_channels: c_int,
+}
+
+type FnAacOpen = unsafe extern "C" fn(c_int, c_uint) -> *mut c_void;
+type FnAacConfigRaw = unsafe extern "C" fn(*mut c_void, *const *const u8, *const c_uint) -> c_int;
+type FnAacFill =
+    unsafe extern "C" fn(*mut c_void, *const *const u8, *const c_uint, *mut c_uint) -> c_int;
+type FnAacDecode = unsafe extern "C" fn(*mut c_void, *mut i16, c_int, c_uint) -> c_int;
+type FnAacStreamInfo = unsafe extern "C" fn(*mut c_void) -> *const FdkStreamInfoHead;
+type FnAacClose = unsafe extern "C" fn(*mut c_void);
+
+struct FdkApi {
+    open: FnAacOpen,
+    config_raw: FnAacConfigRaw,
+    fill: FnAacFill,
+    decode_frame: FnAacDecode,
+    get_stream_info: FnAacStreamInfo,
+    close: FnAacClose,
+}
+
+static FDK_API: OnceLock<std::result::Result<FdkApi, String>> = OnceLock::new();
+
+fn load_fdk_api() -> Result<&'static FdkApi> {
+    let res = FDK_API.get_or_init(|| {
+        unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> std::result::Result<T, String> {
+            let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
+            if ptr.is_null() {
+                return Err(format!("missing symbol {}", name.to_string_lossy()));
+            }
+            Ok(unsafe { std::mem::transmute_copy(&ptr) })
+        }
+
+        let handle = unsafe {
+            let mut h = libc::dlopen(
+                c"libfdk-aac.so.2".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if h.is_null() {
+                h = libc::dlopen(
+                    c"libfdk-aac.so".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                );
+            }
+            h
+        };
+        if handle.is_null() {
+            return Err("libfdk-aac.so.2 not found (install libfdk-aac for AAC streams)".into());
+        }
+        unsafe {
+            Ok(FdkApi {
+                open: sym(handle, c"aacDecoder_Open")?,
+                config_raw: sym(handle, c"aacDecoder_ConfigRaw")?,
+                fill: sym(handle, c"aacDecoder_Fill")?,
+                decode_frame: sym(handle, c"aacDecoder_DecodeFrame")?,
+                get_stream_info: sym(handle, c"aacDecoder_GetStreamInfo")?,
+                close: sym(handle, c"aacDecoder_Close")?,
+            })
+        }
+    });
+    res.as_ref()
+        .map_err(|msg| SwampboxError::new(ErrorCode::AudioFailed, msg.clone()))
+}
+
+struct FdkAacDec {
+    api: &'static FdkApi,
+    handle: *mut c_void,
+    pcm_i16: Vec<i16>,
+    clear_next: bool,
+}
+
+// SAFETY: `FdkAacDec` is exclusively owned by the audio thread.
+unsafe impl Send for FdkAacDec {}
+
+impl FdkAacDec {
+    fn new(asc: &[u8]) -> Result<Self> {
+        let api = load_fdk_api()?;
+        let handle = unsafe { (api.open)(TT_MP4_RAW, 1) };
+        if handle.is_null() {
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                "aacDecoder_Open failed",
+            ));
+        }
+        if !asc.is_empty() {
+            let ptr = asc.as_ptr();
+            let len = asc.len() as c_uint;
+            let err = unsafe { (api.config_raw)(handle, &raw const ptr, &raw const len) };
+            if err != AAC_DEC_OK {
+                unsafe { (api.close)(handle) };
+                return Err(SwampboxError::new(
+                    ErrorCode::AudioFailed,
+                    format!("aacDecoder_ConfigRaw failed: 0x{err:x}"),
+                ));
+            }
+        }
+        Ok(Self {
+            api,
+            handle,
+            pcm_i16: vec![0i16; AAC_PCM_BUF_SAMPLES],
+            clear_next: false,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.clear_next = true;
+    }
+
+    fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> bool {
+        const SCALE: f32 = 1.0 / 32768.0;
+        if packet.is_empty() {
+            return false;
+        }
+        let ptr = packet.as_ptr();
+        let buf_size = packet.len() as c_uint;
+        let mut valid = buf_size;
+        let fill_err = unsafe {
+            (self.api.fill)(
+                self.handle,
+                &raw const ptr,
+                &raw const buf_size,
+                &raw mut valid,
+            )
+        };
+        if fill_err != AAC_DEC_OK {
+            debug!("aacDecoder_Fill error: 0x{fill_err:x}");
+            return false;
+        }
+
+        let flags = if std::mem::take(&mut self.clear_next) {
+            AACDEC_CLRHIST
+        } else {
+            0
+        };
+        let buf_len = c_int::try_from(self.pcm_i16.len()).unwrap_or(c_int::MAX);
+        let dec_err = unsafe {
+            (self.api.decode_frame)(self.handle, self.pcm_i16.as_mut_ptr(), buf_len, flags)
+        };
+        if dec_err == AAC_DEC_NOT_ENOUGH_BITS {
+            return false;
+        }
+        if dec_err != AAC_DEC_OK {
+            debug!("skipping corrupt AAC frame: 0x{dec_err:x}");
+            return false;
+        }
+
+        let info_ptr = unsafe { (self.api.get_stream_info)(self.handle) };
+        if info_ptr.is_null() {
+            return false;
+        }
+        let (frame_size, channels) = unsafe {
+            let si = &*info_ptr;
+            (
+                si.frame_size.max(0) as usize,
+                si.num_channels.max(1) as usize,
+            )
+        };
+        let total = frame_size.saturating_mul(channels);
+        if total == 0 || total > self.pcm_i16.len() {
+            return false;
+        }
+
+        let raw = &self.pcm_i16[..total];
+        out.clear();
+        out.reserve(frame_size * 2);
+        if channels == 2 {
+            for &s in raw {
+                out.push(f32::from(s) * SCALE);
+            }
+        } else if channels == 1 {
+            for &s in raw {
+                let f = f32::from(s) * SCALE;
+                out.push(f);
+                out.push(f);
+            }
+        } else {
+            for frame in raw.chunks_exact(channels) {
+                out.push(f32::from(frame[0]) * SCALE);
+                out.push(f32::from(frame[1]) * SCALE);
+            }
+        }
+        !out.is_empty()
     }
 }
 
+impl Drop for FdkAacDec {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { (self.api.close)(self.handle) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ActiveTrack
+// ---------------------------------------------------------------------------
+
 enum TrackDecoder {
     Opus(OpusDec),
-    Symphonia {
-        decoder: Box<dyn Decoder>,
-        sample_buf: Option<SampleBuffer<f32>>,
-    },
+    Aac(FdkAacDec),
 }
 
 pub(crate) struct ActiveTrack {
-    format: Box<dyn FormatReader>,
-    track_id: u32,
-    time_base: Option<TimeBase>,
+    demux: Demuxer,
     decoder: TrackDecoder,
     pub(crate) sample_rate: u32,
     pub(crate) duration_secs: f64,
@@ -148,82 +365,38 @@ impl ActiveTrack {
         cancel: CancelToken,
         seek_secs: f64,
     ) -> std::result::Result<Self, TrackErr> {
-        let (mss, hint) = if let Some(local_path) = url.strip_prefix("file://") {
-            let path = Path::new(local_path);
-            let file = File::open(path)
+        let src: Box<dyn ReadSeek> = if let Some(local_path) = url.strip_prefix("file://") {
+            let file = File::open(Path::new(local_path))
                 .map_err(|e| TrackErr::failed(format!("open offline file: {e}")))?;
-            let mut h = Hint::new();
-            if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                h.with_extension(ext);
+            Box::new(BufReader::with_capacity(64 * 1024, file))
+        } else {
+            Box::new(HttpRangeSource::open(
+                client.clone(),
+                rt.clone(),
+                url,
+                user_agent,
+                cancel,
+            )?)
+        };
+
+        let demux = Demuxer::open(src)?;
+        let info = demux.info().clone();
+        let decoder = match &info.codec {
+            AudioCodec::Opus { pre_skip } => {
+                TrackDecoder::Opus(OpusDec::new(*pre_skip).map_err(TrackErr::Failed)?)
             }
-            (
-                MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default()),
-                h,
-            )
-        } else {
-            let src = HttpRangeSource::open(client.clone(), rt.clone(), url, user_agent, cancel)?;
-            (
-                MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default()),
-                Hint::new(),
-            )
-        };
-
-        let probed = symphonia::default::get_probe()
-            .format(
-                &hint,
-                mss,
-                &FormatOptions {
-                    enable_gapless: true,
-                    ..FormatOptions::default()
-                },
-                &MetadataOptions::default(),
-            )
-            .map_err(|e| symph_to_track_err("probe failed", &e))?;
-
-        let format = probed.format;
-        let track = format
-            .default_track()
-            .or_else(|| {
-                format
-                    .tracks()
-                    .iter()
-                    .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-            })
-            .ok_or_else(|| TrackErr::failed("no audio track in stream"))?;
-
-        let track_id = track.id;
-        let params = track.codec_params.clone();
-        let is_opus = params.codec == CODEC_TYPE_OPUS;
-        let sample_rate = if is_opus {
-            48_000
-        } else {
-            params.sample_rate.unwrap_or(44_100).max(1)
-        };
-        let time_base = params.time_base;
-        let duration_secs = params
-            .n_frames
-            .and_then(|frames| time_base.map(|tb| tb.calc_time(frames)))
-            .map_or(0.0, |t| t.seconds as f64 + t.frac);
-
-        let decoder = if is_opus {
-            TrackDecoder::Opus(OpusDec::new().map_err(TrackErr::Failed)?)
-        } else {
-            let dec = symphonia::default::get_codecs()
-                .make(&params, &DecoderOptions::default())
-                .map_err(|e| TrackErr::failed(format!("codec init failed: {e}")))?;
-            TrackDecoder::Symphonia {
-                decoder: dec,
-                sample_buf: None,
+            AudioCodec::Aac {
+                audio_specific_config,
+            } => {
+                TrackDecoder::Aac(FdkAacDec::new(audio_specific_config).map_err(TrackErr::Failed)?)
             }
         };
 
         let mut active = Self {
-            format,
-            track_id,
-            time_base,
+            demux,
             decoder,
-            sample_rate,
-            duration_secs,
+            sample_rate: info.sample_rate,
+            duration_secs: info.duration_secs,
             seek_base_secs: 0.0,
             decoded_frames: 0,
             leading_trimmed: seek_secs > 0.25,
@@ -261,19 +434,11 @@ impl ActiveTrack {
         } else {
             secs.max(0.0)
         };
-        let seeked = self
-            .format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time: Time::new(clamped.trunc() as u64, clamped.fract()),
-                    track_id: Some(self.track_id),
-                },
-            )
-            .map_err(|e| symph_to_track_err("seek failed", &e))?;
+        let actual = self.demux.seek(clamped)?;
 
-        if let TrackDecoder::Symphonia { decoder, .. } = &mut self.decoder {
-            decoder.reset();
+        match &mut self.decoder {
+            TrackDecoder::Opus(d) => d.reset(),
+            TrackDecoder::Aac(d) => d.reset(),
         }
         self.pending_pcm.clear();
         self.pending_offset = 0;
@@ -285,11 +450,6 @@ impl ActiveTrack {
         self.trailing_silent_frames = 0;
         self.decoder_eof = false;
         self.ended_emitted = false;
-
-        let actual = self.time_base.map_or(clamped, |tb| {
-            let t = tb.calc_time(seeked.actual_ts);
-            t.seconds as f64 + t.frac
-        });
         self.seek_base_secs = actual;
         Ok(actual)
     }
@@ -388,83 +548,103 @@ impl ActiveTrack {
 
     fn decode_next_packet(&mut self) -> std::result::Result<bool, TrackErr> {
         loop {
-            let packet = match self.format.next_packet() {
-                Ok(p) => p,
-                Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    self.decoder_eof = true;
-                    return Ok(false);
-                }
-                Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::ConnectionAborted => {
-                    return Ok(false);
-                }
-                Err(SymphError::ResetRequired) => {
-                    if let TrackDecoder::Symphonia { decoder, .. } = &mut self.decoder {
-                        decoder.reset();
-                    }
-                    continue;
-                }
-                Err(e) => return Err(symph_to_track_err("demux error", &e)),
+            let Some(packet) = self.demux.next_packet()? else {
+                self.decoder_eof = true;
+                return Ok(false);
             };
 
-            if packet.track_id() != self.track_id {
-                continue;
-            }
-
-            match &mut self.decoder {
-                TrackDecoder::Opus(dec) => {
-                    if dec
-                        .decode(packet.buf(), &mut self.pending_pcm)
-                        .map_err(TrackErr::Failed)?
-                    {
-                        self.pending_offset = 0;
-                        return Ok(true);
-                    }
-                }
-                TrackDecoder::Symphonia {
-                    decoder,
-                    sample_buf,
-                } => {
-                    let decoded = match decoder.decode(&packet) {
-                        Ok(d) => d,
-                        Err(SymphError::DecodeError(msg)) => {
-                            debug!("skipping corrupt audio frame: {msg}");
-                            continue;
-                        }
-                        Err(e) => return Err(TrackErr::failed(format!("decode error: {e}"))),
-                    };
-                    let spec = *decoded.spec();
-                    let channels = spec.channels.count().max(1);
-                    let capacity = decoded.capacity() as u64;
-                    let sbuf =
-                        sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(capacity, spec));
-                    if sbuf.capacity() < decoded.frames() * channels {
-                        *sbuf = SampleBuffer::<f32>::new(capacity, spec);
-                    }
-                    sbuf.copy_interleaved_ref(decoded);
-                    let raw = sbuf.samples();
-                    if raw.is_empty() {
-                        continue;
-                    }
-
-                    self.pending_pcm.clear();
-                    if channels == 2 {
-                        self.pending_pcm.extend_from_slice(raw);
-                    } else if channels == 1 {
-                        self.pending_pcm.reserve(raw.len() * 2);
-                        for &s in raw {
-                            self.pending_pcm.push(s);
-                            self.pending_pcm.push(s);
-                        }
-                    } else {
-                        for frame in raw.chunks_exact(channels) {
-                            self.pending_pcm.push(frame[0]);
-                            self.pending_pcm.push(frame[1]);
-                        }
-                    }
-                    self.pending_offset = 0;
-                    return Ok(true);
-                }
+            let produced = match &mut self.decoder {
+                TrackDecoder::Opus(dec) => dec
+                    .decode(&packet.data, &mut self.pending_pcm)
+                    .map_err(TrackErr::Failed)?,
+                TrackDecoder::Aac(dec) => dec.decode(&packet.data, &mut self.pending_pcm),
+            };
+            if produced {
+                self.pending_offset = 0;
+                return Ok(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verify_real_file(path: &str, expect_rate: u32) {
+        if !Path::new(path).is_file() {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = HttpClient::new();
+        let mut track = ActiveTrack::open(
+            &client,
+            rt.handle(),
+            format!("file://{path}"),
+            String::new(),
+            CancelToken::new(),
+            0.0,
+        )
+        .unwrap_or_else(|e| panic!("open {path} failed: {e:?}"));
+
+        assert_eq!(track.sample_rate, expect_rate);
+        assert!(
+            track.duration_secs > 60.0,
+            "duration={}",
+            track.duration_secs
+        );
+
+        // Decode 100 packets and verify real audio signal (no NaN, non-zero energy).
+        let mut max_abs = 0.0f32;
+        let mut total_samples = 0usize;
+        for _ in 0..100 {
+            assert!(track.ensure_pcm(false).unwrap());
+            let pcm = track.pending();
+            for &s in pcm {
+                assert!(s.is_finite());
+                max_abs = max_abs.max(s.abs());
+            }
+            total_samples += pcm.len();
+            let n = pcm.len();
+            track.consume_pending(n);
+        }
+        assert!(total_samples > 100_000, "too few samples: {total_samples}");
+        assert!(max_abs > 0.01, "decoded audio was silent: max={max_abs}");
+
+        // Seek to 30s, 120s, and back to 0s and verify sub-second accuracy + decoded PCM.
+        for target in [30.0, 120.0, 0.0] {
+            let actual = track.seek(target).unwrap();
+            assert!(
+                (actual - target).abs() < 0.5,
+                "seek({target}) landed at {actual}"
+            );
+            assert!(track.ensure_pcm(false).unwrap());
+            assert_ne!(track.pending().len(), 0);
+        }
+
+        // Drain from near-end to EOF cleanly.
+        let _ = track.seek((track.duration_secs - 3.0).max(0.0)).unwrap();
+        let mut tail_packets = 0usize;
+        while track.ensure_pcm(false).unwrap() {
+            let n = track.pending().len();
+            track.consume_pending(n);
+            tail_packets += 1;
+            assert!(tail_packets < 2000, "infinite loop near EOF");
+        }
+        assert!(track.decoder_eof);
+    }
+
+    #[test]
+    fn decodes_and_seeks_local_webm_opus_and_mp4_aac_if_cached() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let webm = format!("{home}/.cache/ogremagi.swampbox/offline/tracks/cnkST69S8VM.webm");
+        let m4a = format!("{home}/.cache/ogremagi.swampbox/offline/tracks/duHs5gJfyW0.m4a");
+        verify_real_file(&webm, 48_000);
+        verify_real_file(&m4a, 44_100);
     }
 }
