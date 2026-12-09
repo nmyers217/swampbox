@@ -31,6 +31,9 @@ fi
 echo "==> omarchy plugin validate"
 omarchy plugin validate "$ROOT"
 
+echo "==> QML runtime smoke (all views & components offscreen)"
+bash "$ROOT/scripts/qml_smoke.sh"
+
 echo "==> omarchy agent look plugin"
 omarchy agent look plugin "$ROOT"
 

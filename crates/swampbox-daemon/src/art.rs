@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use log::{debug, warn};
 use serde_json::Value;
@@ -15,6 +16,7 @@ use crate::http::{HttpClient, extract_https_host, percent_decode_utf8, percent_e
 
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const LRU_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Bounded, concurrency-limited, singleflight disk cache + loopback HTTP/1.1 proxy
 /// for YouTube Music artwork. Ensures QML never hits Google/YouTube CDNs directly
@@ -31,6 +33,8 @@ struct ArtCacheInner {
     client: HttpClient,
     semaphore: Semaphore,
     in_flight: Mutex<HashMap<String, watch::Receiver<bool>>>,
+    lru_running: AtomicBool,
+    last_lru_sweep: std::sync::Mutex<Option<Instant>>,
     base_url: String,
 }
 
@@ -54,6 +58,8 @@ impl ArtCache {
                 client,
                 semaphore: Semaphore::new(max_concurrency.max(1)),
                 in_flight: Mutex::new(HashMap::new()),
+                lru_running: AtomicBool::new(false),
+                last_lru_sweep: std::sync::Mutex::new(None),
                 base_url,
             }),
         };
@@ -168,11 +174,42 @@ impl ArtCache {
         let _ = done_tx.send(true);
 
         fetch_result?;
-        let cache_clone = self.clone();
-        tokio::spawn(async move {
-            let _ = cache_clone.enforce_lru_budget().await;
-        });
+        self.maybe_schedule_lru_sweep();
         Ok(path)
+    }
+
+    fn maybe_schedule_lru_sweep(&self) {
+        {
+            let guard = self
+                .inner
+                .last_lru_sweep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_some_and(|t| t.elapsed() < LRU_SWEEP_INTERVAL) {
+                return;
+            }
+        }
+        if self
+            .inner
+            .lru_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let dir = cache.inner.dir.clone();
+            let max_bytes = cache.inner.max_bytes;
+            let _ =
+                tokio::task::spawn_blocking(move || enforce_lru_budget_sync(&dir, max_bytes)).await;
+            *cache
+                .inner
+                .last_lru_sweep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+            cache.inner.lru_running.store(false, Ordering::Release);
+        });
     }
 
     /// Clear all cached artwork files.
@@ -221,44 +258,42 @@ impl ArtCache {
         tokio::fs::rename(&tmp, path).await?;
         Ok(())
     }
+}
 
-    async fn enforce_lru_budget(&self) -> std::io::Result<()> {
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-        let mut total = 0_u64;
+fn enforce_lru_budget_sync(dir: &Path, max_bytes: u64) -> std::io::Result<()> {
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total = 0_u64;
 
-        let mut entries = tokio::fs::read_dir(&self.inner.dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let Ok(meta) = entry.metadata().await else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let len = meta.len();
-            total = total.saturating_add(len);
-            files.push((
-                entry.path(),
-                len,
-                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            ));
+    for entry in std::fs::read_dir(dir)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
         }
-
-        if total <= self.inner.max_bytes {
-            return Ok(());
-        }
-
-        files.sort_by_key(|(_, _, mtime)| *mtime);
-        let target = (self.inner.max_bytes * 8) / 10;
-        for (path, len, _) in files {
-            if total <= target {
-                break;
-            }
-            if tokio::fs::remove_file(&path).await.is_ok() {
-                total = total.saturating_sub(len);
-            }
-        }
-        Ok(())
+        let len = meta.len();
+        total = total.saturating_add(len);
+        files.push((
+            entry.path(),
+            len,
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        ));
     }
+
+    if total <= max_bytes {
+        return Ok(());
+    }
+
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let target = (max_bytes * 8) / 10;
+    for (path, len, _) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_art_url(raw: &str) -> Result<()> {
@@ -289,56 +324,83 @@ fn sniff_content_type(bytes: &[u8]) -> &'static str {
 }
 
 async fn handle_http_connection(mut stream: TcpStream, cache: ArtCache) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(&mut stream);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
-
     let mut header_line = String::new();
-    for _ in 0..64 {
-        header_line.clear();
-        let n = reader.read_line(&mut header_line).await?;
-        if n == 0 || header_line == "\r\n" || header_line == "\n" {
-            break;
+
+    loop {
+        req_line.clear();
+        let n = match tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut req_line))
+            .await
+        {
+            Ok(res) => res?,
+            Err(_) => return Ok(()),
+        };
+        if n == 0 {
+            return Ok(());
         }
-    }
 
-    let socket = reader.into_inner();
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-
-    if method != "GET" && method != "HEAD" {
-        return write_http_error(socket, 405, "Method Not Allowed").await;
-    }
-    let Some(raw_query) = target.strip_prefix("/art?u=") else {
-        return write_http_error(socket, 404, "Not Found").await;
-    };
-    let Some(decoded_url) = percent_decode_utf8(raw_query) else {
-        return write_http_error(socket, 400, "Bad Request").await;
-    };
-
-    match cache.fetch_to_disk(&decoded_url).await {
-        Ok(path) => match tokio::fs::read(&path).await {
-            Ok(bytes) => {
-                let ctype = sniff_content_type(&bytes);
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n",
-                    bytes.len()
-                );
-                socket.write_all(header.as_bytes()).await?;
-                if method == "GET" {
-                    socket.write_all(&bytes).await?;
-                }
-                socket.flush().await
+        let mut close_after = req_line.contains("HTTP/1.0");
+        for _ in 0..64 {
+            header_line.clear();
+            let hn = reader.read_line(&mut header_line).await?;
+            if hn == 0 || header_line == "\r\n" || header_line == "\n" {
+                break;
             }
-            Err(_) => write_http_error(socket, 500, "Read Error").await,
-        },
-        Err(e) if e.code() == ErrorCode::ArtForbidden => {
-            write_http_error(socket, 403, "Forbidden").await
+            if let Some((k, v)) = header_line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("connection")
+                && v.to_ascii_lowercase().contains("close")
+            {
+                close_after = true;
+            }
         }
-        Err(_) => write_http_error(socket, 502, "Bad Gateway").await,
+
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let conn_hdr = if close_after { "close" } else { "keep-alive" };
+
+        if method != "GET" && method != "HEAD" {
+            write_http_error(reader.get_mut(), 405, "Method Not Allowed", conn_hdr).await?;
+        } else if let Some(raw_query) = target.strip_prefix("/art?u=") {
+            if let Some(decoded_url) = percent_decode_utf8(raw_query) {
+                match cache.fetch_to_disk(&decoded_url).await {
+                    Ok(path) => match tokio::fs::read(&path).await {
+                        Ok(bytes) => {
+                            let ctype = sniff_content_type(&bytes);
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: {conn_hdr}\r\n\r\n",
+                                bytes.len()
+                            );
+                            let socket = reader.get_mut();
+                            socket.write_all(header.as_bytes()).await?;
+                            if method == "GET" {
+                                socket.write_all(&bytes).await?;
+                            }
+                            socket.flush().await?;
+                        }
+                        Err(_) => {
+                            write_http_error(reader.get_mut(), 500, "Read Error", conn_hdr).await?;
+                        }
+                    },
+                    Err(e) if e.code() == ErrorCode::ArtForbidden => {
+                        write_http_error(reader.get_mut(), 403, "Forbidden", conn_hdr).await?;
+                    }
+                    Err(_) => {
+                        write_http_error(reader.get_mut(), 502, "Bad Gateway", conn_hdr).await?;
+                    }
+                }
+            } else {
+                write_http_error(reader.get_mut(), 400, "Bad Request", conn_hdr).await?;
+            }
+        } else {
+            write_http_error(reader.get_mut(), 404, "Not Found", conn_hdr).await?;
+        }
+
+        if close_after {
+            return Ok(());
+        }
     }
 }
 
@@ -346,9 +408,11 @@ async fn write_http_error(
     socket: &mut TcpStream,
     status: u16,
     reason: &str,
+    conn_hdr: &str,
 ) -> std::io::Result<()> {
-    let resp =
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+    );
     socket.write_all(resp.as_bytes()).await?;
     socket.flush().await
 }

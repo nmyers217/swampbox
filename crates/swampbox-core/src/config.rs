@@ -82,7 +82,7 @@ impl DaemonTuning {
         Self {
             signin_max_seconds: env_u64("SWAMPBOX_SIGNIN_MAX", 600, 10, 3600),
             art_cache_max_bytes: env_u64("SWAMPBOX_ART_CACHE_MB", 150, 10, 2000) * 1024 * 1024,
-            art_fetch_concurrency: env_u64("SWAMPBOX_ART_CONCURRENCY", 4, 1, 16) as usize,
+            art_fetch_concurrency: env_u64("SWAMPBOX_ART_CONCURRENCY", 6, 1, 16) as usize,
             offline_cache_max_bytes: env_u64("SWAMPBOX_OFFLINE_CACHE_MB", 2048, 0, 102_400)
                 * 1024
                 * 1024,

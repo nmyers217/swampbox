@@ -539,17 +539,21 @@ impl ActiveTrack {
 
     /// Ensure `self.pending()` is non-empty, decoding and applying optional silence trimming
     /// until PCM is ready or EOF/cancellation is reached. Returns `Ok(true)` if PCM is available.
-    pub(crate) fn ensure_pcm(&mut self, trim_silence: bool) -> std::result::Result<bool, TrackErr> {
+    pub(crate) fn ensure_pcm(
+        &mut self,
+        trim_silence: bool,
+        allow_trailing_trim: bool,
+    ) -> std::result::Result<bool, TrackErr> {
         while self.pending_offset >= self.pending_pcm.len() {
             if self.decoder_eof || !self.decode_next_packet()? {
                 return Ok(false);
             }
-            self.apply_silence_trim(trim_silence);
+            self.apply_silence_trim(trim_silence, allow_trailing_trim);
         }
         Ok(true)
     }
 
-    fn apply_silence_trim(&mut self, trim_enabled: bool) {
+    fn apply_silence_trim(&mut self, trim_enabled: bool, allow_trailing_trim: bool) {
         if !trim_enabled {
             self.leading_trimmed = true;
             self.trailing_silent_frames = 0;
@@ -599,7 +603,8 @@ impl ActiveTrack {
             self.fade_in_offset = self.fade_in_offset.saturating_add(slice.len() / 2);
         }
 
-        if self.leading_trimmed
+        if allow_trailing_trim
+            && self.leading_trimmed
             && self.duration_secs > 10.0
             && self.pending_offset < self.pending_pcm.len()
         {
@@ -698,7 +703,7 @@ mod tests {
         let mut max_abs = 0.0f32;
         let mut total_samples = 0usize;
         for _ in 0..100 {
-            assert!(track.ensure_pcm(false).unwrap());
+            assert!(track.ensure_pcm(false, false).unwrap());
             let pcm = track.pending();
             for &s in pcm {
                 assert!(s.is_finite());
@@ -718,14 +723,14 @@ mod tests {
                 (actual - target).abs() < 0.5,
                 "seek({target}) landed at {actual}"
             );
-            assert!(track.ensure_pcm(false).unwrap());
+            assert!(track.ensure_pcm(false, false).unwrap());
             assert_ne!(track.pending().len(), 0);
         }
 
         // Drain from near-end to EOF cleanly.
         let _ = track.seek((track.duration_secs - 3.0).max(0.0)).unwrap();
         let mut tail_packets = 0usize;
-        while track.ensure_pcm(false).unwrap() {
+        while track.ensure_pcm(false, false).unwrap() {
             let n = track.pending().len();
             track.consume_pending(n);
             tail_packets += 1;
@@ -743,5 +748,223 @@ mod tests {
         let m4a = format!("{home}/.cache/ogremagi.swampbox/offline/tracks/duHs5gJfyW0.m4a");
         verify_real_file(&webm, 48_000);
         verify_real_file(&m4a, 48_000);
+    }
+
+    #[test]
+    fn stereo_resampler_44100_to_48000_preserves_sine_continuity() {
+        let in_rate = 44_100u32;
+        let out_rate = OUTPUT_SAMPLE_RATE;
+        let freq_l = 440.0_f64;
+        let freq_r = 880.0_f64;
+        let mut rs = StereoResampler::new(in_rate);
+
+        // Feed 1 second of stereo sine wave in AAC-sized 1024-frame chunks.
+        let total_in_frames = in_rate as usize;
+        let mut all_out = Vec::new();
+        let mut chunk_out = Vec::new();
+        let mut produced_in = 0usize;
+        while produced_in < total_in_frames {
+            let n = (total_in_frames - produced_in).min(1024);
+            let mut inp = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let t = (produced_in + i) as f64 / f64::from(in_rate);
+                inp.push((2.0 * std::f64::consts::PI * freq_l * t).sin() as f32);
+                inp.push((2.0 * std::f64::consts::PI * freq_r * t).sin() as f32);
+            }
+            rs.resample(&inp, &mut chunk_out);
+            all_out.extend_from_slice(&chunk_out);
+            produced_in += n;
+        }
+
+        let out_frames = all_out.len() / 2;
+        assert!(
+            out_frames.abs_diff(out_rate as usize) < 64,
+            "expected ~{out_rate} frames, got {out_frames}"
+        );
+        // Check RMS error against ideal sine after initial 10-frame warmup (skipping initial 3-frame history pad).
+        // The 3 zero frames at the start shift input by +3/44100s, and pos starts at 1.0 -> offset = -2/44100s.
+        let time_offset = -2.0 / f64::from(in_rate);
+        let mut err_sq_l = 0.0_f64;
+        let mut err_sq_r = 0.0_f64;
+        let mut count = 0usize;
+        for f in 100..(out_frames - 100) {
+            let t = f as f64 / f64::from(out_rate) + time_offset;
+            let exp_l = (2.0 * std::f64::consts::PI * freq_l * t).sin();
+            let exp_r = (2.0 * std::f64::consts::PI * freq_r * t).sin();
+            let dl = f64::from(all_out[f * 2]) - exp_l;
+            let dr = f64::from(all_out[f * 2 + 1]) - exp_r;
+            err_sq_l += dl * dl;
+            err_sq_r += dr * dr;
+            count += 1;
+        }
+        let rms_l = (err_sq_l / count as f64).sqrt();
+        let rms_r = (err_sq_r / count as f64).sqrt();
+        assert!(rms_l < 1e-3, "left sine RMS error too high: {rms_l}");
+        assert!(rms_r < 2e-3, "right sine RMS error too high: {rms_r}");
+    }
+
+    #[test]
+    fn stress_test_all_cached_offline_tracks_if_present() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let dir = Path::new(&home).join(".cache/ogremagi.swampbox/offline/tracks");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut files: Vec<_> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && matches!(
+                        p.extension().and_then(|e| e.to_str()),
+                        Some("webm" | "m4a" | "mp4")
+                    )
+            })
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            return;
+        }
+
+        // Load index.json durations if present to cross-check container durations.
+        let index_path = Path::new(&home).join(".cache/ogremagi.swampbox/offline/index.json");
+        let mut expected_durs: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        if let Ok(raw) = std::fs::read_to_string(&index_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(tracks) = val.get("tracks").and_then(|v| v.as_object())
+        {
+            for (vid, entry) in tracks {
+                if let Some(d) = entry.get("duration").and_then(serde_json::Value::as_f64)
+                    && d > 0.0
+                {
+                    expected_durs.insert(vid.clone(), d);
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = HttpClient::new();
+        let mut failures = Vec::new();
+        for path in &files {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let vid = path
+                .file_stem()
+                .map_or_default(|s| s.to_string_lossy().to_string());
+            let res = ActiveTrack::open(
+                &client,
+                rt.handle(),
+                format!("file://{}", path.display()),
+                String::new(),
+                CancelToken::new(),
+                0.0,
+            );
+            let mut track = match res {
+                Ok(t) => t,
+                Err(e) => {
+                    failures.push(format!("{name}: open failed: {e:?}"));
+                    continue;
+                }
+            };
+            if track.sample_rate != OUTPUT_SAMPLE_RATE {
+                failures.push(format!(
+                    "{name}: expected 48kHz output, got {}",
+                    track.sample_rate
+                ));
+                continue;
+            }
+            if track.duration_secs <= 1.0 || !track.duration_secs.is_finite() {
+                failures.push(format!("{name}: bad duration {}", track.duration_secs));
+                continue;
+            }
+            if let Some(&exp) = expected_durs.get(&vid)
+                && (track.duration_secs - exp).abs() > 3.0
+            {
+                failures.push(format!(
+                    "{name}: duration {:.2}s differs from index.json {:.2}s",
+                    track.duration_secs, exp
+                ));
+            }
+
+            // Decode 10 packets from start
+            let mut got_pcm = false;
+            for _ in 0..10 {
+                match track.ensure_pcm(false, false) {
+                    Ok(true) => {
+                        let pcm = track.pending();
+                        if pcm.iter().any(|s| !s.is_finite()) {
+                            failures.push(format!("{name}: non-finite PCM at start"));
+                            break;
+                        }
+                        got_pcm = true;
+                        let n = pcm.len();
+                        track.consume_pending(n);
+                    }
+                    Ok(false) => break,
+                    Err(e) => {
+                        failures.push(format!("{name}: decode error at start: {e:?}"));
+                        break;
+                    }
+                }
+            }
+            if !got_pcm {
+                failures.push(format!("{name}: produced no PCM at start"));
+                continue;
+            }
+
+            // Seek 50%, 90%, and 0%
+            for frac in [0.5, 0.9, 0.0] {
+                let target = track.duration_secs * frac;
+                match track.seek(target) {
+                    Ok(actual) => {
+                        if (actual - target).abs() > 2.0 {
+                            failures
+                                .push(format!("{name}: seek({target:.2}) landed at {actual:.2}"));
+                        }
+                        if !matches!(track.ensure_pcm(false, false), Ok(true)) {
+                            failures.push(format!("{name}: no PCM after seek({target:.2})"));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{name}: seek({target:.2}) failed: {e:?}")),
+                }
+            }
+
+            // Seek near end (duration - 2s) and drain to EOF
+            let tail_start = (track.duration_secs - 2.0).max(0.0);
+            if let Err(e) = track.seek(tail_start) {
+                failures.push(format!("{name}: tail seek failed: {e:?}"));
+                continue;
+            }
+            let mut pkts = 0usize;
+            loop {
+                match track.ensure_pcm(false, false) {
+                    Ok(true) => {
+                        let n = track.pending().len();
+                        track.consume_pending(n);
+                        pkts += 1;
+                        if pkts > 4000 {
+                            failures.push(format!("{name}: infinite loop draining tail"));
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(e) => {
+                        failures.push(format!("{name}: tail decode error: {e:?}"));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "stress test failed on {}/{} cached tracks:\n{}",
+            failures.len(),
+            files.len(),
+            failures.join("\n")
+        );
     }
 }

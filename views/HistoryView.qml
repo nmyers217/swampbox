@@ -31,6 +31,7 @@ Item {
   }
 
   onActiveChanged: if (active && !loaded) loadHistory()
+  Component.onCompleted: if (active && !loaded) loadHistory()
 
   Connections {
     target: root.svc

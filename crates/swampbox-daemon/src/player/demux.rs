@@ -1648,3 +1648,469 @@ fn parse_moof(buf: &[u8], moof_start: u64, track: &Mp4TrackMeta) -> Vec<Mp4Sampl
     }
     out
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::similar_names,
+    clippy::cast_possible_wrap,
+    clippy::unreadable_literal
+)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn ebml_vint_size(val: usize) -> Vec<u8> {
+        if val < 0x7F {
+            vec![0x80 | (val as u8)]
+        } else if val < 0x3FFF {
+            vec![0x40 | ((val >> 8) as u8), (val & 0xFF) as u8]
+        } else {
+            vec![
+                0x20 | ((val >> 16) as u8),
+                ((val >> 8) & 0xFF) as u8,
+                (val & 0xFF) as u8,
+            ]
+        }
+    }
+
+    fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if id > 0x00FF_FFFF {
+            out.extend_from_slice(&id.to_be_bytes());
+        } else if id > 0xFFFF {
+            out.extend_from_slice(&id.to_be_bytes()[1..]);
+        } else if id > 0xFF {
+            out.extend_from_slice(&id.to_be_bytes()[2..]);
+        } else {
+            out.push(id as u8);
+        }
+        out.extend_from_slice(&ebml_vint_size(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_uint(id: u32, val: u64) -> Vec<u8> {
+        let bytes = val.to_be_bytes();
+        let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        ebml_elem(id, &bytes[first_nz..])
+    }
+
+    fn build_synthetic_webm(with_cues: bool) -> Vec<u8> {
+        let ebml_hdr = ebml_elem(ID_EBML, &ebml_elem(0x4282, b"webm"));
+
+        // Info: TimecodeScale=1_000_000 (1ms), Duration=4000.0 (4s)
+        let mut info_body = Vec::new();
+        info_body.extend_from_slice(&ebml_uint(0x2AD7B1, 1_000_000));
+        info_body.extend_from_slice(&ebml_elem(0x4489, &4000.0_f64.to_be_bytes()));
+        let info = ebml_elem(ID_INFO, &info_body);
+
+        // Tracks: TrackNumber=1, TrackType=2 (audio), CodecID=A_OPUS, OpusHead(pre_skip=312)
+        let mut opus_head = Vec::from(&b"OpusHead"[..]);
+        opus_head.push(1); // version
+        opus_head.push(2); // channels
+        opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre_skip
+        opus_head.extend_from_slice(&48_000u32.to_le_bytes()); // input rate
+        opus_head.extend_from_slice(&[0, 0, 0]);
+        let audio = ebml_elem(0xE1, &ebml_elem(0xB5, &48_000.0_f64.to_be_bytes()));
+        let mut te_body = Vec::new();
+        te_body.extend_from_slice(&ebml_uint(0xD7, 1));
+        te_body.extend_from_slice(&ebml_uint(0x83, 2));
+        te_body.extend_from_slice(&ebml_elem(0x86, b"A_OPUS"));
+        te_body.extend_from_slice(&ebml_elem(0x63A2, &opus_head));
+        te_body.extend_from_slice(&audio);
+        let tracks = ebml_elem(ID_TRACKS, &ebml_elem(0xAE, &te_body));
+
+        // Cluster 1 (ts=0): unlaced + Xiph lacing (3 frames) + Fixed lacing (2 frames)
+        let sb_plain = {
+            let mut b = vec![0x81, 0x00, 0x00, 0x00]; // track=1, rel_ts=0, flags=no lacing
+            b.extend_from_slice(b"F0");
+            ebml_elem(0xA3, &b)
+        };
+        let sb_xiph = {
+            // flags = 0x02 (Xiph lacing), num_frames-1 = 2, sizes: 3, 2, (remainder=4)
+            let mut b = vec![0x81, 0x00, 0x14, 0x02, 2, 3, 2];
+            b.extend_from_slice(b"F1aF2F333");
+            ebml_elem(0xA3, &b)
+        };
+        let sb_fixed = {
+            // flags = 0x04 (Fixed lacing), num_frames-1 = 1, 2 frames of 3 bytes each
+            let mut b = vec![0x81, 0x00, 0x28, 0x04, 1];
+            b.extend_from_slice(b"F44F55");
+            ebml_elem(0xA3, &b)
+        };
+        let mut c1_body = Vec::new();
+        c1_body.extend_from_slice(&ebml_uint(0xE7, 0));
+        c1_body.extend_from_slice(&sb_plain);
+        c1_body.extend_from_slice(&sb_xiph);
+        c1_body.extend_from_slice(&sb_fixed);
+        let cluster1 = ebml_elem(ID_CLUSTER, &c1_body);
+
+        // Cluster 2 (ts=2000ms): EBML lacing (3 frames: sizes 4, 2 (delta=-2), 5 (remainder))
+        let sb_ebml = {
+            // EBML lacing: first size = 4 (VINT 0x84), second delta = -2 -> signed VINT: 63 + (-2) = 61 = 0xBD
+            let mut b = vec![0x81, 0x00, 0x00, 0x06, 2, 0x84, 0xBD];
+            b.extend_from_slice(b"F666F7F8888");
+            ebml_elem(0xA3, &b)
+        };
+        let mut c2_body = Vec::new();
+        c2_body.extend_from_slice(&ebml_uint(0xE7, 2000));
+        c2_body.extend_from_slice(&sb_ebml);
+        let cluster2 = ebml_elem(ID_CLUSTER, &c2_body);
+
+        let mut seg_body = Vec::new();
+        if with_cues {
+            // Compute SeekHead placeholder size with fixed 2-byte cue offset (pad via SeekPos).
+            let make_seek_head = |cues_off: u64| {
+                let mut sk = Vec::new();
+                sk.extend_from_slice(&ebml_elem(ID_SEEK_ID, &ID_CUES.to_be_bytes()));
+                sk.extend_from_slice(&ebml_elem(ID_SEEK_POS, &(cues_off as u16).to_be_bytes()));
+                ebml_elem(ID_SEEK_HEAD, &ebml_elem(ID_SEEK, &sk))
+            };
+            let sh_len = make_seek_head(0).len();
+            let c1_off = (sh_len + info.len() + tracks.len()) as u64;
+            let c2_off = c1_off + cluster1.len() as u64;
+            let cues_off = c2_off + cluster2.len() as u64;
+            let seek_head = make_seek_head(cues_off);
+            assert_eq!(seek_head.len(), sh_len);
+
+            let cue_point = |ts: u64, off: u64| {
+                let mut pos = Vec::new();
+                pos.extend_from_slice(&ebml_uint(0xF7, 1));
+                pos.extend_from_slice(&ebml_uint(0xF1, off));
+                let mut cp = Vec::new();
+                cp.extend_from_slice(&ebml_uint(0xB3, ts));
+                cp.extend_from_slice(&ebml_elem(0xB7, &pos));
+                ebml_elem(0xBB, &cp)
+            };
+            let mut cues_body = Vec::new();
+            cues_body.extend_from_slice(&cue_point(0, c1_off));
+            cues_body.extend_from_slice(&cue_point(2000, c2_off));
+            let cues = ebml_elem(ID_CUES, &cues_body);
+
+            seg_body.extend_from_slice(&seek_head);
+            seg_body.extend_from_slice(&info);
+            seg_body.extend_from_slice(&tracks);
+            seg_body.extend_from_slice(&cluster1);
+            seg_body.extend_from_slice(&cluster2);
+            seg_body.extend_from_slice(&cues);
+        } else {
+            seg_body.extend_from_slice(&info);
+            seg_body.extend_from_slice(&tracks);
+            seg_body.extend_from_slice(&cluster1);
+            seg_body.extend_from_slice(&cluster2);
+        }
+
+        let mut file = ebml_hdr;
+        file.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg_body));
+        file
+    }
+
+    #[test]
+    fn webm_synthetic_lacing_cues_and_no_cues_seek() {
+        let expected: Vec<&[u8]> = vec![
+            b"F0", b"F1a", b"F2", b"F333", b"F44", b"F55", b"F666", b"F7", b"F8888",
+        ];
+
+        for with_cues in [true, false] {
+            let data = build_synthetic_webm(with_cues);
+            let mut demux = Demuxer::open(Box::new(Cursor::new(data))).unwrap();
+            assert_eq!(demux.info().codec, AudioCodec::Opus { pre_skip: 312 });
+            assert_eq!(demux.info().sample_rate, 48_000);
+            assert!((demux.info().duration_secs - 4.0).abs() < 0.01);
+
+            let mut frames = Vec::new();
+            while let Some(pkt) = demux.next_packet().unwrap() {
+                frames.push(pkt.data);
+            }
+            assert_eq!(frames, expected, "with_cues={with_cues}");
+
+            let landed = demux.seek(2.0).unwrap();
+            assert!(
+                (landed - 2.0).abs() < 0.05,
+                "with_cues={with_cues}, landed={landed}"
+            );
+            let mut after = Vec::new();
+            while let Some(pkt) = demux.next_packet().unwrap() {
+                after.push(pkt.data);
+            }
+            assert_eq!(
+                after,
+                vec![b"F666".to_vec(), b"F7".to_vec(), b"F8888".to_vec()],
+                "with_cues={with_cues}"
+            );
+        }
+    }
+
+    fn mp4_box(fourcc: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let sz = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(sz as usize);
+        out.extend_from_slice(&sz.to_be_bytes());
+        out.extend_from_slice(&fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn mp4_fullbox(fourcc: [u8; 4], ver: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + payload.len());
+        body.push(ver);
+        body.push(((flags >> 16) & 0xFF) as u8);
+        body.push(((flags >> 8) & 0xFF) as u8);
+        body.push((flags & 0xFF) as u8);
+        body.extend_from_slice(payload);
+        mp4_box(fourcc, &body)
+    }
+
+    #[test]
+    fn mp4_synthetic_non_fragmented_stbl_aac() {
+        let ftyp = mp4_box(*b"ftyp", b"M4A \x00\x00\x00\x00M4A isom");
+
+        // mvhd: timescale=44100, duration=4096 (4 samples * 1024)
+        let mut mvhd_body = vec![0u8; 16];
+        mvhd_body[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+        mvhd_body[12..16].copy_from_slice(&4096u32.to_be_bytes());
+        let mvhd = mp4_fullbox(*b"mvhd", 0, 0, &mvhd_body);
+
+        // tkhd: track_id=1
+        let mut tkhd_body = vec![0u8; 16];
+        tkhd_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let tkhd = mp4_fullbox(*b"tkhd", 0, 1, &tkhd_body);
+
+        // mdhd: timescale=44100, duration=4096
+        let mut mdhd_body = vec![0u8; 16];
+        mdhd_body[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+        mdhd_body[12..16].copy_from_slice(&4096u32.to_be_bytes());
+        let mdhd = mp4_fullbox(*b"mdhd", 0, 0, &mdhd_body);
+
+        // hdlr: soun
+        let mut hdlr_body = vec![0u8; 12];
+        hdlr_body[4..8].copy_from_slice(b"soun");
+        let hdlr = mp4_fullbox(*b"hdlr", 0, 0, &hdlr_body);
+
+        // esds with DecoderSpecificInfo tag 0x05 containing 2-byte AAC-LC 44.1kHz stereo ASC [0x12, 0x10]
+        let esds_payload: &[u8] = &[
+            0x03, 0x16, 0x00, 0x01, 0x00, // ES_Descriptor (len 22: 3 + 2 + 17)
+            0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, // DecoderConfigDescriptor (13 fixed bytes + 4-byte DSI = 17)
+            0x05, 0x02, 0x12, 0x10, // DecoderSpecificInfo
+        ];
+        let esds = mp4_fullbox(*b"esds", 0, 0, esds_payload);
+        let mut mp4a_body = vec![0u8; 28];
+        mp4a_body[16..18].copy_from_slice(&2u16.to_be_bytes()); // channels
+        mp4a_body[24..26].copy_from_slice(&44_100u16.to_be_bytes()); // sample rate (16.16)
+        mp4a_body.extend_from_slice(&esds);
+        let mp4a = mp4_box(*b"mp4a", &mp4a_body);
+        let mut stsd_body = Vec::new();
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&mp4a);
+        let stsd = mp4_fullbox(*b"stsd", 0, 0, &stsd_body);
+
+        // stts: 4 samples of 1024 ticks each
+        let mut stts_body = Vec::new();
+        stts_body.extend_from_slice(&1u32.to_be_bytes());
+        stts_body.extend_from_slice(&4u32.to_be_bytes());
+        stts_body.extend_from_slice(&1024u32.to_be_bytes());
+        let stts = mp4_fullbox(*b"stts", 0, 0, &stts_body);
+
+        // stsc: 1 entry (first_chunk=1, samples_per_chunk=4, sdi=1)
+        let mut stsc_body = Vec::new();
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&4u32.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        let stsc = mp4_fullbox(*b"stsc", 0, 0, &stsc_body);
+
+        // stsz: sizes [3, 4, 2, 5]
+        let mut stsz_body = Vec::new();
+        stsz_body.extend_from_slice(&0u32.to_be_bytes());
+        stsz_body.extend_from_slice(&4u32.to_be_bytes());
+        for sz in [3u32, 4, 2, 5] {
+            stsz_body.extend_from_slice(&sz.to_be_bytes());
+        }
+        let stsz = mp4_fullbox(*b"stsz", 0, 0, &stsz_body);
+
+        let build_moov = |mdat_data_off: u32| {
+            let mut stco_body = Vec::new();
+            stco_body.extend_from_slice(&1u32.to_be_bytes());
+            stco_body.extend_from_slice(&mdat_data_off.to_be_bytes());
+            let stco = mp4_fullbox(*b"stco", 0, 0, &stco_body);
+            let mut stbl_body = Vec::new();
+            for b in [&stsd, &stts, &stsc, &stsz, &stco] {
+                stbl_body.extend_from_slice(b);
+            }
+            let minf = mp4_box(*b"minf", &mp4_box(*b"stbl", &stbl_body));
+            let mut mdia_body = Vec::new();
+            mdia_body.extend_from_slice(&mdhd);
+            mdia_body.extend_from_slice(&hdlr);
+            mdia_body.extend_from_slice(&minf);
+            let mut trak_body = Vec::new();
+            trak_body.extend_from_slice(&tkhd);
+            trak_body.extend_from_slice(&mp4_box(*b"mdia", &mdia_body));
+            let mut moov_body = Vec::new();
+            moov_body.extend_from_slice(&mvhd);
+            moov_body.extend_from_slice(&mp4_box(*b"trak", &trak_body));
+            mp4_box(*b"moov", &moov_body)
+        };
+
+        let moov_len = build_moov(0).len();
+        let mdat_data_off = (ftyp.len() + moov_len + 8) as u32;
+        let moov = build_moov(mdat_data_off);
+        let mdat = mp4_box(*b"mdat", b"AAABBBBCCDDDDD");
+
+        let mut file = ftyp;
+        file.extend_from_slice(&moov);
+        file.extend_from_slice(&mdat);
+
+        let mut demux = Demuxer::open(Box::new(Cursor::new(file))).unwrap();
+        assert_eq!(
+            demux.info().codec,
+            AudioCodec::Aac {
+                audio_specific_config: vec![0x12, 0x10]
+            }
+        );
+        assert_eq!(demux.info().sample_rate, 44_100);
+
+        let mut got = Vec::new();
+        while let Some(p) = demux.next_packet().unwrap() {
+            got.push(p.data);
+        }
+        assert_eq!(
+            got,
+            vec![
+                b"AAA".to_vec(),
+                b"BBBB".to_vec(),
+                b"CC".to_vec(),
+                b"DDDDD".to_vec()
+            ]
+        );
+
+        let landed = demux.seek(2048.0 / 44_100.0).unwrap();
+        assert!((landed - 2048.0 / 44_100.0).abs() < 0.005);
+        assert_eq!(demux.next_packet().unwrap().unwrap().data, b"CC");
+    }
+
+    #[test]
+    fn mp4_synthetic_fragmented_dash_sidx_opus_dops() {
+        let ftyp = mp4_box(*b"ftyp", b"dash\x00\x00\x00\x00iso6mp41");
+
+        // mvhd: timescale=48000, duration=96000 (2s)
+        let mut mvhd_body = vec![0u8; 16];
+        mvhd_body[8..12].copy_from_slice(&48_000u32.to_be_bytes());
+        mvhd_body[12..16].copy_from_slice(&96_000u32.to_be_bytes());
+        let mvhd = mp4_fullbox(*b"mvhd", 0, 0, &mvhd_body);
+
+        let mut tkhd_body = vec![0u8; 16];
+        tkhd_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let tkhd = mp4_fullbox(*b"tkhd", 0, 1, &tkhd_body);
+
+        let mut mdhd_body = vec![0u8; 16];
+        mdhd_body[8..12].copy_from_slice(&48_000u32.to_be_bytes());
+        mdhd_body[12..16].copy_from_slice(&96_000u32.to_be_bytes());
+        let mdhd = mp4_fullbox(*b"mdhd", 0, 0, &mdhd_body);
+
+        let mut hdlr_body = vec![0u8; 12];
+        hdlr_body[4..8].copy_from_slice(b"soun");
+        let hdlr = mp4_fullbox(*b"hdlr", 0, 0, &hdlr_body);
+
+        // Opus sample entry with dOps box (version=0, ch=2, pre_skip=384)
+        let mut dops_body = vec![0u8; 11];
+        dops_body[0] = 0;
+        dops_body[1] = 2;
+        dops_body[2..4].copy_from_slice(&384u16.to_be_bytes());
+        dops_body[4..8].copy_from_slice(&48_000u32.to_be_bytes());
+        let dops = mp4_box(*b"dOps", &dops_body);
+        let mut opus_body = vec![0u8; 28];
+        opus_body[16..18].copy_from_slice(&2u16.to_be_bytes());
+        opus_body[24..26].copy_from_slice(&48_000u16.to_be_bytes());
+        opus_body.extend_from_slice(&dops);
+        let opus_entry = mp4_box(*b"Opus", &opus_body);
+        let mut stsd_body = Vec::new();
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&opus_entry);
+        let stsd = mp4_fullbox(*b"stsd", 0, 0, &stsd_body);
+
+        let stbl = mp4_box(*b"stbl", &stsd);
+        let minf = mp4_box(*b"minf", &stbl);
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mdhd);
+        mdia_body.extend_from_slice(&hdlr);
+        mdia_body.extend_from_slice(&minf);
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd);
+        trak_body.extend_from_slice(&mp4_box(*b"mdia", &mdia_body));
+
+        let mut trex_body = Vec::new();
+        trex_body.extend_from_slice(&1u32.to_be_bytes()); // track_id
+        trex_body.extend_from_slice(&1u32.to_be_bytes()); // default_sdi
+        trex_body.extend_from_slice(&48_000u32.to_be_bytes()); // default_dur = 1s
+        trex_body.extend_from_slice(&0u32.to_be_bytes());
+        trex_body.extend_from_slice(&0u32.to_be_bytes());
+        let mvex = mp4_box(*b"mvex", &mp4_fullbox(*b"trex", 0, 0, &trex_body));
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&mvhd);
+        moov_body.extend_from_slice(&mp4_box(*b"trak", &trak_body));
+        moov_body.extend_from_slice(&mvex);
+        let moov = mp4_box(*b"moov", &moov_body);
+
+        let make_frag = |base_dts: u32, payload: &[u8]| {
+            let tfhd = mp4_fullbox(*b"tfhd", 0, 0x020000, &1u32.to_be_bytes()); // default-base-is-moof
+            let tfdt = mp4_fullbox(*b"tfdt", 0, 0, &base_dts.to_be_bytes());
+            let build_moof = |data_off: i32| {
+                let mut trun_body = Vec::new();
+                trun_body.extend_from_slice(&1u32.to_be_bytes()); // sample count = 1
+                trun_body.extend_from_slice(&data_off.to_be_bytes());
+                trun_body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                let trun = mp4_fullbox(*b"trun", 0, 0x000201, &trun_body); // data_offset + sample_size
+                let mut traf_body = Vec::new();
+                traf_body.extend_from_slice(&tfhd);
+                traf_body.extend_from_slice(&tfdt);
+                traf_body.extend_from_slice(&trun);
+                mp4_box(*b"moof", &mp4_box(*b"traf", &traf_body))
+            };
+            let moof_len = build_moof(0).len();
+            let moof = build_moof((moof_len + 8) as i32);
+            let mdat = mp4_box(*b"mdat", payload);
+            let mut out = moof;
+            out.extend_from_slice(&mdat);
+            out
+        };
+
+        let frag1 = make_frag(0, b"FRAG1");
+        let frag2 = make_frag(48_000, b"FRAG22");
+
+        // sidx referencing frag1 and frag2
+        let mut sidx_body = Vec::new();
+        sidx_body.extend_from_slice(&1u32.to_be_bytes()); // ref_id
+        sidx_body.extend_from_slice(&48_000u32.to_be_bytes()); // timescale
+        sidx_body.extend_from_slice(&0u32.to_be_bytes()); // earliest_pts
+        sidx_body.extend_from_slice(&0u32.to_be_bytes()); // first_offset
+        sidx_body.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        sidx_body.extend_from_slice(&2u16.to_be_bytes()); // reference_count
+        for (sz, dur) in [
+            (frag1.len() as u32, 48_000u32),
+            (frag2.len() as u32, 48_000u32),
+        ] {
+            sidx_body.extend_from_slice(&sz.to_be_bytes());
+            sidx_body.extend_from_slice(&dur.to_be_bytes());
+            sidx_body.extend_from_slice(&0u32.to_be_bytes());
+        }
+        let sidx = mp4_fullbox(*b"sidx", 0, 0, &sidx_body);
+
+        let mut file = ftyp;
+        file.extend_from_slice(&moov);
+        file.extend_from_slice(&sidx);
+        file.extend_from_slice(&frag1);
+        file.extend_from_slice(&frag2);
+
+        let mut demux = Demuxer::open(Box::new(Cursor::new(file))).unwrap();
+        assert_eq!(demux.info().codec, AudioCodec::Opus { pre_skip: 384 });
+        assert_eq!(demux.info().sample_rate, 48_000);
+        assert_eq!(demux.next_packet().unwrap().unwrap().data, b"FRAG1");
+        assert_eq!(demux.next_packet().unwrap().unwrap().data, b"FRAG22");
+        assert!(demux.next_packet().unwrap().is_none());
+
+        let landed = demux.seek(1.0).unwrap();
+        assert!((landed - 1.0).abs() < 0.01);
+        assert_eq!(demux.next_packet().unwrap().unwrap().data, b"FRAG22");
+    }
+}

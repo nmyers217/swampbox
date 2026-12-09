@@ -37,6 +37,9 @@ Item {
   onActiveChanged: {
     if (active && svc && svc.engineReady) svc.refreshQueue()
   }
+  Component.onCompleted: {
+    if (active && svc && svc.engineReady) svc.refreshQueue()
+  }
 
   Connections {
     target: root.svc

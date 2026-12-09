@@ -67,6 +67,9 @@ Item {
   onActiveChanged: {
     if (active && !homeLoaded && !query) loadHome()
   }
+  Component.onCompleted: {
+    if (active && !homeLoaded && !query) loadHome()
+  }
 
   Connections {
     target: root.svc

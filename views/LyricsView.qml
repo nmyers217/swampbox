@@ -86,6 +86,7 @@ Item {
   }
 
   onActiveChanged: if (active) fetchForCurrent()
+  Component.onCompleted: if (active) fetchForCurrent()
 
   onActiveLineChanged: {
     if (activeLine >= 0 && timedList.visible && cursor < 0) {

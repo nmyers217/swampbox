@@ -121,8 +121,8 @@ fn run(cmd: &str, rest: &[String], paths: Paths) -> Result<(), String> {
     match cmd {
         "daemon" => {
             let rt = tokio::runtime::Builder::new_current_thread()
-                .max_blocking_threads(2)
-                .thread_keep_alive(std::time::Duration::from_secs(5))
+                .max_blocking_threads(16)
+                .thread_keep_alive(std::time::Duration::from_secs(15))
                 .enable_all()
                 .build()
                 .map_err(|e| format!("failed to start runtime: {e}"))?;

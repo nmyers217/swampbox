@@ -81,6 +81,9 @@ Item {
   onActiveChanged: {
     if (active && !currentData) loadSection(section, false)
   }
+  Component.onCompleted: {
+    if (active && !currentData) loadSection(section, false)
+  }
 
   Connections {
     target: root.svc

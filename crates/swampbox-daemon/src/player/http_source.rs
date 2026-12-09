@@ -319,4 +319,157 @@ mod tests {
         let err = src.read(&mut byte).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
     }
+
+    #[test]
+    fn loopback_range_source_streams_multichunk_seeks_and_handles_errors() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // Run the daemon's current_thread Tokio runtime on a background thread, matching production
+        // where `HttpRangeSource` runs on the audio thread and calls `rt_handle.block_on(...)`.
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Deterministic 600 KB payload (> 2 chunks of 256 KB).
+        let payload: Arc<Vec<u8>> = Arc::new((0..600_000u32).map(|i| (i % 251) as u8).collect());
+        let srv_payload = Arc::clone(&payload);
+
+        let rt_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let handle = rt.handle().clone();
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server_task = tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = listener.accept().await {
+                        let data = Arc::clone(&srv_payload);
+                        tokio::spawn(async move {
+                            let mut reader = BufReader::new(&mut sock);
+                            loop {
+                                let mut req_line = String::new();
+                                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let path = req_line
+                                    .split_whitespace()
+                                    .nth(1)
+                                    .unwrap_or("/")
+                                    .to_string();
+                                let mut range_hdr: Option<String> = None;
+                                loop {
+                                    let mut h = String::new();
+                                    let n = reader.read_line(&mut h).await.unwrap_or(0);
+                                    if n == 0 || h == "\r\n" || h == "\n" {
+                                        break;
+                                    }
+                                    if let Some((k, v)) = h.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("range")
+                                    {
+                                        range_hdr = Some(v.trim().to_string());
+                                    }
+                                }
+                                if path == "/expired" {
+                                    let _ = reader
+                                        .get_mut()
+                                        .write_all(
+                                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                                if path == "/gone" {
+                                    let _ = reader
+                                        .get_mut()
+                                        .write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n")
+                                        .await;
+                                    continue;
+                                }
+                                let total = data.len();
+                                let (start, end) = range_hdr
+                                    .as_deref()
+                                    .and_then(|r| r.strip_prefix("bytes="))
+                                    .and_then(|r| r.split_once('-'))
+                                    .map_or((0, total - 1), |(a, b)| {
+                                        let s: usize = a.parse().unwrap_or(0);
+                                        let e: usize = b.parse().unwrap_or(total - 1).min(total - 1);
+                                        (s, e)
+                                    });
+                                if start >= total {
+                                    let resp = format!(
+                                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n"
+                                    );
+                                    let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                                    continue;
+                                }
+                                let slice = &data[start..=end];
+                                let resp = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\n\r\n",
+                                    slice.len()
+                                );
+                                if reader.get_mut().write_all(resp.as_bytes()).await.is_err()
+                                    || reader.get_mut().write_all(slice).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                let _ = addr_tx.send((addr, handle));
+                let _ = stop_rx.await;
+                server_task.abort();
+            });
+        });
+        let (addr, rt_handle) = addr_rx.recv().unwrap();
+
+        let client = HttpClient::new();
+        let mut src = HttpRangeSource::open(
+            client.clone(),
+            rt_handle.clone(),
+            format!("http://{addr}/track"),
+            "SwampboxTest/1".into(),
+            CancelToken::new(),
+        )
+        .unwrap();
+
+        // Read entire 600 KB across multiple 256 KB HTTP range chunks.
+        let mut got = Vec::new();
+        src.read_to_end(&mut got).unwrap();
+        assert_eq!(got, *payload);
+
+        // Seek backwards into chunk 1, then near end via SeekFrom::End.
+        assert_eq!(src.seek(SeekFrom::Start(300_000)).unwrap(), 300_000);
+        let mut mid = [0u8; 64];
+        src.read_exact(&mut mid).unwrap();
+        assert_eq!(&mid, &payload[300_000..300_064]);
+
+        assert_eq!(src.seek(SeekFrom::End(-32)).unwrap(), 600_000 - 32);
+        let mut tail = [0u8; 32];
+        src.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, &payload[600_000 - 32..]);
+
+        // Past-EOF read returns 0 cleanly.
+        let mut extra = [0u8; 8];
+        assert_eq!(src.read(&mut extra).unwrap(), 0);
+
+        // 403 and 410 map to TrackErr::Expired (auto-heal trigger).
+        for ep in ["/expired", "/gone"] {
+            let err = HttpRangeSource::open(
+                client.clone(),
+                rt_handle.clone(),
+                format!("http://{addr}{ep}"),
+                "SwampboxTest/1".into(),
+                CancelToken::new(),
+            )
+            .err()
+            .expect("expected error");
+            assert!(matches!(err, TrackErr::Expired(_)), "got {err:?}");
+        }
+
+        let _ = stop_tx.send(());
+        let _ = rt_thread.join();
+    }
 }

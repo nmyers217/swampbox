@@ -474,7 +474,7 @@ impl PlayerState {
             while pw.shared.ring.available_read() < target_samples
                 && !self.cur_cancel.is_cancelled()
             {
-                match track.ensure_pcm(self.trim_silence) {
+                match track.ensure_pcm(self.trim_silence, self.crossfade_secs == 0) {
                     Ok(true) => {
                         if push_pending_pcm(&mut track, pw) == 0 {
                             break;
@@ -758,9 +758,10 @@ impl PlayerState {
         let mut decoded_any = false;
         let mut decode_err: Option<(TrackErr, f64)> = None;
 
+        let allow_trailing = self.crossfade_secs == 0;
         if let (Some(track), Some(pw)) = (&mut self.active, &self.pw_out) {
             while pw.shared.ring.available_write() >= 4096 {
-                match track.ensure_pcm(self.trim_silence) {
+                match track.ensure_pcm(self.trim_silence, allow_trailing) {
                     Ok(true) => {}
                     Ok(false) => {
                         self.active_crossfade = None;
@@ -779,7 +780,7 @@ impl PlayerState {
                 }
 
                 if let Some(xf) = self.active_crossfade.as_mut() {
-                    if xf.outgoing.ensure_pcm(self.trim_silence).is_err() {
+                    if xf.outgoing.ensure_pcm(self.trim_silence, false).is_err() {
                         xf.outgoing.decoder_eof = true;
                     }
                     let ring_frames = pw.shared.ring.available_write() / 2;
