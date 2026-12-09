@@ -148,6 +148,8 @@ Item {
 
         TextInput {
           id: searchInput
+          readonly property bool isHintTarget: true
+          function hintActivate() { root.focusSearch() }
           activeFocusOnTab: true
           anchors.verticalCenter: parent.verticalCenter
           width: Math.max(80, parent.width - 56)

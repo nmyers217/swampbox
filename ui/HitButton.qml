@@ -25,6 +25,8 @@ Item {
   readonly property bool pressed: area.pressed
 
   activeFocusOnTab: visible && enabled
+  property bool isHintTarget: true
+  function hintActivate() { clicked() }
   Accessible.role: Accessible.Button
   Accessible.name: label || tooltip || glyph
   Accessible.checked: active

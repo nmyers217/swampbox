@@ -50,12 +50,13 @@ UI.GlassPopup {
   cardHeight: Math.max(Math.round(mainCol.implicitHeight + 28), commandPalette.opened ? 396 : 0)
   dismissOnEscape: false
   focusTarget: miniKeyRoot
-  modalFocusRoot: commandPalette
+  modalFocusRoot: commandPalette.opened ? commandPalette : (hintOverlay.active ? hintOverlay : null)
 
   onOpenChanged: {
     if (!open) {
       activeDrawer = ""
       commandPalette.closePalette()
+      hintOverlay.closeHints()
       paletteToast.hide()
     } else {
       Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
@@ -140,6 +141,8 @@ UI.GlassPopup {
       if (k === Qt.Key_Escape) {
         if (commandPalette.opened) {
           commandPalette.closePalette()
+        } else if (hintOverlay.active) {
+          hintOverlay.closeHints()
         } else if (root.activeDrawer !== "") {
           root.activeDrawer = ""
           miniKeyRoot.forceActiveFocus()
@@ -151,6 +154,7 @@ UI.GlassPopup {
       }
 
       if ((ctrl && k === Qt.Key_K) || k === Qt.Key_Colon) {
+        if (hintOverlay.active) hintOverlay.closeHints()
         if (commandPalette.opened) commandPalette.closePalette()
         else commandPalette.openPalette()
         event.accepted = true
@@ -158,6 +162,15 @@ UI.GlassPopup {
       }
 
       if (commandPalette.opened) return
+
+      if ((ctrl && k === Qt.Key_J) || (!ctrl && k === Qt.Key_F)) {
+        if (hintOverlay.active) hintOverlay.closeHints()
+        else hintOverlay.openHints()
+        event.accepted = true
+        return
+      }
+
+      if (hintOverlay.active) return
 
       if (k === Qt.Key_Slash || (ctrl && k === Qt.Key_F)) {
         root.openLibraryRequested("search")
@@ -452,6 +465,14 @@ UI.GlassPopup {
       onOpenDetailRequested: function(browseId) { root.openLibraryTargetRequested("library", "", browseId) }
       onToggleDrawerRequested: function(drawer) { root.toggleDrawer(drawer) }
       onFeedback: function(msg) { paletteToast.show(msg) }
+      onClosed: miniKeyRoot.forceActiveFocus()
+    }
+
+    UI.HintOverlay {
+      id: hintOverlay
+      anchors.fill: parent
+      targetRoot: miniKeyRoot
+      shortcutSummary: SwampTheme.Strings.t("hints.bar.mini")
       onClosed: miniKeyRoot.forceActiveFocus()
     }
 

@@ -8,6 +8,7 @@ Rectangle {
 
   property string message: ""
   property bool shown: false
+  readonly property bool skipHints: true
 
   function show(text) {
     if (!text) return

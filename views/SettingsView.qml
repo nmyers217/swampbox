@@ -61,6 +61,8 @@ Item {
         id: toggleRow
         required property var modelData
         readonly property bool val: root.settingBool(modelData.key, modelData.def)
+        readonly property bool isHintTarget: true
+        function hintActivate() { if (root.svc) root.svc.saveSetting(modelData.key, !val) }
         activeFocusOnTab: visible
         width: parent.width
         height: 32
@@ -150,6 +152,8 @@ Item {
           id: navItem
           required property var modelData
           readonly property bool selected: root.section === modelData.key
+          readonly property bool isHintTarget: true
+          function hintActivate() { root.section = modelData.key; settingsFlick.contentY = 0 }
           activeFocusOnTab: visible
           width: parent.width
           height: 36

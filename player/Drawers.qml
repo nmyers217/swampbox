@@ -304,6 +304,8 @@ Item {
           delegate: Rectangle {
             id: sinkItem
             required property var modelData
+            readonly property bool isHintTarget: root.activeDrawer === "output"
+            function hintActivate() { if (root.svc) root.svc.moveAudioToSink(modelData.name) }
             readonly property bool isChosen: !!root.svc && (
               root.svc.selectedSink !== ""
                 ? root.svc.selectedSink === modelData.name
@@ -390,6 +392,12 @@ Item {
           delegate: Rectangle {
             id: qItem
             required property var modelData
+            readonly property bool isHintTarget: root.activeDrawer === "queue"
+            function hintActivate() {
+              if (root.svc && typeof modelData.queueIndex === "number") {
+                root.svc.queueJump(modelData.queueIndex, false)
+              }
+            }
             activeFocusOnTab: root.activeDrawer === "queue"
             width: parent.width
             height: 40

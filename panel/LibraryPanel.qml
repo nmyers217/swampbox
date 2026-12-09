@@ -28,7 +28,7 @@ UI.GlassPopup {
   cardHeight: 560
   dismissOnEscape: false
   focusTarget: keyRoot
-  modalFocusRoot: commandPalette.opened ? commandPalette : saveDialog
+  modalFocusRoot: commandPalette.opened ? commandPalette : (hintOverlay.active ? hintOverlay : saveDialog)
 
   onOpenChanged: {
     if (open) {
@@ -50,6 +50,7 @@ UI.GlassPopup {
       if (svc) svc.positionObservers += 1
     } else {
       commandPalette.closePalette()
+      hintOverlay.closeHints()
       paletteToast.hide()
       if (svc) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
     }
@@ -130,6 +131,7 @@ UI.GlassPopup {
 
       if (k === Qt.Key_Escape) {
         if (commandPalette.opened) { commandPalette.closePalette() }
+        else if (hintOverlay.active) { hintOverlay.closeHints() }
         else if (saveDialog.visible) { saveDialog.track = null; keyRoot.forceActiveFocus() }
         else if (root.showingDetail) { root.popDetail() }
         else { root.close() }
@@ -139,12 +141,21 @@ UI.GlassPopup {
       if (saveDialog.visible) return
 
       if ((ctrl && k === Qt.Key_K) || k === Qt.Key_Colon) {
+        if (hintOverlay.active) hintOverlay.closeHints()
         if (commandPalette.opened) commandPalette.closePalette()
         else commandPalette.openPalette()
         event.accepted = true
         return
       }
       if (commandPalette.opened) return
+
+      if ((ctrl && k === Qt.Key_J) || (!ctrl && k === Qt.Key_F)) {
+        if (hintOverlay.active) hintOverlay.closeHints()
+        else hintOverlay.openHints()
+        event.accepted = true
+        return
+      }
+      if (hintOverlay.active) return
 
       const tabKeys = [Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6]
       const tabNames = ["home", "library", "queue", "lyrics", "history", "settings"]
@@ -455,6 +466,18 @@ UI.GlassPopup {
       }
       onOpenMiniRequested: root.backToMiniRequested()
       onFeedback: function(msg) { paletteToast.show(msg) }
+      onClosed: keyRoot.forceActiveFocus()
+    }
+
+    UI.HintOverlay {
+      id: hintOverlay
+      anchors.fill: parent
+      targetRoot: keyRoot
+      shortcutSummary: root.showingDetail
+        ? SwampTheme.Strings.t("hints.bar.detail")
+        : (root.tab === "queue"
+          ? SwampTheme.Strings.t("hints.bar.queue")
+          : SwampTheme.Strings.t("hints.bar.library"))
       onClosed: keyRoot.forceActiveFocus()
     }
 

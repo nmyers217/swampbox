@@ -13,6 +13,7 @@ Rectangle {
   property var svc: null
   property string surface: "library"   // "mini" | "library"
   property string activeDrawer: ""
+  readonly property bool skipHints: true
   property bool opened: false
   property int selectedIndex: 0
   property real _lastMouseX: -1

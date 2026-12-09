@@ -191,7 +191,7 @@
   "settings.engine.globalKeys": "Global shortcuts (Super+Alt+M/P/N/B/L)",
   "settings.engine.keyboardNav": "Keyboard Navigation",
   "settings.engine.keyboardLine1": "Tab / Shift+Tab Move focus across all buttons, toggles, sliders, and drawers · Enter / Space Activate or toggle · Esc Close dialog, drawer, or popup",
-  "settings.engine.keyboardLine2": "Arrow keys Navigate lists, shelves, grids, lyrics, and adjust focused sliders (or seek/volume in Mini-Player) · Ctrl+K or : Command palette · / or Ctrl+F Search · 1–6 Switch tabs · Backspace Go back",
+  "settings.engine.keyboardLine2": "Arrow keys Navigate lists, shelves, grids, lyrics, and adjust focused sliders (or seek/volume in Mini-Player) · f or Ctrl+J Jump hints · Ctrl+K or : Command palette · / or Ctrl+F Search · 1–6 Switch tabs · Backspace Go back",
   "settings.engine.restart": "Restart engine",
   "settings.engine.start": "Start engine",
   "settings.engine.stop": "Stop engine",
@@ -249,5 +249,11 @@
   "palette.cmd.visualizerMode": "Visualizer: %1",
   "palette.cmd.artworkStyle": "Showcase: %1",
   "palette.cmd.playerSize": "Mini-Player Size: %1",
-  "palette.cmd.crossfade": "Crossfade: %1"
+  "palette.cmd.crossfade": "Crossfade: %1",
+
+  "hints.defaultBar": "Type hint keys to jump · Backspace Undo · Esc Cancel",
+  "hints.bar.mini": "Type hint to jump · Space Play · ←→ Seek · ↑↓ Vol · Ctrl+K Palette · Esc Cancel",
+  "hints.bar.library": "Type hint to jump · 1–6 Tabs · j/k Move · Ctrl+K Palette · / Search · Esc Cancel",
+  "hints.bar.queue": "Type hint to jump · Ctrl+↑↓ Reorder · Del Remove · Ctrl+K Palette · Esc Cancel",
+  "hints.bar.detail": "Type hint to jump · Backspace Back · j/k Move · Ctrl+K Palette · Esc Cancel"
 }

@@ -126,6 +126,8 @@ Item {
     property real artRadius: 10
     property color idleColor: "transparent"
     property bool focused: false
+    readonly property bool isHintTarget: true
+    function hintActivate() { root.activateItem({ item: modelData }) }
 
     Rectangle {
       anchors.fill: parent
@@ -293,6 +295,11 @@ Item {
       // ---- Track / Standard Item Row ----
       Rectangle {
         visible: rowDelegate.isItem
+        readonly property bool isHintTarget: rowDelegate.isItem
+        function hintActivate() {
+          root.cursor = rowDelegate.index
+          root.activateItem(rowDelegate.modelData)
+        }
         anchors.fill: parent
         anchors.topMargin: 1
         anchors.bottomMargin: 1
