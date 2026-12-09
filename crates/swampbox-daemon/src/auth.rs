@@ -550,7 +550,7 @@ pub fn build_cookie_header(cookies: &[SavedCookie], host: &str) -> String {
 pub fn compute_sapisidhash(sapisid: &str, origin: &str, ts_secs: u64) -> String {
     let mut hasher = Sha1::new();
     hasher.update(format!("{ts_secs} {sapisid} {origin}").as_bytes());
-    let digest = hex::encode(hasher.finalize());
+    let digest = swampbox_core::hex_encode(&hasher.finalize());
     format!("SAPISIDHASH {ts_secs}_{digest}")
 }
 

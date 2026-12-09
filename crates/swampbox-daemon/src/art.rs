@@ -313,7 +313,7 @@ pub fn validate_art_url(raw: &str) -> Result<Url> {
 fn cache_key(url: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(url.as_bytes());
-    hex::encode(hasher.finalize())
+    swampbox_core::hex_encode(&hasher.finalize())
 }
 
 fn sniff_content_type(bytes: &[u8]) -> &'static str {

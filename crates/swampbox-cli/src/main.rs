@@ -1,98 +1,244 @@
+use std::fmt;
 use std::process::{ExitCode, Stdio};
 
-use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use swampbox_core::PLUGIN_ID;
 use swampbox_core::config::{DaemonTuning, Paths};
+use swampbox_core::{PLUGIN_ID, VERSION};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tracing_subscriber::EnvFilter;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Metadata, Subscriber};
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "swampbox",
-    version,
-    about = "Swampbox YouTube Music daemon and CLI for Omarchy"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Sub,
-}
-
-#[derive(Debug, Subcommand)]
+#[derive(Debug)]
 enum Sub {
-    /// Run the native Rust YouTube Music audio daemon and Unix-socket RPC bridge.
     Daemon,
-    /// Toggle the Swampbox panel in omarchy-shell.
     Toggle,
-    /// Open the Swampbox panel in omarchy-shell.
     Open,
-    /// Close the Swampbox panel in omarchy-shell.
     Close,
-    /// Toggle play/pause.
     PlayPause,
-    /// Skip to next track.
     Next,
-    /// Go to previous track.
     Prev,
-    /// Toggle like on the current track.
     Like,
-    /// Get or adjust volume (e.g. `40`, `+5`, `-5`).
-    Volume {
-        /// Absolute percent (0-100) or relative delta (+N / -N).
-        level: String,
-    },
-    /// Print a concise one-line status summary.
+    Volume { level: String },
     Status,
-    /// Stop the engine and shut down the daemon.
     Quit,
-    /// Send any raw JSON-RPC op to the running daemon.
-    Call {
-        op: String,
-        #[arg(default_value = "{}")]
-        args: String,
-    },
-    /// Stream push events from the running daemon until Ctrl+C.
+    Call { op: String, args: String },
     Events,
-    /// Move the Swampbox PipeWire audio stream to a sink.
     AudioMove { sink: String },
-    /// Manage the offline audio cache (status, pin-liked, pin-current, play, clear).
-    Offline {
-        #[command(subcommand)]
-        action: OfflineSub,
-    },
-    /// Stop the daemon and remove all local data, caches, and runtime files.
+    Offline { action: OfflineSub },
     Uninstall,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug)]
 enum OfflineSub {
-    /// Show offline cache status and pinned collections.
     Status,
-    /// Pin the currently playing track for offline playback.
     PinCurrent,
-    /// Pin all Liked Songs for offline playback.
     PinLiked,
-    /// Play cached offline tracks without network access.
     Play {
-        /// Optional pinned collection ID (e.g. `liked` or playlist browse ID).
-        #[arg(long)]
         collection: Option<String>,
-        /// Shuffle the offline queue.
-        #[arg(long)]
         shuffle: bool,
     },
-    /// Remove all cached offline tracks and pins.
     Clear,
+}
+
+const USAGE: &str = "\
+Swampbox YouTube Music daemon and CLI for Omarchy
+
+Usage: swampbox <COMMAND>
+
+Commands:
+  daemon         Run the native Rust daemon and Unix-socket RPC bridge
+  toggle         Toggle the Swampbox panel in omarchy-shell
+  open           Open the Swampbox panel
+  close          Close the Swampbox panel
+  play-pause     Toggle play/pause
+  next           Skip to next track
+  prev           Go to previous track
+  like           Toggle like on the current track
+  volume <LVL>   Set or adjust volume (e.g. 40, +5, -5)
+  status         Print a concise one-line status summary
+  quit           Stop the engine and shut down the daemon
+  call <OP> [JSON]  Send any raw JSON-RPC op to the daemon
+  events         Stream push events until Ctrl+C
+  audio-move <SINK>  Move PipeWire stream to a sink
+  offline <CMD>  Manage offline cache (status|pin-current|pin-liked|play|clear)
+  uninstall      Stop daemon and remove all local data/caches
+  -V, --version  Print version
+  -h, --help     Print help";
+
+enum ParseOutcome {
+    Run(Sub),
+    PrintAndExit(String),
+}
+
+fn parse_args() -> Result<ParseOutcome, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(first) = args.first().map(String::as_str) else {
+        return Err(USAGE.to_string());
+    };
+    match first {
+        "-V" | "--version" => Ok(ParseOutcome::PrintAndExit(format!("swampbox {VERSION}"))),
+        "-h" | "--help" | "help" => Ok(ParseOutcome::PrintAndExit(USAGE.to_string())),
+        "daemon" => Ok(ParseOutcome::Run(Sub::Daemon)),
+        "toggle" => Ok(ParseOutcome::Run(Sub::Toggle)),
+        "open" => Ok(ParseOutcome::Run(Sub::Open)),
+        "close" => Ok(ParseOutcome::Run(Sub::Close)),
+        "play-pause" => Ok(ParseOutcome::Run(Sub::PlayPause)),
+        "next" => Ok(ParseOutcome::Run(Sub::Next)),
+        "prev" => Ok(ParseOutcome::Run(Sub::Prev)),
+        "like" => Ok(ParseOutcome::Run(Sub::Like)),
+        "status" => Ok(ParseOutcome::Run(Sub::Status)),
+        "quit" => Ok(ParseOutcome::Run(Sub::Quit)),
+        "events" => Ok(ParseOutcome::Run(Sub::Events)),
+        "uninstall" => Ok(ParseOutcome::Run(Sub::Uninstall)),
+        "volume" => {
+            let level = args
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "usage: swampbox volume <0-100|+N|-N>".to_string())?;
+            Ok(ParseOutcome::Run(Sub::Volume { level }))
+        }
+        "audio-move" => {
+            let sink = args
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "usage: swampbox audio-move <sink>".to_string())?;
+            Ok(ParseOutcome::Run(Sub::AudioMove { sink }))
+        }
+        "call" => {
+            let op = args
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "usage: swampbox call <op> [json]".to_string())?;
+            let json_args = args.get(2).cloned().unwrap_or_else(|| "{}".to_string());
+            Ok(ParseOutcome::Run(Sub::Call {
+                op,
+                args: json_args,
+            }))
+        }
+        "offline" => parse_offline_args(&args[1..]),
+        other => Err(format!("unknown command: {other}\n\n{USAGE}")),
+    }
+}
+
+fn parse_offline_args(args: &[String]) -> Result<ParseOutcome, String> {
+    let sub = args.first().map_or("status", String::as_str);
+    let action = match sub {
+        "status" => OfflineSub::Status,
+        "pin-current" => OfflineSub::PinCurrent,
+        "pin-liked" => OfflineSub::PinLiked,
+        "clear" => OfflineSub::Clear,
+        "play" => {
+            let mut collection = None;
+            let mut shuffle = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--shuffle" => shuffle = true,
+                    "--collection" => {
+                        i += 1;
+                        collection = Some(
+                            args.get(i)
+                                .cloned()
+                                .ok_or_else(|| "--collection requires a value".to_string())?,
+                        );
+                    }
+                    other => {
+                        if let Some(val) = other.strip_prefix("--collection=") {
+                            collection = Some(val.to_string());
+                        } else {
+                            return Err(format!("unknown offline play option: {other}"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            OfflineSub::Play {
+                collection,
+                shuffle,
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown offline subcommand: {other} (expected status|pin-current|pin-liked|play|clear)"
+            ));
+        }
+    };
+    Ok(ParseOutcome::Run(Sub::Offline { action }))
+}
+
+struct StderrLogger {
+    max_level: Level,
+}
+
+impl StderrLogger {
+    fn from_env() -> Self {
+        let raw = std::env::var("RUST_LOG").unwrap_or_default();
+        let lower = raw.to_ascii_lowercase();
+        let max_level = if lower.contains("trace") {
+            Level::TRACE
+        } else if lower.contains("debug") {
+            Level::DEBUG
+        } else if lower.contains("warn") {
+            Level::WARN
+        } else if lower.contains("error") {
+            Level::ERROR
+        } else {
+            Level::INFO
+        };
+        Self { max_level }
+    }
+}
+
+struct MsgVisitor(String);
+
+impl Visit for MsgVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        use fmt::Write;
+        if field.name() == "message" {
+            let _ = write!(self.0, "{value:?}");
+        } else {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            let _ = write!(self.0, "{}={value:?}", field.name());
+        }
+    }
+}
+
+impl Subscriber for StderrLogger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= self.max_level
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &Event<'_>) {
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut vis = MsgVisitor(String::new());
+        event.record(&mut vis);
+        eprintln!(
+            "{} {}: {}",
+            event.metadata().level(),
+            event.metadata().target(),
+            vis.0
+        );
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
 }
 
 #[cfg(target_env = "gnu")]
 #[allow(unsafe_code)]
 fn configure_allocator() {
     // Cap glibc per-thread malloc arenas and lower mmap/trim thresholds BEFORE
-    // Tokio spawns worker threads so transient QuickJS/HTTP allocations return
-    // directly to the OS instead of fragmenting 10+ 64 MB thread arenas.
+    // spawning threads so transient QuickJS/HTTP allocations return directly
+    // to the OS instead of fragmenting 64 MB thread arenas.
     const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
     const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
     const M_ARENA_MAX: std::ffi::c_int = -8;
@@ -110,14 +256,19 @@ fn main() -> ExitCode {
     #[cfg(target_env = "gnu")]
     configure_allocator();
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .compact()
-        .init();
+    let cmd = match parse_args() {
+        Ok(ParseOutcome::PrintAndExit(msg)) => {
+            println!("{msg}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(ParseOutcome::Run(c)) => c,
+        Err(msg) => {
+            eprintln!("swampbox: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    let cli = Cli::parse();
+    let _ = tracing::subscriber::set_global_default(StderrLogger::from_env());
     let paths = Paths::from_env();
 
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -131,7 +282,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match rt.block_on(run(cli.command, paths)) {
+    match rt.block_on(run(cmd, paths)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("swampbox: {msg}");
