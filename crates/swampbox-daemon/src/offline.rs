@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use log::{debug, info, warn};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,7 +15,6 @@ use swampbox_core::model::Track;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
 
 use crate::art::ArtCache;
 use crate::engine::BroadcastMsg;

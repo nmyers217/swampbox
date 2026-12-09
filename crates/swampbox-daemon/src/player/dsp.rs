@@ -26,21 +26,7 @@ impl Default for BiquadCoeffs {
 }
 
 impl BiquadCoeffs {
-    fn lowshelf(freq: f64, sample_rate: f64, gain_db: f64) -> Self {
-        let a = 10.0_f64.powf(gain_db / 40.0);
-        let w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * 2.0_f64.sqrt(); // S = 1.0
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-
-        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
-        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
-        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
-        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
-        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
-
+    fn from_raw(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
         Self {
             b0: (b0 / a0) as f32,
             b1: (b1 / a0) as f32,
@@ -50,28 +36,21 @@ impl BiquadCoeffs {
         }
     }
 
-    fn highshelf(freq: f64, sample_rate: f64, gain_db: f64) -> Self {
+    fn shelf(freq: f64, sample_rate: f64, gain_db: f64, high: bool) -> Self {
         let a = 10.0_f64.powf(gain_db / 40.0);
         let w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * 2.0_f64.sqrt(); // S = 1.0
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let s = if high { 1.0 } else { -1.0 };
+        let sc = s * w0.cos();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * (w0.sin() / 2.0 * 2.0_f64.sqrt());
 
-        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
-        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
-        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
-        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
-        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
-
-        Self {
-            b0: (b0 / a0) as f32,
-            b1: (b1 / a0) as f32,
-            b2: (b2 / a0) as f32,
-            a1: (a1 / a0) as f32,
-            a2: (a2 / a0) as f32,
-        }
+        Self::from_raw(
+            a * ((a + 1.0) + (a - 1.0) * sc + two_sqrt_a_alpha),
+            -2.0 * s * a * ((a - 1.0) + (a + 1.0) * sc),
+            a * ((a + 1.0) + (a - 1.0) * sc - two_sqrt_a_alpha),
+            (a + 1.0) - (a - 1.0) * sc + two_sqrt_a_alpha,
+            2.0 * s * ((a - 1.0) - (a + 1.0) * sc),
+            (a + 1.0) - (a - 1.0) * sc - two_sqrt_a_alpha,
+        )
     }
 
     fn peaking(freq: f64, sample_rate: f64, gain_db: f64, q: f64) -> Self {
@@ -80,20 +59,14 @@ impl BiquadCoeffs {
         let cos_w0 = w0.cos();
         let alpha = w0.sin() / (2.0 * q);
 
-        let b0 = 1.0 + alpha * a;
-        let b1 = -2.0 * cos_w0;
-        let b2 = 1.0 - alpha * a;
-        let a0 = 1.0 + alpha / a;
-        let a1 = -2.0 * cos_w0;
-        let a2 = 1.0 - alpha / a;
-
-        Self {
-            b0: (b0 / a0) as f32,
-            b1: (b1 / a0) as f32,
-            b2: (b2 / a0) as f32,
-            a1: (a1 / a0) as f32,
-            a2: (a2 / a0) as f32,
-        }
+        Self::from_raw(
+            1.0 + alpha * a,
+            -2.0 * cos_w0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w0,
+            1.0 - alpha / a,
+        )
     }
 }
 
@@ -175,8 +148,8 @@ impl DspParams {
                 let g = eq.bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0);
                 if g.abs() >= 0.05 && freq < sr * 0.48 {
                     bands[i] = match i {
-                        0 => BiquadCoeffs::lowshelf(freq, sr, g),
-                        9 => BiquadCoeffs::highshelf(freq, sr, g),
+                        0 => BiquadCoeffs::shelf(freq, sr, g, false),
+                        9 => BiquadCoeffs::shelf(freq, sr, g, true),
                         _ => BiquadCoeffs::peaking(freq, sr, g, 1.0),
                     };
                     band_active[i] = true;

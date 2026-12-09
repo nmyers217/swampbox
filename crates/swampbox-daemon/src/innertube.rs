@@ -1,9 +1,9 @@
 use std::time::Duration;
 
+use log::debug;
 use reqwest::header;
 use serde_json::{Map, Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
-use tracing::debug;
 
 use crate::auth::{AuthStore, CHROME_UA, YTM_ORIGIN};
 

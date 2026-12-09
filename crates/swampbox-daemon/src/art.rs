@@ -3,15 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use log::{debug, warn};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use swampbox_core::ART_ALLOWED_HOSTS;
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, Semaphore};
-use tracing::{debug, warn};
 use url::Url;
 
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
@@ -311,9 +310,7 @@ pub fn validate_art_url(raw: &str) -> Result<Url> {
 }
 
 fn cache_key(url: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(url.as_bytes());
-    swampbox_core::hex_encode(&hasher.finalize())
+    swampbox_core::sha1_hex(url.as_bytes())
 }
 
 fn sniff_content_type(bytes: &[u8]) -> &'static str {

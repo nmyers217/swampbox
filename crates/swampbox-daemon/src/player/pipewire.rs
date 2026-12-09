@@ -5,8 +5,8 @@ use std::ffi::{c_float, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use log::info;
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
-use tracing::info;
 
 use super::dsp::{DspParams, RtDsp};
 use super::ring::SpscRing;

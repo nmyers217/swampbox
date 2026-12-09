@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use log::{debug, warn};
 use reqwest::header;
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
 use url::Url;
 
 use crate::auth::{AuthStore, CHROME_UA, YTM_ORIGIN};

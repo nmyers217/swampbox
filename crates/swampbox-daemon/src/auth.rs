@@ -6,15 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use log::{debug, info, warn};
 use reqwest::header::{self, HeaderMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha1::{Digest, Sha1};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{RwLock, oneshot};
-use tracing::{debug, info, warn};
 
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
 const GOOGLE_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F";
@@ -548,9 +547,7 @@ pub fn build_cookie_header(cookies: &[SavedCookie], host: &str) -> String {
 }
 
 pub fn compute_sapisidhash(sapisid: &str, origin: &str, ts_secs: u64) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(format!("{ts_secs} {sapisid} {origin}").as_bytes());
-    let digest = swampbox_core::hex_encode(&hasher.finalize());
+    let digest = swampbox_core::sha1_hex(format!("{ts_secs} {sapisid} {origin}").as_bytes());
     format!("SAPISIDHASH {ts_secs}_{digest}")
 }
 

@@ -525,14 +525,11 @@ Item {
 
   function syncDaemonConfig() {
     if (!connected) return
-    const idleRaw = setting("idleStopMinutes", 10)
-    const idleParsed = Number(idleRaw)
     const xfadeParsed = Number(setting("crossfadeSecs", 0))
     const offlineMaxParsed = Number(setting("offlineMaxMb", 2048))
     rpc("start.set", {
       startPaused: String(setting("startPaused", false)) === "true",
       startVolume: String(setting("startVolume", "last")),
-      idleStopMinutes: isNaN(idleParsed) ? 10 : Math.max(0, Math.round(idleParsed)),
       normalizeLoudness: String(setting("normalizeLoudness", true)) !== "false",
       crossfadeSecs: isNaN(xfadeParsed) ? 0 : Math.max(0, Math.min(12, Math.round(xfadeParsed))),
       trimSilence: String(setting("trimSilence", false)) === "true",

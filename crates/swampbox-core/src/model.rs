@@ -210,8 +210,6 @@ pub struct StartConfig {
     pub start_volume: StartVolume,
     #[serde(default)]
     pub browser: String,
-    #[serde(default)]
-    pub idle_stop_minutes: Option<u64>,
     #[serde(default = "default_true")]
     pub normalize_loudness: bool,
     #[serde(default)]
@@ -228,7 +226,6 @@ impl Default for StartConfig {
             start_paused: false,
             start_volume: StartVolume::default(),
             browser: String::new(),
-            idle_stop_minutes: None,
             normalize_loudness: true,
             crossfade_secs: 0,
             trim_silence: false,

@@ -3,9 +3,9 @@
 use std::ffi::{CString, c_char, c_double, c_int, c_void};
 use std::os::fd::{AsRawFd, RawFd};
 
+use log::{debug, info, warn};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
 pub enum MprisCommand {

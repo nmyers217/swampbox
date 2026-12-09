@@ -1,14 +1,12 @@
-use std::fmt;
 use std::process::{ExitCode, Stdio};
 
+use log::{LevelFilter, Log, Metadata, Record};
 use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths};
 use swampbox_core::{PLUGIN_ID, VERSION};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Metadata, Subscriber};
 
 #[derive(Debug)]
 enum Sub {
@@ -168,69 +166,38 @@ fn parse_offline_args(args: &[String]) -> Result<ParseOutcome, String> {
     Ok(ParseOutcome::Run(Sub::Offline { action }))
 }
 
-struct StderrLogger {
-    max_level: Level,
-}
+struct StderrLogger;
 
-impl StderrLogger {
-    fn from_env() -> Self {
-        let raw = std::env::var("RUST_LOG").unwrap_or_default();
-        let lower = raw.to_ascii_lowercase();
-        let max_level = if lower.contains("trace") {
-            Level::TRACE
-        } else if lower.contains("debug") {
-            Level::DEBUG
-        } else if lower.contains("warn") {
-            Level::WARN
-        } else if lower.contains("error") {
-            Level::ERROR
-        } else {
-            Level::INFO
-        };
-        Self { max_level }
-    }
-}
-
-struct MsgVisitor(String);
-
-impl Visit for MsgVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        use fmt::Write;
-        if field.name() == "message" {
-            let _ = write!(self.0, "{value:?}");
-        } else {
-            if !self.0.is_empty() {
-                self.0.push(' ');
-            }
-            let _ = write!(self.0, "{}={value:?}", field.name());
-        }
-    }
-}
-
-impl Subscriber for StderrLogger {
+impl Log for StderrLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        *metadata.level() <= self.max_level
+        metadata.level() <= log::max_level()
     }
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-    fn event(&self, event: &Event<'_>) {
-        if !self.enabled(event.metadata()) {
-            return;
+    fn log(&self, record: &Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("{} {}: {}", record.level(), record.target(), record.args());
         }
-        let mut vis = MsgVisitor(String::new());
-        event.record(&mut vis);
-        eprintln!(
-            "{} {}: {}",
-            event.metadata().level(),
-            event.metadata().target(),
-            vis.0
-        );
     }
-    fn enter(&self, _span: &tracing::span::Id) {}
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn flush(&self) {}
+}
+
+fn init_logger() {
+    static LOGGER: StderrLogger = StderrLogger;
+    let lower = std::env::var("RUST_LOG")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let filter = if lower.contains("trace") {
+        LevelFilter::Trace
+    } else if lower.contains("debug") {
+        LevelFilter::Debug
+    } else if lower.contains("warn") {
+        LevelFilter::Warn
+    } else if lower.contains("error") {
+        LevelFilter::Error
+    } else {
+        LevelFilter::Info
+    };
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(filter);
 }
 
 #[cfg(target_env = "gnu")]
@@ -268,7 +235,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let _ = tracing::subscriber::set_global_default(StderrLogger::from_env());
+    init_logger();
     let paths = Paths::from_env();
 
     let rt = match tokio::runtime::Builder::new_current_thread()

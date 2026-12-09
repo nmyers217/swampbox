@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use log::debug;
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, Decoder, DecoderOptions};
@@ -18,7 +19,6 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::Notify;
-use tracing::debug;
 
 use super::dsp::{
     SILENCE_THRESHOLD, apply_fade_in, find_first_non_silent_frame, update_trailing_silence,
@@ -126,7 +126,6 @@ enum TrackDecoder {
     Symphonia {
         decoder: Box<dyn Decoder>,
         sample_buf: Option<SampleBuffer<f32>>,
-        interleaved: Vec<f32>,
     },
 }
 
@@ -247,7 +246,6 @@ impl ActiveTrack {
             TrackDecoder::Symphonia {
                 decoder: dec,
                 sample_buf: None,
-                interleaved: Vec::new(),
             }
         };
 
@@ -450,7 +448,6 @@ impl ActiveTrack {
                 TrackDecoder::Symphonia {
                     decoder,
                     sample_buf,
-                    interleaved,
                 } => {
                     let decoded = match decoder.decode(&packet) {
                         Ok(d) => d,
@@ -479,24 +476,21 @@ impl ActiveTrack {
                         continue;
                     }
 
-                    interleaved.clear();
+                    self.pending_pcm.clear();
                     if channels == 2 {
-                        interleaved.extend_from_slice(raw);
+                        self.pending_pcm.extend_from_slice(raw);
                     } else if channels == 1 {
-                        interleaved.reserve(raw.len() * 2);
+                        self.pending_pcm.reserve(raw.len() * 2);
                         for &s in raw {
-                            interleaved.push(s);
-                            interleaved.push(s);
+                            self.pending_pcm.push(s);
+                            self.pending_pcm.push(s);
                         }
                     } else {
                         for frame in raw.chunks_exact(channels) {
-                            interleaved.push(frame[0]);
-                            interleaved.push(frame[1]);
+                            self.pending_pcm.push(frame[0]);
+                            self.pending_pcm.push(frame[1]);
                         }
                     }
-
-                    self.pending_pcm.clear();
-                    self.pending_pcm.extend_from_slice(interleaved);
                     self.pending_offset = 0;
                     return Ok(true);
                 }

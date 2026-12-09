@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use log::{debug, info, warn};
 use reqwest::header;
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use tokio::sync::{Mutex, oneshot};
-use tracing::{debug, info, warn};
 
 use crate::auth::{CHROME_UA, YTM_ORIGIN};
 

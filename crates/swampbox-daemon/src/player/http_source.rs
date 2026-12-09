@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use log::warn;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT};
 use swampbox_core::error::{ErrorCode, SwampboxError};
 use symphonia::core::io::MediaSource;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::Notify;
-use tracing::warn;
 
 /// HTTP range chunk size (256 KB keeps memory flat and streams smoothly from googlevideo).
 const HTTP_CHUNK_BYTES: u64 = 256 * 1024;

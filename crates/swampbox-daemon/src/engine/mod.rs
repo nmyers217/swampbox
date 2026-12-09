@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use log::{info, warn};
 use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths, pick_browser};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
@@ -19,7 +20,6 @@ use swampbox_core::model::{
 use swampbox_core::protocol::{Command, PlayArgs, QueueAddArgs};
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
 
 use self::queue::{QueueState, shuffle_slice};
 use crate::art::ArtCache;

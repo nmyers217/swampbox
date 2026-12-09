@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
+use log::info;
 use serde::{Deserialize, Serialize};
 use swampbox_core::model::{EqConfig, RepeatMode, Track};
-use tracing::info;
 
 use super::{EngineController, now_ms};
 use crate::player::PlayerCmd;

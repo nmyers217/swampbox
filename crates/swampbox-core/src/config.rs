@@ -19,9 +19,7 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     pub art_cache_dir: PathBuf,
     pub offline_cache_dir: PathBuf,
-    pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
-    pub profile_dir: PathBuf,
     pub socket_path: PathBuf,
     pub lock_path: PathBuf,
 }
@@ -32,7 +30,6 @@ impl Paths {
 
         let xdg_data = env_path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
         let xdg_cache = env_path("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
-        let xdg_state = env_path("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
         let xdg_runtime = env_path("XDG_RUNTIME_DIR")
             .unwrap_or_else(|| PathBuf::from(format!("/tmp/swampbox-runtime-{}", current_uid())));
 
@@ -40,11 +37,8 @@ impl Paths {
         let cache_dir = env_path("SWAMPBOX_CACHE_DIR").unwrap_or_else(|| xdg_cache.join(PLUGIN_ID));
         let art_cache_dir = cache_dir.join("art");
         let offline_cache_dir = cache_dir.join("offline");
-        let state_dir = xdg_state.join(PLUGIN_ID);
         let runtime_dir =
             env_path("SWAMPBOX_RUNTIME_DIR").unwrap_or_else(|| xdg_runtime.join(PLUGIN_ID));
-        let profile_dir =
-            env_path("SWAMPBOX_PROFILE_DIR").unwrap_or_else(|| data_dir.join("engine"));
         let socket_path = runtime_dir.join("bridge.sock");
         let lock_path = runtime_dir.join("bridge.lock");
 
@@ -53,9 +47,7 @@ impl Paths {
             cache_dir,
             art_cache_dir,
             offline_cache_dir,
-            state_dir,
             runtime_dir,
-            profile_dir,
             socket_path,
             lock_path,
         }
@@ -68,7 +60,6 @@ impl Paths {
             &self.cache_dir,
             &self.art_cache_dir,
             &self.offline_cache_dir,
-            &self.state_dir,
             &self.runtime_dir,
         ] {
             create_dir_0700(dir)?;
@@ -79,7 +70,6 @@ impl Paths {
 
 #[derive(Debug, Clone)]
 pub struct DaemonTuning {
-    pub idle_stop_minutes: u64,
     pub signin_max_seconds: u64,
     pub art_cache_max_bytes: u64,
     pub art_fetch_concurrency: usize,
@@ -90,7 +80,6 @@ pub struct DaemonTuning {
 impl DaemonTuning {
     pub fn from_env() -> Self {
         Self {
-            idle_stop_minutes: env_u64("SWAMPBOX_IDLE_STOP_MIN", 10, 0, 1440),
             signin_max_seconds: env_u64("SWAMPBOX_SIGNIN_MAX", 600, 10, 3600),
             art_cache_max_bytes: env_u64("SWAMPBOX_ART_CACHE_MB", 150, 10, 2000) * 1024 * 1024,
             art_fetch_concurrency: env_u64("SWAMPBOX_ART_CONCURRENCY", 4, 1, 16) as usize,

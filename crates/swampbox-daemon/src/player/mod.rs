@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use log::{debug, info, warn};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::EqConfig;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
 
 use self::decoder::ActiveTrack;
 use self::dsp::{DspParams, loudness_norm_gain, mix_crossfade_frames};

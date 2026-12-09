@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use log::{debug, info, warn};
 use serde_json::{Value, json};
 use swampbox_core::config::{DaemonTuning, Paths};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
@@ -12,7 +13,6 @@ use swampbox_core::protocol::{Command, MAX_RPC_LINE_BYTES, RpcRequest, RpcRespon
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast};
-use tracing::{debug, info, warn};
 
 use crate::art::ArtCache;
 use crate::audio;
