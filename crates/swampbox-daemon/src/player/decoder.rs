@@ -4,8 +4,6 @@ use std::ffi::{c_float, c_int, c_uchar};
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use log::debug;
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
@@ -16,17 +14,16 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::Notify;
 
 use super::dsp::{
     SILENCE_THRESHOLD, apply_fade_in, find_first_non_silent_frame, update_trailing_silence,
 };
-use super::http_source::{HttpRangeSource, TrackErr};
+use super::http_source::{CancelToken, HttpRangeSource, TrackErr};
 
 /// Maximum Opus frame size (120 ms @ 48 kHz).
-const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
+const OPUS_MAX_FRAME_SAMPLES: c_int = 5760;
 
 // ---------------------------------------------------------------------------
 // libopus FFI (only 3 functions, opaque pointer)
@@ -50,10 +47,7 @@ unsafe extern "C" {
     fn opus_decoder_destroy(st: *mut OpusDecoderRaw);
 }
 
-struct OpusDec {
-    raw: *mut OpusDecoderRaw,
-    pcm: Vec<f32>,
-}
+struct OpusDec(*mut OpusDecoderRaw);
 
 // SAFETY: `OpusDecoder` holds no thread-local state and is only ever accessed by its single owner.
 unsafe impl Send for OpusDec {}
@@ -68,57 +62,52 @@ impl OpusDec {
                 format!("opus_decoder_create failed: {err}"),
             ));
         }
-        Ok(Self {
-            raw,
-            pcm: vec![0.0f32; OPUS_MAX_FRAME_SAMPLES * 2],
-        })
+        Ok(Self(raw))
     }
 
-    fn decode(&mut self, packet: &[u8]) -> Result<&[f32]> {
+    fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<bool> {
         let Ok(pkt_len) = c_int::try_from(packet.len()) else {
             return Err(SwampboxError::new(
                 ErrorCode::AudioFailed,
                 "opus packet too large",
             ));
         };
+        out.resize(OPUS_MAX_FRAME_SAMPLES as usize * 2, 0.0);
         let frames = unsafe {
             opus_decode_float(
-                self.raw,
+                self.0,
                 packet.as_ptr(),
                 pkt_len,
-                self.pcm.as_mut_ptr(),
-                c_int::try_from(OPUS_MAX_FRAME_SAMPLES).unwrap_or(5760),
+                out.as_mut_ptr(),
+                OPUS_MAX_FRAME_SAMPLES,
                 0,
             )
         };
         if frames < 0 {
+            out.clear();
             return Err(SwampboxError::new(
                 ErrorCode::AudioFailed,
                 format!("opus_decode_float error: {frames}"),
             ));
         }
-        Ok(&self.pcm[..frames as usize * 2])
+        out.truncate(frames as usize * 2);
+        Ok(frames > 0)
     }
 }
 
 impl Drop for OpusDec {
     fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { opus_decoder_destroy(self.raw) };
+        if !self.0.is_null() {
+            unsafe { opus_decoder_destroy(self.0) };
         }
     }
 }
 
 fn symph_to_track_err(ctx: &str, e: &SymphError) -> TrackErr {
-    if let SymphError::IoError(io_e) = e
-        && io_e.kind() == io::ErrorKind::PermissionDenied
-    {
-        return TrackErr::Expired(format!("{ctx}: {io_e}"));
+    match e {
+        SymphError::IoError(io_e) => TrackErr::from_io(ctx, io_e),
+        _ => TrackErr::failed(format!("{ctx}: {e}")),
     }
-    TrackErr::Failed(SwampboxError::new(
-        ErrorCode::AudioFailed,
-        format!("{ctx}: {e}"),
-    ))
 }
 
 enum TrackDecoder {
@@ -132,20 +121,21 @@ enum TrackDecoder {
 pub(crate) struct ActiveTrack {
     format: Box<dyn FormatReader>,
     track_id: u32,
+    time_base: Option<TimeBase>,
     decoder: TrackDecoder,
     pub(crate) sample_rate: u32,
     pub(crate) duration_secs: f64,
     pub(crate) seek_base_secs: f64,
     pub(crate) decoded_frames: u64,
-    pub(crate) leading_trimmed: bool,
-    pub(crate) leading_skipped_frames: u64,
-    pub(crate) fade_in_offset: usize,
-    pub(crate) fade_in_total: usize,
-    pub(crate) trailing_silent_frames: u64,
+    leading_trimmed: bool,
+    leading_skipped_frames: u64,
+    fade_in_offset: usize,
+    fade_in_total: usize,
+    trailing_silent_frames: u64,
     pub(crate) decoder_eof: bool,
     pub(crate) ended_emitted: bool,
-    pub(crate) pending_pcm: Vec<f32>,
-    pub(crate) pending_offset: usize,
+    pending_pcm: Vec<f32>,
+    pending_offset: usize,
 }
 
 impl ActiveTrack {
@@ -154,18 +144,13 @@ impl ActiveTrack {
         rt: &TokioHandle,
         url: String,
         user_agent: String,
-        cancel: Arc<AtomicBool>,
-        cancel_notify: Arc<Notify>,
+        cancel: CancelToken,
         seek_secs: f64,
     ) -> std::result::Result<Self, TrackErr> {
         let (mss, hint) = if let Some(local_path) = url.strip_prefix("file://") {
             let path = Path::new(local_path);
-            let file = File::open(path).map_err(|e| {
-                TrackErr::Failed(SwampboxError::new(
-                    ErrorCode::AudioFailed,
-                    format!("open offline file: {e}"),
-                ))
-            })?;
+            let file = File::open(path)
+                .map_err(|e| TrackErr::failed(format!("open offline file: {e}")))?;
             let mut h = Hint::new();
             if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
                 h.with_extension(ext);
@@ -175,14 +160,7 @@ impl ActiveTrack {
                 h,
             )
         } else {
-            let src = HttpRangeSource::open(
-                client.clone(),
-                rt.clone(),
-                url,
-                user_agent,
-                cancel,
-                cancel_notify,
-            )?;
+            let src = HttpRangeSource::open(client.clone(), rt.clone(), url, user_agent, cancel)?;
             (
                 MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default()),
                 Hint::new(),
@@ -210,26 +188,20 @@ impl ActiveTrack {
                     .iter()
                     .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
             })
-            .ok_or_else(|| {
-                TrackErr::Failed(SwampboxError::new(
-                    ErrorCode::AudioFailed,
-                    "no audio track in stream",
-                ))
-            })?;
+            .ok_or_else(|| TrackErr::failed("no audio track in stream"))?;
 
         let track_id = track.id;
         let params = track.codec_params.clone();
         let is_opus = params.codec == CODEC_TYPE_OPUS;
-
         let sample_rate = if is_opus {
             48_000
         } else {
-            params.sample_rate.unwrap_or(44_100)
+            params.sample_rate.unwrap_or(44_100).max(1)
         };
-
+        let time_base = params.time_base;
         let duration_secs = params
             .n_frames
-            .and_then(|frames| params.time_base.map(|tb| tb.calc_time(frames)))
+            .and_then(|frames| time_base.map(|tb| tb.calc_time(frames)))
             .map_or(0.0, |t| t.seconds as f64 + t.frac);
 
         let decoder = if is_opus {
@@ -237,12 +209,7 @@ impl ActiveTrack {
         } else {
             let dec = symphonia::default::get_codecs()
                 .make(&params, &DecoderOptions::default())
-                .map_err(|e| {
-                    TrackErr::Failed(SwampboxError::new(
-                        ErrorCode::AudioFailed,
-                        format!("codec init failed: {e}"),
-                    ))
-                })?;
+                .map_err(|e| TrackErr::failed(format!("codec init failed: {e}")))?;
             TrackDecoder::Symphonia {
                 decoder: dec,
                 sample_buf: None,
@@ -252,6 +219,7 @@ impl ActiveTrack {
         let mut active = Self {
             format,
             track_id,
+            time_base,
             decoder,
             sample_rate,
             duration_secs,
@@ -277,20 +245,27 @@ impl ActiveTrack {
         Ok(active)
     }
 
+    pub(crate) fn pending(&self) -> &[f32] {
+        &self.pending_pcm[self.pending_offset..]
+    }
+
+    pub(crate) fn consume_pending(&mut self, samples: usize) {
+        self.pending_offset += samples;
+        self.decoded_frames = self.decoded_frames.saturating_add((samples / 2) as u64);
+    }
+
     pub(crate) fn seek(&mut self, secs: f64) -> std::result::Result<f64, TrackErr> {
         let clamped = if self.duration_secs > 0.0 {
             secs.clamp(0.0, self.duration_secs)
         } else {
             secs.max(0.0)
         };
-        let whole = clamped.trunc() as u64;
-        let frac = clamped.fract();
         let seeked = self
             .format
             .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
-                    time: Time::new(whole, frac),
+                    time: Time::new(clamped.trunc() as u64, clamped.fract()),
                     track_id: Some(self.track_id),
                 },
             )
@@ -310,26 +285,31 @@ impl ActiveTrack {
         self.decoder_eof = false;
         self.ended_emitted = false;
 
-        let actual = self
-            .format
-            .tracks()
-            .iter()
-            .find(|t| t.id == self.track_id)
-            .and_then(|t| t.codec_params.time_base)
-            .map_or(clamped, |tb| {
-                let t = tb.calc_time(seeked.actual_ts);
-                t.seconds as f64 + t.frac
-            });
-
+        let actual = self.time_base.map_or(clamped, |tb| {
+            let t = tb.calc_time(seeked.actual_ts);
+            t.seconds as f64 + t.frac
+        });
         self.seek_base_secs = actual;
         Ok(actual)
     }
 
     pub(crate) fn decoded_position_secs(&self) -> f64 {
-        self.seek_base_secs + (self.decoded_frames as f64 / f64::from(self.sample_rate.max(1)))
+        self.seek_base_secs + (self.decoded_frames as f64 / f64::from(self.sample_rate))
     }
 
-    pub(crate) fn apply_silence_trim(&mut self, trim_enabled: bool) {
+    /// Ensure `self.pending()` is non-empty, decoding and applying optional silence trimming
+    /// until PCM is ready or EOF/cancellation is reached. Returns `Ok(true)` if PCM is available.
+    pub(crate) fn ensure_pcm(&mut self, trim_silence: bool) -> std::result::Result<bool, TrackErr> {
+        while self.pending_offset >= self.pending_pcm.len() {
+            if self.decoder_eof || !self.decode_next_packet()? {
+                return Ok(false);
+            }
+            self.apply_silence_trim(trim_silence);
+        }
+        Ok(true)
+    }
+
+    fn apply_silence_trim(&mut self, trim_enabled: bool) {
         if !trim_enabled {
             self.leading_trimmed = true;
             self.trailing_silent_frames = 0;
@@ -341,12 +321,10 @@ impl ActiveTrack {
 
         if !self.leading_trimmed {
             let max_skip = u64::from(self.sample_rate) * 15;
-            match find_first_non_silent_frame(
-                &self.pending_pcm[self.pending_offset..],
-                SILENCE_THRESHOLD,
-            ) {
+            let mut apply_fade = false;
+            match find_first_non_silent_frame(self.pending(), SILENCE_THRESHOLD) {
                 None => {
-                    let pkt_frames = ((self.pending_pcm.len() - self.pending_offset) / 2) as u64;
+                    let pkt_frames = (self.pending().len() / 2) as u64;
                     if self.leading_skipped_frames.saturating_add(pkt_frames) <= max_skip {
                         self.leading_skipped_frames =
                             self.leading_skipped_frames.saturating_add(pkt_frames);
@@ -354,10 +332,6 @@ impl ActiveTrack {
                         return;
                     }
                     self.leading_trimmed = true;
-                    if self.leading_skipped_frames > 0 {
-                        self.seek_base_secs +=
-                            self.leading_skipped_frames as f64 / f64::from(self.sample_rate.max(1));
-                    }
                 }
                 Some(first_frame) => {
                     self.leading_skipped_frames = self
@@ -365,12 +339,15 @@ impl ActiveTrack {
                         .saturating_add(first_frame as u64);
                     self.pending_offset += first_frame * 2;
                     self.leading_trimmed = true;
-                    if self.leading_skipped_frames > 0 {
-                        self.seek_base_secs +=
-                            self.leading_skipped_frames as f64 / f64::from(self.sample_rate.max(1));
-                        self.fade_in_total = (self.sample_rate as usize / 200).max(1);
-                        self.fade_in_offset = 0;
-                    }
+                    apply_fade = true;
+                }
+            }
+            if self.leading_skipped_frames > 0 {
+                self.seek_base_secs +=
+                    self.leading_skipped_frames as f64 / f64::from(self.sample_rate);
+                if apply_fade {
+                    self.fade_in_total = (self.sample_rate as usize / 200).max(1);
+                    self.fade_in_offset = 0;
                 }
             }
         }
@@ -389,7 +366,7 @@ impl ActiveTrack {
             let pos = self.decoded_position_secs();
             if pos >= self.duration_secs - 15.0 {
                 self.trailing_silent_frames = update_trailing_silence(
-                    &self.pending_pcm[self.pending_offset..],
+                    self.pending(),
                     SILENCE_THRESHOLD,
                     self.trailing_silent_frames,
                 );
@@ -408,8 +385,7 @@ impl ActiveTrack {
         }
     }
 
-    /// Decode the next audio packet into `self.pending_pcm`. Returns `Ok(false)` on EOF.
-    pub(crate) fn decode_next_packet(&mut self) -> std::result::Result<bool, TrackErr> {
+    fn decode_next_packet(&mut self) -> std::result::Result<bool, TrackErr> {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
@@ -426,9 +402,7 @@ impl ActiveTrack {
                     }
                     continue;
                 }
-                Err(e) => {
-                    return Err(symph_to_track_err("demux error", &e));
-                }
+                Err(e) => return Err(symph_to_track_err("demux error", &e)),
             };
 
             if packet.track_id() != self.track_id {
@@ -437,10 +411,10 @@ impl ActiveTrack {
 
             match &mut self.decoder {
                 TrackDecoder::Opus(dec) => {
-                    let pcm = dec.decode(packet.buf()).map_err(TrackErr::Failed)?;
-                    if !pcm.is_empty() {
-                        self.pending_pcm.clear();
-                        self.pending_pcm.extend_from_slice(pcm);
+                    if dec
+                        .decode(packet.buf(), &mut self.pending_pcm)
+                        .map_err(TrackErr::Failed)?
+                    {
                         self.pending_offset = 0;
                         return Ok(true);
                     }
@@ -455,12 +429,7 @@ impl ActiveTrack {
                             debug!("skipping corrupt audio frame: {msg}");
                             continue;
                         }
-                        Err(e) => {
-                            return Err(TrackErr::Failed(SwampboxError::new(
-                                ErrorCode::AudioFailed,
-                                format!("decode error: {e}"),
-                            )));
-                        }
+                        Err(e) => return Err(TrackErr::failed(format!("decode error: {e}"))),
                     };
                     let spec = *decoded.spec();
                     let channels = spec.channels.count().max(1);

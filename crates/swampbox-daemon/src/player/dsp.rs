@@ -103,19 +103,6 @@ pub(crate) struct DspParams {
     pub(crate) target_gain: f32,
 }
 
-impl Default for DspParams {
-    fn default() -> Self {
-        Self {
-            eq_enabled: false,
-            preamp_gain: 1.0,
-            bands: [BiquadCoeffs::default(); 10],
-            band_active: [false; 10],
-            loudness: false,
-            target_gain: 1.0,
-        }
-    }
-}
-
 /// Convert YouTube's `loudnessDb` (offset above -14 LUFS) into a linear gain multiplier.
 /// Matches YouTube Music's attenuate-only behavior: tracks louder than target (`> 0 dB`)
 /// are attenuated down to target, while quieter tracks (`<= 0 dB`) are left unboosted at `1.0`

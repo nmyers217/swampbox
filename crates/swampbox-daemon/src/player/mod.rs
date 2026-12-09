@@ -3,7 +3,7 @@ mod dsp;
 mod http_source;
 mod pipewire;
 mod ring;
-pub mod visualizer;
+mod visualizer;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -22,10 +22,6 @@ use self::http_source::{CancelToken, TrackErr};
 use self::pipewire::PipeWireOut;
 pub use self::visualizer::{VisualizerAnalyzer, VisualizerFrame, VisualizerTap};
 use crate::trim_heap;
-
-// ---------------------------------------------------------------------------
-// Public Command / Event API
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub enum PlayerCmd {
@@ -85,17 +81,6 @@ pub struct AudioPlayer {
     viz_tap: Arc<VisualizerTap>,
 }
 
-struct PlayerThreadCtx {
-    client: reqwest::Client,
-    cmd_rx: std_mpsc::Receiver<PlayerCmd>,
-    evt_tx: mpsc::UnboundedSender<PlayerEvent>,
-    rt_handle: TokioHandle,
-    active_cancel: Arc<Mutex<CancelToken>>,
-    load_gen: Arc<AtomicU64>,
-    seek_epoch: Arc<AtomicU64>,
-    viz_tap: Arc<VisualizerTap>,
-}
-
 impl AudioPlayer {
     pub fn spawn(client: reqwest::Client) -> Result<(Self, mpsc::UnboundedReceiver<PlayerEvent>)> {
         let rt_handle = TokioHandle::current();
@@ -106,20 +91,26 @@ impl AudioPlayer {
         let seek_epoch = Arc::new(AtomicU64::new(0));
         let viz_tap = Arc::new(VisualizerTap::new());
 
-        let ctx = PlayerThreadCtx {
-            client,
-            cmd_rx,
-            evt_tx,
-            rt_handle,
-            active_cancel: Arc::clone(&active_cancel),
-            load_gen: Arc::clone(&load_gen),
-            seek_epoch: Arc::clone(&seek_epoch),
-            viz_tap: Arc::clone(&viz_tap),
-        };
+        let active_cancel_t = Arc::clone(&active_cancel);
+        let load_gen_t = Arc::clone(&load_gen);
+        let seek_epoch_t = Arc::clone(&seek_epoch);
+        let viz_tap_t = Arc::clone(&viz_tap);
 
         thread::Builder::new()
             .name("swampbox-audio".to_string())
-            .spawn(move || run_player_thread(&ctx))
+            .spawn(move || {
+                PlayerState::new(
+                    client,
+                    cmd_rx,
+                    evt_tx,
+                    rt_handle,
+                    active_cancel_t,
+                    load_gen_t,
+                    seek_epoch_t,
+                    viz_tap_t,
+                )
+                .run();
+            })
             .map_err(|e| {
                 SwampboxError::new(ErrorCode::AudioFailed, format!("audio thread: {e}"))
             })?;
@@ -161,12 +152,7 @@ impl AudioPlayer {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Playback Thread
-// ---------------------------------------------------------------------------
-
 struct PrefetchedTrack {
-    generation: u64,
     video_id: String,
     track: ActiveTrack,
     loudness_db: Option<f64>,
@@ -183,45 +169,31 @@ struct PendingTransition {
     new_duration: f64,
 }
 
+impl PendingTransition {
+    fn new(pw: &PipeWireOut, old: &ActiveTrack, next: &PrefetchedTrack) -> Self {
+        let buffered_frames = (pw.shared.ring.available_read() / 2) as u64;
+        let boundary_frames = pw
+            .shared
+            .played_frames
+            .load(Ordering::Relaxed)
+            .saturating_add(buffered_frames);
+        Self {
+            boundary_frames,
+            old_duration: old.duration_secs,
+            old_seek_base: old.seek_base_secs,
+            old_sample_rate: old.sample_rate,
+            new_video_id: next.video_id.clone(),
+            new_loudness_db: next.loudness_db,
+            new_duration: next.track.duration_secs,
+        }
+    }
+}
+
 struct ActiveCrossfade {
     outgoing: ActiveTrack,
     total_frames: u64,
     mixed_frames: u64,
     out_rel_gain: f32,
-}
-
-fn track_pos_dur(t: &ActiveTrack, pw: &PipeWireOut) -> (f64, f64) {
-    let played = pw.shared.played_frames.load(Ordering::Relaxed) as f64 / f64::from(t.sample_rate);
-    let p = t.seek_base_secs + played;
-    let clamped = if t.duration_secs > 0.0 {
-        p.min(t.duration_secs)
-    } else {
-        p
-    };
-    (clamped, t.duration_secs)
-}
-
-fn current_pos_dur(
-    active: Option<&ActiveTrack>,
-    pw_out: Option<&PipeWireOut>,
-    pending_transition: Option<&PendingTransition>,
-) -> (f64, f64) {
-    if let (Some(tr), Some(pw)) = (pending_transition, pw_out) {
-        let played =
-            pw.shared.played_frames.load(Ordering::Relaxed) as f64 / f64::from(tr.old_sample_rate);
-        let p = tr.old_seek_base + played;
-        let clamped = if tr.old_duration > 0.0 {
-            p.min(tr.old_duration)
-        } else {
-            p
-        };
-        return (clamped, tr.old_duration);
-    }
-    match (active, pw_out) {
-        (Some(t), Some(pw)) => track_pos_dur(t, pw),
-        (Some(t), None) => (t.seek_base_secs, t.duration_secs),
-        (None, _) => (0.0, 0.0),
-    }
 }
 
 struct DspSettings {
@@ -262,7 +234,6 @@ impl DspSettings {
 }
 
 struct PrefetchSlot {
-    generation: u64,
     cancel: Option<CancelToken>,
     in_flight_vid: Option<String>,
     ready: Option<PrefetchedTrack>,
@@ -271,7 +242,6 @@ struct PrefetchSlot {
 impl PrefetchSlot {
     fn new() -> Self {
         Self {
-            generation: 0,
             cancel: None,
             in_flight_vid: None,
             ready: None,
@@ -280,7 +250,7 @@ impl PrefetchSlot {
 
     fn drain(&mut self, rx: &std_mpsc::Receiver<PrefetchedTrack>) {
         while let Ok(item) = rx.try_recv() {
-            if item.generation == self.generation && !item.cancel.is_cancelled() {
+            if !item.cancel.is_cancelled() {
                 debug!(
                     "prefetched next track ready: {} ({} Hz, {:.1}s)",
                     item.video_id, item.track.sample_rate, item.track.duration_secs
@@ -297,7 +267,6 @@ impl PrefetchSlot {
         {
             tok.cancel();
         }
-        self.generation = self.generation.wrapping_add(1);
         self.in_flight_vid = None;
         self.ready = None;
     }
@@ -309,716 +278,614 @@ impl PrefetchSlot {
     }
 }
 
-impl PendingTransition {
-    fn new(pw: &PipeWireOut, old: &ActiveTrack, next: &PrefetchedTrack) -> Self {
-        let buffered_frames = (pw.shared.ring.available_read() / 2) as u64;
-        let boundary_frames = pw
-            .shared
-            .played_frames
-            .load(Ordering::Relaxed)
-            .saturating_add(buffered_frames);
-        Self {
-            boundary_frames,
-            old_duration: old.duration_secs,
-            old_seek_base: old.seek_base_secs,
-            old_sample_rate: old.sample_rate,
-            new_video_id: next.video_id.clone(),
-            new_loudness_db: next.loudness_db,
-            new_duration: next.track.duration_secs,
-        }
-    }
+fn pos_dur(pw: &PipeWireOut, seek_base: f64, dur: f64, sr: u32) -> (f64, f64) {
+    let p = seek_base + pw.shared.played_frames.load(Ordering::Relaxed) as f64 / f64::from(sr);
+    (if dur > 0.0 { p.min(dur) } else { p }, dur)
 }
 
 fn push_pending_pcm(track: &mut ActiveTrack, pw: &PipeWireOut) -> usize {
-    let pushed = pw
-        .shared
-        .ring
-        .push(&track.pending_pcm[track.pending_offset..]);
-    track.pending_offset += pushed;
-    track.decoded_frames = track.decoded_frames.saturating_add((pushed / 2) as u64);
+    let pushed = pw.shared.ring.push(track.pending());
+    track.consume_pending(pushed);
     pushed
 }
 
-fn prefill_ring(
-    track: &mut ActiveTrack,
-    pw: &PipeWireOut,
-    cancel: &CancelToken,
+struct PlayerState {
+    client: reqwest::Client,
+    cmd_rx: std_mpsc::Receiver<PlayerCmd>,
+    evt_tx: mpsc::UnboundedSender<PlayerEvent>,
+    rt_handle: TokioHandle,
+    active_cancel: Arc<Mutex<CancelToken>>,
+    load_gen: Arc<AtomicU64>,
+    seek_epoch: Arc<AtomicU64>,
+    viz_tap: Arc<VisualizerTap>,
+
+    pw_out: Option<PipeWireOut>,
+    active: Option<ActiveTrack>,
+    cur_cancel: CancelToken,
+    paused: bool,
+    dsp_cfg: DspSettings,
+    crossfade_secs: u8,
     trim_silence: bool,
-) -> std::result::Result<(), TrackErr> {
-    let target_samples = (track.sample_rate as usize * 2) / 12;
-    while pw.shared.ring.available_read() < target_samples
-        && !track.decoder_eof
-        && !cancel.is_cancelled()
-    {
-        if track.pending_offset < track.pending_pcm.len() {
-            if push_pending_pcm(track, pw) == 0 {
-                break;
-            }
-        } else if track.decode_next_packet()? {
-            track.apply_silence_trim(trim_silence);
-        } else {
-            break;
-        }
-    }
-    Ok(())
+    active_crossfade: Option<ActiveCrossfade>,
+    mix_buf: Vec<f32>,
+    last_state_emit: Instant,
+    applied_seek_epoch: u64,
+
+    prefetch_tx: std_mpsc::Sender<PrefetchedTrack>,
+    prefetch_rx: std_mpsc::Receiver<PrefetchedTrack>,
+    prefetch: PrefetchSlot,
+    pending_transition: Option<PendingTransition>,
 }
 
-fn emit_track_err(
-    evt_tx: &mpsc::UnboundedSender<PlayerEvent>,
-    cancel: &CancelToken,
-    err: TrackErr,
-    position: f64,
-) {
-    if cancel.is_cancelled() {
-        return;
-    }
-    match err {
-        TrackErr::Expired(reason) => {
-            let _ = evt_tx.send(PlayerEvent::StreamExpired { position, reason });
+impl PlayerState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        client: reqwest::Client,
+        cmd_rx: std_mpsc::Receiver<PlayerCmd>,
+        evt_tx: mpsc::UnboundedSender<PlayerEvent>,
+        rt_handle: TokioHandle,
+        active_cancel: Arc<Mutex<CancelToken>>,
+        load_gen: Arc<AtomicU64>,
+        seek_epoch: Arc<AtomicU64>,
+        viz_tap: Arc<VisualizerTap>,
+    ) -> Self {
+        let (prefetch_tx, prefetch_rx) = std_mpsc::channel();
+        Self {
+            client,
+            cmd_rx,
+            evt_tx,
+            rt_handle,
+            active_cancel,
+            load_gen,
+            seek_epoch,
+            viz_tap,
+            pw_out: None,
+            active: None,
+            cur_cancel: CancelToken::new(),
+            paused: true,
+            dsp_cfg: DspSettings::new(),
+            crossfade_secs: 0,
+            trim_silence: false,
+            active_crossfade: None,
+            mix_buf: Vec::new(),
+            last_state_emit: Instant::now(),
+            applied_seek_epoch: 0,
+            prefetch_tx,
+            prefetch_rx,
+            prefetch: PrefetchSlot::new(),
+            pending_transition: None,
         }
-        TrackErr::Failed(e) => {
-            let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+    }
+
+    fn current_pos_dur(&self) -> (f64, f64) {
+        if let (Some(tr), Some(pw)) = (&self.pending_transition, &self.pw_out) {
+            return pos_dur(pw, tr.old_seek_base, tr.old_duration, tr.old_sample_rate);
+        }
+        match (&self.active, &self.pw_out) {
+            (Some(t), Some(pw)) => pos_dur(pw, t.seek_base_secs, t.duration_secs, t.sample_rate),
+            (Some(t), None) => (t.seek_base_secs, t.duration_secs),
+            (None, _) => (0.0, 0.0),
         }
     }
-}
 
-fn install_active_cancel(slot: &Arc<Mutex<CancelToken>>, tok: &CancelToken) {
-    if let Ok(mut guard) = slot.lock() {
-        *guard = tok.clone();
-    }
-}
-
-fn run_player_thread(ctx: &PlayerThreadCtx) {
-    let client = &ctx.client;
-    let cmd_rx = &ctx.cmd_rx;
-    let evt_tx = &ctx.evt_tx;
-    let rt_handle = &ctx.rt_handle;
-    let active_cancel = &ctx.active_cancel;
-    let load_gen = &ctx.load_gen;
-    let seek_epoch = &ctx.seek_epoch;
-    let viz_tap = &ctx.viz_tap;
-    let mut pw_out: Option<PipeWireOut> = None;
-    let mut active: Option<ActiveTrack> = None;
-    let mut cur_cancel = CancelToken::new();
-    let mut paused = true;
-    let mut dsp_cfg = DspSettings::new();
-    let mut crossfade_secs: u8 = 0;
-    let mut trim_silence = false;
-    let mut active_crossfade: Option<ActiveCrossfade> = None;
-    let mut mix_buf: Vec<f32> = Vec::new();
-    let mut last_state_emit = Instant::now();
-    let mut applied_seek_epoch: u64 = 0;
-
-    // Background next-track prefetch & gapless transition state
-    let (prefetch_tx, prefetch_rx) = std_mpsc::channel::<PrefetchedTrack>();
-    let mut prefetch = PrefetchSlot::new();
-    let mut pending_transition: Option<PendingTransition> = None;
-
-    let emit_state = |evt_tx: &mpsc::UnboundedSender<PlayerEvent>,
-                      active: &Option<ActiveTrack>,
-                      pw_out: &Option<PipeWireOut>,
-                      pending_transition: &Option<PendingTransition>,
-                      paused: bool,
-                      buffering: bool| {
-        let (pos, dur) = current_pos_dur(
-            active.as_ref(),
-            pw_out.as_ref(),
-            pending_transition.as_ref(),
-        );
-        let _ = evt_tx.send(PlayerEvent::State {
-            playing: active.is_some() && !paused && !buffering,
+    fn emit_state(&mut self, buffering: bool) {
+        let (position, duration) = self.current_pos_dur();
+        let _ = self.evt_tx.send(PlayerEvent::State {
+            playing: self.active.is_some() && !self.paused && !buffering,
             buffering,
-            position: pos,
-            duration: dur,
+            position,
+            duration,
         });
-    };
-
-    'outer: loop {
-        // 0. Collect any completed background prefetch
-        prefetch.drain(&prefetch_rx);
-
-        // 1. Drain commands (blocking with short timeout when idle or paused)
-        let mut pending_cmds = Vec::new();
-        if active.is_none() || paused {
-            match cmd_rx.recv_timeout(Duration::from_millis(120)) {
-                Ok(c) => pending_cmds.push(c),
-                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'outer,
-            }
+        if !buffering {
+            self.last_state_emit = Instant::now();
         }
-        while let Ok(c) = cmd_rx.try_recv() {
-            pending_cmds.push(c);
+    }
+
+    fn install_cancel(&mut self, tok: CancelToken) {
+        self.cur_cancel = tok;
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            *guard = self.cur_cancel.clone();
         }
+    }
 
-        for cmd in pending_cmds {
-            match cmd {
-                PlayerCmd::PrefetchNext {
-                    video_id,
-                    url,
-                    user_agent,
-                    loudness_db,
-                } => {
-                    if prefetch
-                        .ready
-                        .as_ref()
-                        .is_some_and(|p| p.video_id == video_id)
-                        || prefetch.in_flight_vid.as_deref() == Some(video_id.as_str())
-                    {
-                        continue;
-                    }
-                    prefetch.clear(true);
-                    let my_gen = prefetch.generation;
-                    let tok = CancelToken::new();
-                    prefetch.cancel = Some(tok.clone());
-                    prefetch.in_flight_vid = Some(video_id.clone());
+    fn emit_track_err(&self, err: TrackErr, position: f64) {
+        if self.cur_cancel.is_cancelled() {
+            return;
+        }
+        let ev = match err {
+            TrackErr::Expired(reason) => PlayerEvent::StreamExpired { position, reason },
+            TrackErr::Failed(e) => PlayerEvent::Error(e.to_string()),
+        };
+        let _ = self.evt_tx.send(ev);
+    }
 
-                    let client_bg = client.clone();
-                    let rt_bg = rt_handle.clone();
-                    let tx_bg = prefetch_tx.clone();
-                    rt_handle.spawn_blocking(move || {
-                        match ActiveTrack::open(
-                            &client_bg,
-                            &rt_bg,
-                            url,
-                            user_agent,
-                            Arc::clone(&tok.flag),
-                            Arc::clone(&tok.notify),
-                            0.0,
-                        ) {
-                            Ok(track) => {
-                                if !tok.is_cancelled() {
-                                    let _ = tx_bg.send(PrefetchedTrack {
-                                        generation: my_gen,
-                                        video_id,
-                                        track,
-                                        loudness_db,
-                                        cancel: tok,
-                                    });
-                                }
-                            }
-                            Err(err) => {
-                                if !tok.is_cancelled() {
-                                    debug!("next-track prefetch failed for {video_id}: {err:?}");
-                                }
-                            }
-                        }
-                    });
-                }
-                PlayerCmd::ClearPrefetch => prefetch.clear(true),
-                PlayerCmd::LoadUrl {
-                    video_id,
-                    url,
-                    user_agent,
-                    start_paused,
-                    seek_secs,
-                    loudness_db,
-                } => {
-                    // Drain any prefetch that just completed before deciding whether to reuse it.
-                    prefetch.drain(&prefetch_rx);
+    fn reset_playback_buffers(&mut self) {
+        self.pending_transition = None;
+        self.active_crossfade = None;
+        if let Some(pw) = &self.pw_out {
+            pw.clear_ring();
+        }
+    }
 
-                    let my_load_gen = load_gen.load(Ordering::Acquire);
-                    applied_seek_epoch = seek_epoch.load(Ordering::Acquire);
-                    pending_transition = None;
-                    active_crossfade = None;
-                    if let Some(pw) = &pw_out {
-                        pw.clear_ring();
-                    }
-                    active = None;
-                    paused = start_paused;
-                    dsp_cfg.track_loudness_db = loudness_db;
+    fn abort_track_on_err(&mut self, err: TrackErr, pos: f64) {
+        self.emit_track_err(err, pos);
+        self.reset_playback_buffers();
+        self.active = None;
+        self.paused = true;
+    }
 
-                    // Instant skip: reuse the already-buffered prefetched track if it matches!
-                    let reused_pref = if seek_secs <= 0.25
-                        && prefetch
-                            .ready
-                            .as_ref()
-                            .is_some_and(|p| p.video_id == video_id)
-                    {
-                        prefetch.take_ready()
-                    } else {
-                        None
-                    };
-                    prefetch.clear(reused_pref.is_none());
-
-                    let open_result = if let Some(pref) = reused_pref {
-                        debug!("instant-skip using prefetched track for {video_id}");
-                        cur_cancel = pref.cancel;
-                        install_active_cancel(active_cancel, &cur_cancel);
-                        if dsp_cfg.track_loudness_db.is_none() {
-                            dsp_cfg.track_loudness_db = pref.loudness_db;
-                        }
-                        Ok(pref.track)
-                    } else {
-                        emit_state(evt_tx, &active, &pw_out, &pending_transition, paused, true);
-                        cur_cancel = CancelToken::new();
-                        install_active_cancel(active_cancel, &cur_cancel);
-                        ActiveTrack::open(
-                            client,
-                            rt_handle,
-                            url,
-                            user_agent,
-                            Arc::clone(&cur_cancel.flag),
-                            Arc::clone(&cur_cancel.notify),
-                            seek_secs,
-                        )
-                    };
-
-                    if my_load_gen != load_gen.load(Ordering::Acquire) || cur_cancel.is_cancelled()
-                    {
-                        continue;
-                    }
-
-                    match open_result {
-                        Ok(mut track) => {
-                            let sr = track.sample_rate;
-                            let dsp = dsp_cfg.build(sr);
-
-                            let need_reopen = pw_out.as_ref().is_none_or(|pw| pw.sample_rate != sr);
-                            if need_reopen {
-                                pw_out = None;
-                                match PipeWireOut::open(sr, dsp, paused, Arc::clone(viz_tap)) {
-                                    Ok(pw) => pw_out = Some(pw),
-                                    Err(e) => {
-                                        let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
-                                        continue;
-                                    }
-                                }
-                            } else if let Some(pw) = &pw_out {
-                                pw.clear_ring();
-                                pw.update_dsp(dsp);
-                                pw.shared.played_frames.store(0, Ordering::Relaxed);
-                            }
-
-                            // Pre-fill a small cushion (~80 ms) before activating PipeWire
-                            if let Some(pw) = &pw_out {
-                                if let Err(err) =
-                                    prefill_ring(&mut track, pw, &cur_cancel, trim_silence)
-                                {
-                                    pw.clear_ring();
-                                    paused = true;
-                                    emit_track_err(evt_tx, &cur_cancel, err, seek_secs.max(0.0));
-                                    continue;
-                                }
-                                pw.shared.played_frames.store(0, Ordering::Relaxed);
-                                pw.set_active(!paused);
-                            }
-
-                            active = Some(track);
-                            trim_heap();
-                            emit_state(
-                                evt_tx,
-                                &active,
-                                &pw_out,
-                                &pending_transition,
-                                paused,
-                                false,
-                            );
-                            last_state_emit = Instant::now();
-                        }
-                        Err(err) => {
-                            emit_track_err(evt_tx, &cur_cancel, err, seek_secs.max(0.0));
-                        }
-                    }
-                }
-                PlayerCmd::SetPaused(p) => {
-                    paused = p;
-                    if let Some(pw) = &pw_out {
-                        pw.set_active(!paused && active.is_some());
-                    }
-                    emit_state(evt_tx, &active, &pw_out, &pending_transition, paused, false);
-                    last_state_emit = Instant::now();
-                }
-                PlayerCmd::Seek(secs) => {
-                    applied_seek_epoch = seek_epoch.load(Ordering::Acquire);
-                    pending_transition = None;
-                    active_crossfade = None;
-                    if let (Some(track), Some(pw)) = (&mut active, &pw_out) {
-                        pw.clear_ring();
-                        match track.seek(secs) {
-                            Ok(_) => {
-                                pw.shared.played_frames.store(0, Ordering::Relaxed);
-                                pw.set_active(!paused);
-                                emit_state(
-                                    evt_tx,
-                                    &active,
-                                    &pw_out,
-                                    &pending_transition,
-                                    paused,
-                                    false,
-                                );
-                                last_state_emit = Instant::now();
-                            }
-                            Err(TrackErr::Expired(reason)) => {
-                                pw.clear_ring();
-                                active = None;
-                                paused = true;
-                                if !cur_cancel.is_cancelled() {
-                                    let _ = evt_tx.send(PlayerEvent::StreamExpired {
-                                        position: secs.max(0.0),
-                                        reason,
-                                    });
-                                }
-                            }
-                            Err(TrackErr::Failed(e)) => {
-                                warn!("audio seek failed: {e}");
-                                pw.set_active(!paused);
-                            }
-                        }
-                    }
-                }
-                PlayerCmd::SetVolume(v) => {
-                    dsp_cfg.volume = v.min(100);
-                    dsp_cfg.apply(pw_out.as_ref());
-                }
-                PlayerCmd::SetMuted(m) => {
-                    dsp_cfg.muted = m;
-                    dsp_cfg.apply(pw_out.as_ref());
-                }
-                PlayerCmd::SetEq(new_eq) => {
-                    dsp_cfg.eq = new_eq;
-                    dsp_cfg.apply(pw_out.as_ref());
-                }
-                PlayerCmd::SetNormalizeLoudness(enabled) => {
-                    dsp_cfg.normalize_loudness = enabled;
-                    dsp_cfg.apply(pw_out.as_ref());
-                }
-                PlayerCmd::SetCrossfade(secs) => {
-                    crossfade_secs = secs.min(12);
-                }
-                PlayerCmd::SetTrimSilence(enabled) => {
-                    trim_silence = enabled;
-                }
-                PlayerCmd::Stop => {
-                    prefetch.clear(true);
-                    pending_transition = None;
-                    active_crossfade = None;
-                    if let Some(pw) = &pw_out {
-                        pw.clear_ring();
-                        pw.shared.played_frames.store(0, Ordering::Relaxed);
-                    }
-                    active = None;
-                    paused = true;
-                    dsp_cfg.track_loudness_db = None;
-                    trim_heap();
-                    emit_state(evt_tx, &active, &pw_out, &pending_transition, paused, false);
-                }
-                PlayerCmd::Shutdown => {
-                    prefetch.clear(true);
-                    break 'outer;
+    fn activate_track(&mut self, mut track: ActiveTrack, fail_on_prefill_err: Option<f64>) -> bool {
+        let sr = track.sample_rate;
+        let dsp = self.dsp_cfg.build(sr);
+        if self.pw_out.as_ref().is_none_or(|pw| pw.sample_rate != sr) {
+            self.pw_out = None;
+            match PipeWireOut::open(sr, dsp, self.paused, Arc::clone(&self.viz_tap)) {
+                Ok(pw) => self.pw_out = Some(pw),
+                Err(e) => {
+                    self.active = None;
+                    self.paused = true;
+                    let _ = self.evt_tx.send(PlayerEvent::Error(e.to_string()));
+                    return false;
                 }
             }
+        } else if let Some(pw) = &self.pw_out {
+            pw.clear_ring();
+            pw.update_dsp(dsp);
+            pw.shared.played_frames.store(0, Ordering::Relaxed);
         }
 
-        // 2. Decode & feed ring buffer while active and playing
-        if active.is_some() && pw_out.is_some() && !paused {
-            let mut decoded_any = false;
+        if let Some(pw) = &self.pw_out {
+            let target_samples = (sr as usize * 2) / 12;
+            while pw.shared.ring.available_read() < target_samples
+                && !self.cur_cancel.is_cancelled()
+            {
+                match track.ensure_pcm(self.trim_silence) {
+                    Ok(true) => {
+                        if push_pending_pcm(&mut track, pw) == 0 {
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(err) => {
+                        if let Some(pos) = fail_on_prefill_err {
+                            self.abort_track_on_err(err, pos);
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            }
+            pw.shared.played_frames.store(0, Ordering::Relaxed);
+            pw.set_active(!self.paused);
+        }
 
-            // 2-pre. Trigger equal-power crossfade into prefetched same-rate track when entering
-            // the configured overlap window at the end of the active track.
-            if crossfade_secs > 0
-                && active_crossfade.is_none()
-                && pending_transition.is_none()
-                && let (Some(track), Some(pw)) = (&active, &pw_out)
-                && !track.decoder_eof
-                && track.duration_secs > 4.0
-                && prefetch
+        self.active = Some(track);
+        true
+    }
+
+    fn handle_cmd(&mut self, cmd: PlayerCmd) -> bool {
+        match cmd {
+            PlayerCmd::PrefetchNext {
+                video_id,
+                url,
+                user_agent,
+                loudness_db,
+            } => {
+                if self
+                    .prefetch
                     .ready
                     .as_ref()
-                    .is_some_and(|p| p.track.sample_rate == pw.sample_rate)
-            {
-                let effective_fade = f64::from(crossfade_secs).min(track.duration_secs * 0.35);
-                let remaining = (track.duration_secs - track.decoded_position_secs()).max(0.0);
-                if remaining <= effective_fade {
-                    let next = prefetch.take_ready().unwrap();
-                    let old_track = active.take().unwrap();
-                    let total_frames =
-                        (remaining.max(0.5) * f64::from(pw.sample_rate)).round() as u64;
-                    let out_norm =
-                        loudness_norm_gain(dsp_cfg.track_loudness_db, dsp_cfg.normalize_loudness);
-                    let in_norm = loudness_norm_gain(next.loudness_db, dsp_cfg.normalize_loudness);
-                    let out_rel_gain = if in_norm > 1e-4 {
-                        (out_norm / in_norm).clamp(0.1, 4.0)
-                    } else {
-                        1.0
-                    };
-                    info!(
-                        "starting {:.1}s equal-power crossfade -> {} ({:.1}s)",
-                        remaining.max(0.5),
-                        next.video_id,
-                        next.track.duration_secs
-                    );
-                    pending_transition = Some(PendingTransition::new(pw, &old_track, &next));
-                    cur_cancel = next.cancel;
-                    install_active_cancel(active_cancel, &cur_cancel);
-                    active = Some(next.track);
-                    active_crossfade = Some(ActiveCrossfade {
-                        outgoing: old_track,
-                        total_frames: total_frames.max(1),
-                        mixed_frames: 0,
-                        out_rel_gain,
-                    });
+                    .is_some_and(|p| p.video_id == video_id)
+                    || self.prefetch.in_flight_vid.as_deref() == Some(video_id.as_str())
+                {
+                    return true;
+                }
+                self.prefetch.clear(true);
+                let tok = CancelToken::new();
+                self.prefetch.cancel = Some(tok.clone());
+                self.prefetch.in_flight_vid = Some(video_id.clone());
+
+                let client = self.client.clone();
+                let rt = self.rt_handle.clone();
+                let tx = self.prefetch_tx.clone();
+                self.rt_handle.spawn_blocking(move || {
+                    match ActiveTrack::open(&client, &rt, url, user_agent, tok.clone(), 0.0) {
+                        Ok(track) if !tok.is_cancelled() => {
+                            let _ = tx.send(PrefetchedTrack {
+                                video_id,
+                                track,
+                                loudness_db,
+                                cancel: tok,
+                            });
+                        }
+                        Err(err) if !tok.is_cancelled() => {
+                            debug!("next-track prefetch failed for {video_id}: {err:?}");
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            PlayerCmd::ClearPrefetch => self.prefetch.clear(true),
+            PlayerCmd::LoadUrl {
+                video_id,
+                url,
+                user_agent,
+                start_paused,
+                seek_secs,
+                loudness_db,
+            } => {
+                self.prefetch.drain(&self.prefetch_rx);
+                let my_load_gen = self.load_gen.load(Ordering::Acquire);
+                self.applied_seek_epoch = self.seek_epoch.load(Ordering::Acquire);
+                self.reset_playback_buffers();
+                self.active = None;
+                self.paused = start_paused;
+                self.dsp_cfg.track_loudness_db = loudness_db;
+
+                let reused_pref = (seek_secs <= 0.25
+                    && self
+                        .prefetch
+                        .ready
+                        .as_ref()
+                        .is_some_and(|p| p.video_id == video_id))
+                .then(|| self.prefetch.take_ready())
+                .flatten();
+                self.prefetch.clear(reused_pref.is_none());
+
+                let open_result = if let Some(pref) = reused_pref {
+                    debug!("instant-skip using prefetched track for {video_id}");
+                    self.install_cancel(pref.cancel);
+                    if self.dsp_cfg.track_loudness_db.is_none() {
+                        self.dsp_cfg.track_loudness_db = pref.loudness_db;
+                    }
+                    Ok(pref.track)
+                } else {
+                    self.emit_state(true);
+                    self.install_cancel(CancelToken::new());
+                    ActiveTrack::open(
+                        &self.client,
+                        &self.rt_handle,
+                        url,
+                        user_agent,
+                        self.cur_cancel.clone(),
+                        seek_secs,
+                    )
+                };
+
+                if my_load_gen != self.load_gen.load(Ordering::Acquire)
+                    || self.cur_cancel.is_cancelled()
+                {
+                    return true;
+                }
+
+                match open_result {
+                    Ok(track) => {
+                        if self.activate_track(track, Some(seek_secs.max(0.0))) {
+                            trim_heap();
+                            self.emit_state(false);
+                        }
+                    }
+                    Err(err) => self.emit_track_err(err, seek_secs.max(0.0)),
                 }
             }
-
-            if let (Some(track), Some(pw)) = (&mut active, &pw_out) {
-                while pw.shared.ring.available_write() >= 4096 {
-                    if let Some(xf) = active_crossfade.as_mut() {
-                        // Ensure incoming track has decoded PCM (with optional leading silence trim).
-                        if track.pending_offset >= track.pending_pcm.len() {
-                            if track.decoder_eof {
-                                active_crossfade = None;
-                                break;
-                            }
-                            match track.decode_next_packet() {
-                                Ok(true) => {
-                                    track.apply_silence_trim(trim_silence);
-                                    decoded_any = true;
-                                    continue;
-                                }
-                                Ok(false) => {
-                                    active_crossfade = None;
-                                    break;
-                                }
-                                Err(err) => {
-                                    let (pos, _) = track_pos_dur(track, pw);
-                                    emit_track_err(evt_tx, &cur_cancel, err, pos);
-                                    pw.clear_ring();
-                                    active = None;
-                                    active_crossfade = None;
-                                    pending_transition = None;
-                                    paused = true;
-                                    break;
-                                }
-                            }
+            PlayerCmd::SetPaused(p) => {
+                self.paused = p;
+                if let Some(pw) = &self.pw_out {
+                    pw.set_active(!self.paused && self.active.is_some());
+                }
+                self.emit_state(false);
+            }
+            PlayerCmd::Seek(secs) => {
+                self.applied_seek_epoch = self.seek_epoch.load(Ordering::Acquire);
+                self.reset_playback_buffers();
+                let res = self.active.as_mut().map(|t| t.seek(secs));
+                if let (Some(res), Some(pw)) = (res, &self.pw_out) {
+                    match res {
+                        Ok(_) => {
+                            pw.shared.played_frames.store(0, Ordering::Relaxed);
+                            pw.set_active(!self.paused);
+                            self.emit_state(false);
                         }
-
-                        // Ensure outgoing track has PCM if it hasn't hit EOF yet.
-                        if xf.outgoing.pending_offset >= xf.outgoing.pending_pcm.len()
-                            && !xf.outgoing.decoder_eof
-                        {
-                            match xf.outgoing.decode_next_packet() {
-                                Ok(true) => {
-                                    xf.outgoing.apply_silence_trim(trim_silence);
-                                    if xf.outgoing.pending_offset >= xf.outgoing.pending_pcm.len() {
-                                        continue;
-                                    }
-                                }
-                                Ok(false) | Err(_) => {
-                                    xf.outgoing.decoder_eof = true;
-                                }
-                            }
+                        Err(err @ TrackErr::Expired(_)) => {
+                            self.abort_track_on_err(err, secs.max(0.0));
                         }
-
-                        let ring_frames = pw.shared.ring.available_write() / 2;
-                        let in_frames = (track.pending_pcm.len() - track.pending_offset) / 2;
-                        let rem_fade = xf.total_frames.saturating_sub(xf.mixed_frames) as usize;
-                        let mut frames = ring_frames.min(in_frames).min(rem_fade);
-                        let out_avail =
-                            (xf.outgoing.pending_pcm.len() - xf.outgoing.pending_offset) / 2;
-                        if out_avail > 0 {
-                            frames = frames.min(out_avail);
+                        Err(TrackErr::Failed(e)) => {
+                            warn!("audio seek failed: {e}");
+                            pw.set_active(!self.paused);
                         }
-                        if frames == 0 {
-                            if rem_fade == 0 {
-                                active_crossfade = None;
-                                trim_heap();
-                            }
-                            break;
-                        }
+                    }
+                }
+            }
+            PlayerCmd::SetVolume(v) => {
+                self.dsp_cfg.volume = v.min(100);
+                self.dsp_cfg.apply(self.pw_out.as_ref());
+            }
+            PlayerCmd::SetMuted(m) => {
+                self.dsp_cfg.muted = m;
+                self.dsp_cfg.apply(self.pw_out.as_ref());
+            }
+            PlayerCmd::SetEq(new_eq) => {
+                self.dsp_cfg.eq = new_eq;
+                self.dsp_cfg.apply(self.pw_out.as_ref());
+            }
+            PlayerCmd::SetNormalizeLoudness(enabled) => {
+                self.dsp_cfg.normalize_loudness = enabled;
+                self.dsp_cfg.apply(self.pw_out.as_ref());
+            }
+            PlayerCmd::SetCrossfade(secs) => self.crossfade_secs = secs.min(12),
+            PlayerCmd::SetTrimSilence(enabled) => self.trim_silence = enabled,
+            PlayerCmd::Stop => {
+                self.prefetch.clear(true);
+                self.reset_playback_buffers();
+                if let Some(pw) = &self.pw_out {
+                    pw.shared.played_frames.store(0, Ordering::Relaxed);
+                }
+                self.active = None;
+                self.paused = true;
+                self.dsp_cfg.track_loudness_db = None;
+                trim_heap();
+                self.emit_state(false);
+            }
+            PlayerCmd::Shutdown => {
+                self.prefetch.clear(true);
+                return false;
+            }
+        }
+        true
+    }
 
-                        let in_slice = &track.pending_pcm
-                            [track.pending_offset..track.pending_offset + frames * 2];
-                        let out_slice = if out_avail >= frames {
-                            &xf.outgoing.pending_pcm[xf.outgoing.pending_offset
-                                ..xf.outgoing.pending_offset + frames * 2]
-                        } else {
-                            &[]
-                        };
+    fn maybe_start_crossfade(&mut self) {
+        if self.crossfade_secs == 0
+            || self.active_crossfade.is_some()
+            || self.pending_transition.is_some()
+        {
+            return;
+        }
+        let (Some(track), Some(pw)) = (&self.active, &self.pw_out) else {
+            return;
+        };
+        if track.decoder_eof
+            || track.duration_secs <= 4.0
+            || self
+                .prefetch
+                .ready
+                .as_ref()
+                .is_none_or(|p| p.track.sample_rate != pw.sample_rate)
+        {
+            return;
+        }
+        let effective_fade = f64::from(self.crossfade_secs).min(track.duration_secs * 0.35);
+        let remaining = (track.duration_secs - track.decoded_position_secs()).max(0.0);
+        if remaining > effective_fade {
+            return;
+        }
 
-                        let mixed = mix_crossfade_frames(
-                            out_slice,
-                            in_slice,
-                            &mut mix_buf,
-                            xf.mixed_frames,
-                            xf.total_frames,
-                            xf.out_rel_gain,
+        let next = self.prefetch.take_ready().unwrap();
+        let old_track = self.active.take().unwrap();
+        let total_frames = (remaining.max(0.5) * f64::from(pw.sample_rate)).round() as u64;
+        let out_norm = loudness_norm_gain(
+            self.dsp_cfg.track_loudness_db,
+            self.dsp_cfg.normalize_loudness,
+        );
+        let in_norm = loudness_norm_gain(next.loudness_db, self.dsp_cfg.normalize_loudness);
+        let out_rel_gain = if in_norm > 1e-4 {
+            (out_norm / in_norm).clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        info!(
+            "starting {:.1}s equal-power crossfade -> {} ({:.1}s)",
+            remaining.max(0.5),
+            next.video_id,
+            next.track.duration_secs
+        );
+        self.pending_transition = Some(PendingTransition::new(pw, &old_track, &next));
+        self.install_cancel(next.cancel);
+        self.active = Some(next.track);
+        self.active_crossfade = Some(ActiveCrossfade {
+            outgoing: old_track,
+            total_frames: total_frames.max(1),
+            mixed_frames: 0,
+            out_rel_gain,
+        });
+    }
+
+    fn decode_and_feed(&mut self) -> bool {
+        let mut decoded_any = false;
+        let mut decode_err: Option<(TrackErr, f64)> = None;
+
+        if let (Some(track), Some(pw)) = (&mut self.active, &self.pw_out) {
+            while pw.shared.ring.available_write() >= 4096 {
+                match track.ensure_pcm(self.trim_silence) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.active_crossfade = None;
+                        break;
+                    }
+                    Err(err) => {
+                        let (pos, _) = pos_dur(
+                            pw,
+                            track.seek_base_secs,
+                            track.duration_secs,
+                            track.sample_rate,
                         );
-                        let pushed = pw.shared.ring.push(&mix_buf[..mixed * 2]);
-                        let pushed_frames = pushed / 2;
-                        track.pending_offset += pushed;
-                        track.decoded_frames =
-                            track.decoded_frames.saturating_add(pushed_frames as u64);
-                        if out_avail >= frames {
-                            xf.outgoing.pending_offset += pushed;
-                            xf.outgoing.decoded_frames = xf
-                                .outgoing
-                                .decoded_frames
-                                .saturating_add(pushed_frames as u64);
-                        }
-                        xf.mixed_frames = xf.mixed_frames.saturating_add(pushed_frames as u64);
-                        decoded_any = true;
+                        decode_err = Some((err, pos));
+                        break;
+                    }
+                }
 
-                        if xf.mixed_frames >= xf.total_frames {
-                            active_crossfade = None;
+                if let Some(xf) = self.active_crossfade.as_mut() {
+                    if xf.outgoing.ensure_pcm(self.trim_silence).is_err() {
+                        xf.outgoing.decoder_eof = true;
+                    }
+                    let ring_frames = pw.shared.ring.available_write() / 2;
+                    let in_frames = track.pending().len() / 2;
+                    let rem_fade = xf.total_frames.saturating_sub(xf.mixed_frames) as usize;
+                    let mut frames = ring_frames.min(in_frames).min(rem_fade);
+                    let out_avail = xf.outgoing.pending().len() / 2;
+                    if out_avail > 0 {
+                        frames = frames.min(out_avail);
+                    }
+                    if frames == 0 {
+                        if rem_fade == 0 {
+                            self.active_crossfade = None;
                             trim_heap();
                         }
-                        if pushed == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    if track.pending_offset < track.pending_pcm.len() {
-                        let pushed = push_pending_pcm(track, pw);
-                        decoded_any = true;
-                        if pushed == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    if track.decoder_eof {
                         break;
                     }
 
-                    match track.decode_next_packet() {
-                        Ok(true) => {
-                            track.apply_silence_trim(trim_silence);
-                            decoded_any = true;
-                        }
-                        Ok(false) => {
-                            break;
-                        }
-                        Err(err) => {
-                            let (pos, _) = track_pos_dur(track, pw);
-                            emit_track_err(evt_tx, &cur_cancel, err, pos);
-                            pw.clear_ring();
-                            active = None;
-                            active_crossfade = None;
-                            pending_transition = None;
-                            paused = true;
-                            break;
-                        }
+                    let in_slice = &track.pending()[..frames * 2];
+                    let out_slice = if out_avail >= frames {
+                        &xf.outgoing.pending()[..frames * 2]
+                    } else {
+                        &[]
+                    };
+                    let mixed = mix_crossfade_frames(
+                        out_slice,
+                        in_slice,
+                        &mut self.mix_buf,
+                        xf.mixed_frames,
+                        xf.total_frames,
+                        xf.out_rel_gain,
+                    );
+                    let pushed = pw.shared.ring.push(&self.mix_buf[..mixed * 2]);
+                    track.consume_pending(pushed);
+                    if out_avail >= frames {
+                        xf.outgoing.consume_pending(pushed);
+                    }
+                    xf.mixed_frames = xf.mixed_frames.saturating_add((pushed / 2) as u64);
+                    decoded_any = true;
+                    if xf.mixed_frames >= xf.total_frames {
+                        self.active_crossfade = None;
+                        trim_heap();
+                    }
+                    if pushed == 0 {
+                        break;
+                    }
+                } else {
+                    let pushed = push_pending_pcm(track, pw);
+                    decoded_any = true;
+                    if pushed == 0 {
+                        break;
                     }
                 }
             }
+        }
 
-            // 2a. Check if a pending same-rate gapless boundary has been crossed in PipeWire.
-            if let (Some(tr), Some(pw)) = (&pending_transition, &pw_out) {
+        if let Some((err, pos)) = decode_err {
+            self.abort_track_on_err(err, pos);
+        }
+        decoded_any
+    }
+
+    fn run(&mut self) {
+        'outer: loop {
+            self.prefetch.drain(&self.prefetch_rx);
+
+            let mut first = if self.active.is_none() || self.paused {
+                match self.cmd_rx.recv_timeout(Duration::from_millis(120)) {
+                    Ok(c) => Some(c),
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'outer,
+                }
+            } else {
+                None
+            };
+            while let Some(cmd) = first.take().or_else(|| self.cmd_rx.try_recv().ok()) {
+                if !self.handle_cmd(cmd) {
+                    break 'outer;
+                }
+            }
+
+            if self.active.is_none() || self.pw_out.is_none() || self.paused {
+                continue;
+            }
+
+            self.maybe_start_crossfade();
+            let decoded_any = self.decode_and_feed();
+
+            // Check if a pending same-rate gapless boundary has been crossed in PipeWire.
+            if let (Some(tr), Some(pw)) = (&self.pending_transition, &self.pw_out) {
                 let played = pw.shared.played_frames.load(Ordering::Relaxed);
                 if played >= tr.boundary_frames {
-                    let tr = pending_transition.take().unwrap();
+                    let tr = self.pending_transition.take().unwrap();
                     let overshoot = played.saturating_sub(tr.boundary_frames);
                     pw.shared.played_frames.store(overshoot, Ordering::Relaxed);
-                    dsp_cfg.track_loudness_db = tr.new_loudness_db;
-                    pw.update_dsp(dsp_cfg.build(pw.sample_rate));
+                    self.dsp_cfg.track_loudness_db = tr.new_loudness_db;
+                    pw.update_dsp(self.dsp_cfg.build(pw.sample_rate));
                     info!(
                         "gapless transition -> {} ({:.1}s)",
                         tr.new_video_id, tr.new_duration
                     );
-                    let _ = evt_tx.send(PlayerEvent::GaplessTransition {
+                    let _ = self.evt_tx.send(PlayerEvent::GaplessTransition {
                         video_id: tr.new_video_id,
                         duration: tr.new_duration,
                     });
-                    emit_state(evt_tx, &active, &pw_out, &pending_transition, paused, false);
-                    last_state_emit = Instant::now();
+                    self.emit_state(false);
                 }
             }
 
-            // 2b. Handle decoder EOF: gapless handoff if prefetched, otherwise emit Ended on drain.
-            let at_decoder_eof = active
+            // Handle decoder EOF: gapless handoff if prefetched, otherwise emit Ended on drain.
+            let at_eof = self
+                .active
                 .as_ref()
-                .is_some_and(|t| t.decoder_eof && t.pending_offset >= t.pending_pcm.len());
-            if at_decoder_eof && pending_transition.is_none() {
+                .is_some_and(|t| t.decoder_eof && t.pending().is_empty());
+            if at_eof && self.pending_transition.is_none() {
                 if let (Some(pw), Some(next_sr)) = (
-                    &pw_out,
-                    prefetch.ready.as_ref().map(|p| p.track.sample_rate),
+                    &self.pw_out,
+                    self.prefetch.ready.as_ref().map(|p| p.track.sample_rate),
                 ) {
                     if next_sr == pw.sample_rate {
-                        // True sample-accurate gapless transition: feed Track B directly into the
-                        // active PipeWire ring right behind Track A's remaining buffered frames.
-                        let next = prefetch.take_ready().unwrap();
-                        let old = active.as_ref().unwrap();
-                        pending_transition = Some(PendingTransition::new(pw, old, &next));
-                        cur_cancel = next.cancel;
-                        install_active_cancel(active_cancel, &cur_cancel);
-                        active = Some(next.track);
+                        let next = self.prefetch.take_ready().unwrap();
+                        let old = self.active.as_ref().unwrap();
+                        self.pending_transition = Some(PendingTransition::new(pw, old, &next));
+                        self.install_cancel(next.cancel);
+                        self.active = Some(next.track);
                         continue 'outer;
                     } else if pw.shared.ring.available_read() == 0 {
-                        // Sample rate changed (e.g. 44.1 kHz AAC -> 48 kHz Opus): wait for drain,
-                        // then reopen PipeWire immediately with the already-buffered track.
-                        let mut next = prefetch.take_ready().unwrap();
-                        let sr = next.track.sample_rate;
-                        let new_dur = next.track.duration_secs;
-                        let new_vid = next.video_id;
-                        dsp_cfg.track_loudness_db = next.loudness_db;
-                        cur_cancel = next.cancel;
-                        install_active_cancel(active_cancel, &cur_cancel);
-
-                        let dsp = dsp_cfg.build(sr);
-                        pw_out = None;
-                        match PipeWireOut::open(sr, dsp, paused, Arc::clone(viz_tap)) {
-                            Ok(new_pw) => {
-                                let _ = prefill_ring(
-                                    &mut next.track,
-                                    &new_pw,
-                                    &cur_cancel,
-                                    trim_silence,
-                                );
-                                new_pw.shared.played_frames.store(0, Ordering::Relaxed);
-                                new_pw.set_active(!paused);
-                                pw_out = Some(new_pw);
-                                active = Some(next.track);
-                                info!("gapless transition (rate switch {sr} Hz) -> {new_vid}");
-                                let _ = evt_tx.send(PlayerEvent::GaplessTransition {
-                                    video_id: new_vid,
-                                    duration: new_dur,
-                                });
-                                emit_state(
-                                    evt_tx,
-                                    &active,
-                                    &pw_out,
-                                    &pending_transition,
-                                    paused,
-                                    false,
-                                );
-                                last_state_emit = Instant::now();
-                                continue 'outer;
-                            }
-                            Err(e) => {
-                                active = None;
-                                paused = true;
-                                let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
-                            }
+                        let next = self.prefetch.take_ready().unwrap();
+                        let (sr, new_dur, new_vid) = (
+                            next.track.sample_rate,
+                            next.track.duration_secs,
+                            next.video_id,
+                        );
+                        self.dsp_cfg.track_loudness_db = next.loudness_db;
+                        self.install_cancel(next.cancel);
+                        if self.activate_track(next.track, None) {
+                            info!("gapless transition (rate switch {sr} Hz) -> {new_vid}");
+                            let _ = self.evt_tx.send(PlayerEvent::GaplessTransition {
+                                video_id: new_vid,
+                                duration: new_dur,
+                            });
+                            self.emit_state(false);
+                            continue 'outer;
                         }
                     }
-                } else if let (Some(track), Some(pw)) = (&mut active, &pw_out)
+                } else if let (Some(track), Some(pw)) = (&mut self.active, &self.pw_out)
                     && !track.ended_emitted
                     && pw.shared.ring.available_read() == 0
                 {
                     track.ended_emitted = true;
                     pw.set_active(false);
-                    let _ = evt_tx.send(PlayerEvent::Ended);
-                    paused = true;
+                    let _ = self.evt_tx.send(PlayerEvent::Ended);
+                    self.paused = true;
                 }
             }
 
-            if last_state_emit.elapsed() >= Duration::from_millis(250)
-                && applied_seek_epoch == seek_epoch.load(Ordering::Acquire)
+            if self.last_state_emit.elapsed() >= Duration::from_millis(250)
+                && self.applied_seek_epoch == self.seek_epoch.load(Ordering::Acquire)
             {
-                emit_state(evt_tx, &active, &pw_out, &pending_transition, paused, false);
-                last_state_emit = Instant::now();
+                self.emit_state(false);
             }
 
-            // Pace loop when ring is topped up so CPU stays near 0%
-            if let Some(pw) = &pw_out
+            if let Some(pw) = &self.pw_out
                 && (!decoded_any || pw.shared.ring.available_write() < 4096)
             {
                 thread::sleep(Duration::from_millis(12));
             }
         }
-    }
 
-    drop(pw_out);
-    info!("native Rust audio player shut down");
+        self.pw_out = None;
+        info!("native Rust audio player shut down");
+    }
 }

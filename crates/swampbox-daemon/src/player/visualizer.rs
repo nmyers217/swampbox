@@ -3,20 +3,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use serde::Serialize;
 
-use super::ring::MonoSpscRing;
+use super::ring::SpscRing;
 
 /// Number of mono PCM samples per FFT window (~21.3 ms @ 48 kHz).
-pub const FFT_SIZE: usize = 1024;
+const FFT_SIZE: usize = 1024;
 /// Number of logarithmically spaced spectrum bars emitted to the UI.
-pub const SPECTRUM_BARS: usize = 24;
+const SPECTRUM_BARS: usize = 24;
 /// Number of waveform envelope points emitted to the UI.
-pub const WAVE_POINTS: usize = 32;
+const WAVE_POINTS: usize = 32;
 
 /// Lock-free bridge between the PipeWire RT audio callback and the async visualizer analyzer.
 pub struct VisualizerTap {
     enabled: AtomicBool,
     sample_rate: AtomicU32,
-    ring: MonoSpscRing,
+    ring: SpscRing<4_096>,
 }
 
 impl std::fmt::Debug for VisualizerTap {
@@ -39,40 +39,33 @@ impl VisualizerTap {
         Self {
             enabled: AtomicBool::new(false),
             sample_rate: AtomicU32::new(48_000),
-            ring: MonoSpscRing::new(),
+            ring: SpscRing::new(),
         }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
         let prev = self.enabled.swap(enabled, Ordering::Release);
         if !enabled && prev {
-            self.ring.drain_all();
+            self.ring.clear();
         }
     }
 
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
-    }
-
-    pub fn set_sample_rate(&self, sample_rate: u32) {
+    pub(crate) fn set_sample_rate(&self, sample_rate: u32) {
         self.sample_rate
             .store(sample_rate.max(8_000), Ordering::Relaxed);
     }
 
-    pub fn sample_rate(&self) -> u32 {
+    pub(crate) fn sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Relaxed)
     }
 
     /// Called from the PipeWire real-time audio thread.
     /// Strictly lock-free, allocation-free, and a single atomic load when disabled.
     #[inline]
-    pub fn push_stereo(&self, interleaved: &[f32], cur_gain: f32) {
+    pub(crate) fn push_stereo(&self, interleaved: &[f32], cur_gain: f32) {
         if !self.enabled.load(Ordering::Relaxed) || interleaved.is_empty() {
             return;
         }
-        // Compensate for user volume attenuation so the visualizer stays lively at low volumes,
-        // while dropping cleanly to 0 when muted or at 0% volume.
         let scale = if cur_gain > 0.008 {
             (1.0 / cur_gain).min(16.0)
         } else {
@@ -81,7 +74,7 @@ impl VisualizerTap {
         self.ring.push_stereo_mono(interleaved, scale);
     }
 
-    pub fn pop_mono(&self, dst: &mut [f32]) -> usize {
+    pub(crate) fn pop_mono(&self, dst: &mut [f32]) -> usize {
         self.ring.pop(dst)
     }
 }
@@ -104,6 +97,25 @@ impl VisualizerFrame {
     }
 }
 
+fn smooth_u8(cur: &mut f32, target: f32, attack: f32, release: f32) -> u8 {
+    let alpha = if target > *cur { attack } else { release };
+    let next = *cur + (target - *cur) * alpha;
+    *cur = if next < 0.008 { 0.0 } else { next };
+    (*cur * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+fn decay_u8<const N: usize>(smooth: &mut [f32; N], factor: f32) -> [u8; N] {
+    let mut out = [0u8; N];
+    for (dst, s) in out.iter_mut().zip(smooth.iter_mut()) {
+        *s *= factor;
+        if *s < 0.01 {
+            *s = 0.0;
+        }
+        *dst = (*s * 100.0).round().clamp(0.0, 100.0) as u8;
+    }
+    out
+}
+
 /// Stateful FFT spectrum + waveform envelope analyzer.
 /// Zero heap allocations after construction.
 pub struct VisualizerAnalyzer {
@@ -113,7 +125,6 @@ pub struct VisualizerAnalyzer {
     fft_im: [f32; FFT_SIZE],
     smooth_bars: [f32; SPECTRUM_BARS],
     smooth_wave: [f32; WAVE_POINTS],
-    drain_buf: [f32; 2048],
 }
 
 impl std::fmt::Debug for VisualizerAnalyzer {
@@ -142,146 +153,95 @@ impl VisualizerAnalyzer {
             fft_im: [0.0; FFT_SIZE],
             smooth_bars: [0.0; SPECTRUM_BARS],
             smooth_wave: [0.0; WAVE_POINTS],
-            drain_buf: [0.0; 2048],
         }
     }
 
     /// Pull any newly played samples from `tap`, update the sliding window, and compute a frame.
     /// If no new audio arrived (e.g. paused), smoothly decays the bars and waveform toward zero.
     pub fn tick(&mut self, tap: &VisualizerTap) -> VisualizerFrame {
+        let mut drain_buf = [0.0f32; FFT_SIZE];
         let mut total_read = 0usize;
         loop {
-            let n = tap.pop_mono(&mut self.drain_buf);
+            let n = tap.pop_mono(&mut drain_buf);
             if n == 0 {
                 break;
             }
             total_read += n;
-            push_history(&mut self.history, &self.drain_buf[..n]);
-            if n < self.drain_buf.len() {
+            push_history(&mut self.history, &drain_buf[..n]);
+            if n < drain_buf.len() {
                 break;
             }
         }
 
         if total_read == 0 {
-            return self.decay_frame();
+            return VisualizerFrame {
+                bars: decay_u8(&mut self.smooth_bars, 0.72),
+                wave: decay_u8(&mut self.smooth_wave, 0.70),
+            };
         }
 
         self.analyze_window(tap.sample_rate())
     }
 
-    /// Directly feed mono samples (useful for unit tests).
     #[cfg(test)]
     pub fn feed_samples(&mut self, samples: &[f32], sample_rate: u32) -> VisualizerFrame {
         push_history(&mut self.history, samples);
         self.analyze_window(sample_rate)
     }
 
-    fn decay_frame(&mut self) -> VisualizerFrame {
-        let mut bars = [0u8; SPECTRUM_BARS];
-        for (i, s) in self.smooth_bars.iter_mut().enumerate() {
-            *s *= 0.72;
-            if *s < 0.01 {
-                *s = 0.0;
-            }
-            bars[i] = (*s * 100.0).round().clamp(0.0, 100.0) as u8;
-        }
-        let mut wave = [0u8; WAVE_POINTS];
-        for (i, s) in self.smooth_wave.iter_mut().enumerate() {
-            *s *= 0.70;
-            if *s < 0.01 {
-                *s = 0.0;
-            }
-            wave[i] = (*s * 100.0).round().clamp(0.0, 100.0) as u8;
-        }
-        VisualizerFrame { bars, wave }
-    }
-
     fn analyze_window(&mut self, sample_rate: u32) -> VisualizerFrame {
-        // 1. Apply Hann window into FFT buffer
         for i in 0..FFT_SIZE {
             self.fft_re[i] = self.history[i] * self.window[i];
             self.fft_im[i] = 0.0;
         }
-
-        // 2. Compute in-place radix-2 Cooley-Tukey FFT
         fft_in_place(&mut self.fft_re, &mut self.fft_im);
 
-        // 3. Map positive-frequency FFT bins into logarithmically spaced bars
         let sr = (sample_rate.max(8_000)) as f32;
-        let nyquist = sr * 0.5;
         let f_min = 45.0f32;
-        let f_max = 16_000.0f32.min(nyquist * 0.92).max(f_min * 2.0);
+        let f_max = 16_000.0f32.min(sr * 0.46).max(f_min * 2.0);
         let log_ratio = (f_max / f_min).ln();
         let half = FFT_SIZE / 2;
-        // Compensate for Hann window coherent gain (0.5) and FFT_SIZE/2 normalization.
         let norm = 4.0 / (FFT_SIZE as f32);
 
-        let mut raw_bars = [0.0f32; SPECTRUM_BARS];
-        for (b, slot) in raw_bars.iter_mut().enumerate() {
+        let mut bars = [0u8; SPECTRUM_BARS];
+        for (b, (dst, smooth)) in bars.iter_mut().zip(self.smooth_bars.iter_mut()).enumerate() {
             let t0 = (b as f32) / (SPECTRUM_BARS as f32);
             let t1 = ((b + 1) as f32) / (SPECTRUM_BARS as f32);
             let f0 = f_min * (log_ratio * t0).exp();
             let f1 = f_min * (log_ratio * t1).exp();
 
-            let mut bin0 = ((f0 * (FFT_SIZE as f32)) / sr).floor() as usize;
-            let mut bin1 = ((f1 * (FFT_SIZE as f32)) / sr).ceil() as usize;
-            bin0 = bin0.clamp(1, half - 1);
-            bin1 = bin1.clamp(bin0 + 1, half);
+            let bin0 = ((f0 * (FFT_SIZE as f32)) / sr)
+                .floor()
+                .clamp(1.0, (half - 1) as f32) as usize;
+            let bin1 = ((f1 * (FFT_SIZE as f32)) / sr)
+                .ceil()
+                .clamp((bin0 + 1) as f32, half as f32) as usize;
 
-            // RMS magnitude across bins in this band
-            let mut sum_sq = 0.0f32;
-            let count = (bin1 - bin0) as f32;
-            for k in bin0..bin1 {
-                let re = self.fft_re[k];
-                let im = self.fft_im[k];
-                sum_sq += re * re + im * im;
-            }
-            let mag = (sum_sq / count).sqrt() * norm;
-
-            // Convert to dBFS with gentle visual treble tilt (+6 dB across full range)
+            let sum_sq: f32 = (bin0..bin1)
+                .map(|k| self.fft_re[k].mul_add(self.fft_re[k], self.fft_im[k] * self.fft_im[k]))
+                .sum();
+            let mag = (sum_sq / (bin1 - bin0) as f32).sqrt() * norm;
             let db = if mag > 1e-6 {
                 20.0 * mag.log10() + 6.0 * t0
             } else {
                 -100.0
             };
-            // Map [-52 dB .. -4 dB] -> [0.0 .. 1.0]
             let level = ((db + 52.0) / 48.0).clamp(0.0, 1.0);
-            *slot = level;
+            *dst = smooth_u8(smooth, level, 0.68, 0.24);
         }
 
-        // Smooth attack / release ballistics
-        let mut bars = [0u8; SPECTRUM_BARS];
-        for (i, &target) in raw_bars.iter().enumerate() {
-            let cur = self.smooth_bars[i];
-            let alpha = if target > cur { 0.68 } else { 0.24 };
-            let next = cur + (target - cur) * alpha;
-            self.smooth_bars[i] = if next < 0.008 { 0.0 } else { next };
-            bars[i] = (self.smooth_bars[i] * 100.0).round().clamp(0.0, 100.0) as u8;
-        }
-
-        // 4. Compute 32-point waveform envelope from the sliding window
-        let chunk_len = FFT_SIZE / WAVE_POINTS; // 32 samples per point
+        let chunk_len = FFT_SIZE / WAVE_POINTS;
         let mut wave = [0u8; WAVE_POINTS];
-        for (i, slot) in wave.iter_mut().enumerate() {
-            let start = i * chunk_len;
-            let slice = &self.history[start..start + chunk_len];
-            let mut peak = 0.0f32;
-            let mut sum_sq = 0.0f32;
+        for (i, (dst, smooth)) in wave.iter_mut().zip(self.smooth_wave.iter_mut()).enumerate() {
+            let slice = &self.history[i * chunk_len..(i + 1) * chunk_len];
+            let (mut peak, mut sum_sq) = (0.0f32, 0.0f32);
             for &s in slice {
-                let a = s.abs();
-                if a > peak {
-                    peak = a;
-                }
+                peak = peak.max(s.abs());
                 sum_sq += s * s;
             }
             let rms = (sum_sq / (chunk_len as f32)).sqrt();
-            // Blend RMS and peak with soft perceptual curve so quiet passages still breathe
             let amp = (0.55 * peak + 0.45 * rms).clamp(0.0, 1.0).powf(0.65);
-            let cur = self.smooth_wave[i];
-            let alpha = if amp > cur { 0.72 } else { 0.28 };
-            let next = cur + (amp - cur) * alpha;
-            self.smooth_wave[i] = if next < 0.008 { 0.0 } else { next };
-            *slot = (self.smooth_wave[i] * 100.0).round().clamp(0.0, 100.0) as u8;
+            *dst = smooth_u8(smooth, amp, 0.72, 0.28);
         }
 
         VisualizerFrame { bars, wave }
@@ -290,8 +250,7 @@ impl VisualizerAnalyzer {
 
 fn push_history(history: &mut [f32; FFT_SIZE], samples: &[f32]) {
     if samples.len() >= FFT_SIZE {
-        let tail = &samples[samples.len() - FFT_SIZE..];
-        history.copy_from_slice(tail);
+        history.copy_from_slice(&samples[samples.len() - FFT_SIZE..]);
     } else if !samples.is_empty() {
         let shift = samples.len();
         history.copy_within(shift..FFT_SIZE, 0);
@@ -305,7 +264,6 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
     debug_assert_eq!(n, im.len());
     debug_assert!(n.is_power_of_two());
 
-    // Bit-reversal permutation
     let mut j = 0usize;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -320,21 +278,17 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
         }
     }
 
-    // Cooley-Tukey butterfly stages
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
         let angle = -2.0 * PI / (len as f32);
-        let w_step_re = angle.cos();
-        let w_step_im = angle.sin();
+        let (w_step_im, w_step_re) = angle.sin_cos();
 
         let mut i = 0usize;
         while i < n {
-            let mut w_re = 1.0f32;
-            let mut w_im = 0.0f32;
+            let (mut w_re, mut w_im) = (1.0f32, 0.0f32);
             for k in 0..half {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
+                let (u_re, u_im) = (re[i + k], im[i + k]);
                 let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
                 let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
 
@@ -343,10 +297,10 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
                 re[i + k + half] = u_re - v_re;
                 im[i + k + half] = u_im - v_im;
 
-                let next_w_re = w_re * w_step_re - w_im * w_step_im;
-                let next_w_im = w_re * w_step_im + w_im * w_step_re;
-                w_re = next_w_re;
-                w_im = next_w_im;
+                (w_re, w_im) = (
+                    w_re * w_step_re - w_im * w_step_im,
+                    w_re * w_step_im + w_im * w_step_re,
+                );
             }
             i += len;
         }
@@ -376,11 +330,7 @@ mod tests {
             .max_by_key(|(_, v)| **v)
             .map(|(i, _)| i)
             .unwrap();
-        assert!(
-            bass_peak_idx <= 4,
-            "90 Hz should peak in low bars, got idx {bass_peak_idx}: {:?}",
-            bass_frame.bars
-        );
+        assert!(bass_peak_idx <= 4);
         assert!(bass_frame.bars[bass_peak_idx] > 40);
         assert!(bass_frame.bars[SPECTRUM_BARS - 1] < 10);
 
@@ -394,11 +344,7 @@ mod tests {
             .max_by_key(|(_, v)| **v)
             .map(|(i, _)| i)
             .unwrap();
-        assert!(
-            (12..=17).contains(&mid_peak_idx),
-            "2 kHz should peak in upper-mid bars, got idx {mid_peak_idx}: {:?}",
-            mid_frame.bars
-        );
+        assert!((12..=17).contains(&mid_peak_idx));
         assert!(mid_frame.bars[mid_peak_idx] > 40);
         assert!(mid_frame.bars[0] < 10);
         assert!(mid_frame.wave.iter().all(|&w| w > 25));
@@ -409,24 +355,20 @@ mod tests {
         let tap = VisualizerTap::new();
         let stereo = vec![0.4f32; 512];
 
-        // Disabled tap ignores pushed samples
         tap.push_stereo(&stereo, 1.0);
         let mut out = vec![0.0f32; 256];
         assert_eq!(tap.pop_mono(&mut out), 0);
 
-        // Enabled tap compensates for low volume gain
         tap.set_enabled(true);
         tap.push_stereo(&[0.05, 0.05, -0.05, -0.05], 0.1);
         assert_eq!(tap.pop_mono(&mut out), 2);
         assert!((out[0] - 0.5).abs() < 1e-5);
         assert!((out[1] + 0.5).abs() < 1e-5);
 
-        // Muted (cur_gain == 0) writes zeros
         tap.push_stereo(&[0.5, 0.5], 0.0);
         assert_eq!(tap.pop_mono(&mut out), 1);
         assert!(out[0].abs() < 1e-6);
 
-        // Analyzer decays cleanly to silence
         let mut analyzer = VisualizerAnalyzer::new();
         let tone = sine_wave(440.0, 48_000, FFT_SIZE, 0.5);
         let active = analyzer.feed_samples(&tone, 48_000);
@@ -436,9 +378,6 @@ mod tests {
         for _ in 0..25 {
             frame = analyzer.tick(&tap);
         }
-        assert!(
-            frame.is_silent(),
-            "expected decay to silence, got {frame:?}"
-        );
+        assert!(frame.is_silent());
     }
 }

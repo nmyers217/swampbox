@@ -31,7 +31,7 @@ unsafe extern "C" {
 }
 
 pub(crate) struct SharedAudio {
-    pub(crate) ring: SpscRing,
+    pub(crate) ring: SpscRing<65_536>,
     dsp_params: Mutex<DspParams>,
     dsp_version: AtomicU64,
     pub(crate) played_frames: AtomicU64,
@@ -133,7 +133,7 @@ impl PipeWireOut {
 
     pub(crate) fn clear_ring(&self) {
         self.set_active(false);
-        self.shared.ring.clear_when_stopped();
+        self.shared.ring.clear();
     }
 }
 

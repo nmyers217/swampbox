@@ -14,26 +14,32 @@ use tokio::sync::Notify;
 const HTTP_CHUNK_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone)]
-pub(crate) struct CancelToken {
-    pub(crate) flag: Arc<AtomicBool>,
-    pub(crate) notify: Arc<Notify>,
-}
+pub(crate) struct CancelToken(Arc<(AtomicBool, Notify)>);
 
 impl CancelToken {
     pub(crate) fn new() -> Self {
-        Self {
-            flag: Arc::new(AtomicBool::new(false)),
-            notify: Arc::new(Notify::new()),
-        }
+        Self(Arc::new((AtomicBool::new(false), Notify::new())))
     }
 
     pub(crate) fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        self.0.0.store(true, Ordering::Release);
+        self.0.1.notify_waiters();
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+        self.0.0.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.0.1.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -41,6 +47,20 @@ impl CancelToken {
 pub(crate) enum TrackErr {
     Expired(String),
     Failed(SwampboxError),
+}
+
+impl TrackErr {
+    pub(crate) fn failed(msg: impl Into<String>) -> Self {
+        Self::Failed(SwampboxError::new(ErrorCode::AudioFailed, msg))
+    }
+
+    pub(crate) fn from_io(ctx: &str, err: &io::Error) -> Self {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            Self::Expired(format!("{ctx}: {err}"))
+        } else {
+            Self::failed(format!("{ctx}: {err}"))
+        }
+    }
 }
 
 fn cancelled_io_err() -> io::Error {
@@ -54,25 +74,12 @@ fn is_expired_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE
 }
 
-async fn wait_cancelled(cancel: &AtomicBool, notify: &Notify) {
-    loop {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if cancel.load(Ordering::Acquire) {
-            return;
-        }
-        notified.await;
-    }
-}
-
 pub(crate) struct HttpRangeSource {
     client: reqwest::Client,
     rt: TokioHandle,
     url: String,
     user_agent: String,
-    cancel: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    cancel: CancelToken,
     pos: u64,
     total_len: Option<u64>,
     buf: Vec<u8>,
@@ -85,8 +92,7 @@ impl HttpRangeSource {
         rt: TokioHandle,
         url: String,
         user_agent: String,
-        cancel: Arc<AtomicBool>,
-        cancel_notify: Arc<Notify>,
+        cancel: CancelToken,
     ) -> std::result::Result<Self, TrackErr> {
         let mut src = Self {
             client,
@@ -94,27 +100,18 @@ impl HttpRangeSource {
             url,
             user_agent,
             cancel,
-            cancel_notify,
             pos: 0,
             total_len: None,
             buf: Vec::new(),
             buf_start: 0,
         };
-        src.fetch_chunk(0).map_err(|e| {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                TrackErr::Expired(format!("stream open failed: {e}"))
-            } else {
-                TrackErr::Failed(SwampboxError::new(
-                    ErrorCode::AudioFailed,
-                    format!("stream open failed: {e}"),
-                ))
-            }
-        })?;
+        src.fetch_chunk(0)
+            .map_err(|e| TrackErr::from_io("stream open failed", &e))?;
         Ok(src)
     }
 
     fn fetch_chunk(&mut self, offset: u64) -> io::Result<()> {
-        if self.cancel.load(Ordering::Acquire) {
+        if self.cancel.is_cancelled() {
             return Err(cancelled_io_err());
         }
         if let Some(total) = self.total_len
@@ -133,18 +130,17 @@ impl HttpRangeSource {
 
         let mut last_err: Option<io::Error> = None;
         for attempt in 0..3u8 {
-            if self.cancel.load(Ordering::Acquire) {
+            if self.cancel.is_cancelled() {
                 return Err(cancelled_io_err());
             }
 
             let cancel = &self.cancel;
-            let cancel_notify = &self.cancel_notify;
             let res = self.rt.block_on(async {
                 let fetch_fut = async {
                     let resp = self
                         .client
                         .get(&self.url)
-                        .timeout(std::time::Duration::from_secs(20))
+                        .timeout(Duration::from_secs(20))
                         .header(USER_AGENT, &self.user_agent)
                         .header(RANGE, &range_hdr)
                         .send()
@@ -171,14 +167,14 @@ impl HttpRangeSource {
                             .and_then(|v| v.to_str().ok()),
                     )
                     .or_else(|| {
-                        if status == reqwest::StatusCode::OK {
-                            resp.headers()
-                                .get(CONTENT_LENGTH)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|s| s.parse::<u64>().ok())
-                        } else {
-                            None
-                        }
+                        (status == reqwest::StatusCode::OK)
+                            .then(|| {
+                                resp.headers()
+                                    .get(CONTENT_LENGTH)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.parse::<u64>().ok())
+                            })
+                            .flatten()
                     });
 
                     let bytes = resp
@@ -190,7 +186,7 @@ impl HttpRangeSource {
 
                 tokio::select! {
                     biased;
-                    () = wait_cancelled(cancel, cancel_notify) => Err(cancelled_io_err()),
+                    () = cancel.cancelled() => Err(cancelled_io_err()),
                     out = fetch_fut => out,
                 }
             });
@@ -204,9 +200,7 @@ impl HttpRangeSource {
                     self.buf_start = offset;
                     return Ok(());
                 }
-                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
-                    return Err(e);
-                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(e),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                     warn!("HTTP range fetch rejected (expired stream URL): {e}");
                     return Err(e);
@@ -219,7 +213,7 @@ impl HttpRangeSource {
                         let aborted = self.rt.block_on(async {
                             tokio::select! {
                                 biased;
-                                () = wait_cancelled(cancel, cancel_notify) => true,
+                                () = cancel.cancelled() => true,
                                 () = tokio::time::sleep(backoff) => false,
                             }
                         });
@@ -236,9 +230,7 @@ impl HttpRangeSource {
 }
 
 fn parse_content_range_total(hdr: Option<&str>) -> Option<u64> {
-    let s = hdr?;
-    let (_, total) = s.rsplit_once('/')?;
-    total.trim().parse::<u64>().ok()
+    hdr?.rsplit_once('/')?.1.trim().parse::<u64>().ok()
 }
 
 impl Read for HttpRangeSource {
@@ -246,7 +238,7 @@ impl Read for HttpRangeSource {
         if out.is_empty() {
             return Ok(0);
         }
-        if self.cancel.load(Ordering::Acquire) {
+        if self.cancel.is_cancelled() {
             return Err(cancelled_io_err());
         }
 
@@ -254,7 +246,6 @@ impl Read for HttpRangeSource {
         if self.pos < self.buf_start || self.pos >= buf_end {
             self.fetch_chunk(self.pos)?;
         }
-
         if self.buf.is_empty() {
             return Ok(0);
         }
@@ -272,22 +263,12 @@ impl Seek for HttpRangeSource {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
         let next = match style {
             SeekFrom::Start(p) => p,
-            SeekFrom::Current(d) => {
-                if d >= 0 {
-                    self.pos.saturating_add(d as u64)
-                } else {
-                    self.pos.saturating_sub(d.unsigned_abs())
-                }
-            }
+            SeekFrom::Current(d) => self.pos.saturating_add_signed(d),
             SeekFrom::End(d) => {
                 let total = self.total_len.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::Unsupported, "unknown stream length")
                 })?;
-                if d >= 0 {
-                    total.saturating_add(d as u64)
-                } else {
-                    total.saturating_sub(d.unsigned_abs())
-                }
+                total.saturating_add_signed(d)
             }
         };
         self.pos = next;
@@ -343,14 +324,14 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel = CancelToken::new();
+        cancel.cancel();
         let src = HttpRangeSource {
             client: reqwest::Client::new(),
             rt: rt.handle().clone(),
             url: "http://127.0.0.1:1/unused".to_string(),
             user_agent: "test".to_string(),
             cancel,
-            cancel_notify: Arc::new(Notify::new()),
             pos: 0,
             total_len: Some(1024),
             buf: Vec::new(),

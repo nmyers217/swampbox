@@ -20,7 +20,7 @@ pub enum MprisCommand {
     SetVolume(u8),
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct MprisState {
     pub playing: bool,
     pub has_track: bool,
@@ -125,8 +125,7 @@ impl Drop for MprisBus {
 }
 
 fn to_cstr(s: &str) -> CString {
-    let clean = s.replace('\0', "");
-    CString::new(clean).unwrap_or_default()
+    CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap_or_default())
 }
 
 fn apply_state(raw: *mut MprisRaw, s: &MprisState) {
@@ -207,23 +206,16 @@ impl MprisHandle {
             // Drain any initial handshake messages before waiting.
             while unsafe { swampbox_mpris_process(async_fd.get_ref().raw) } > 0 {}
 
-            loop {
+            'mpris: loop {
                 tokio::select! {
                     ready = async_fd.readable() => {
                         let Ok(mut guard) = ready else { break };
-                        let mut err = false;
                         loop {
-                            let r = unsafe { swampbox_mpris_process(async_fd.get_ref().raw) };
-                            if r < 0 {
-                                err = true;
-                                break;
+                            match unsafe { swampbox_mpris_process(async_fd.get_ref().raw) } {
+                                ..0 => break 'mpris,
+                                0 => break,
+                                _ => {}
                             }
-                            if r == 0 {
-                                break;
-                            }
-                        }
-                        if err {
-                            break;
                         }
                         guard.clear_ready();
                     }
