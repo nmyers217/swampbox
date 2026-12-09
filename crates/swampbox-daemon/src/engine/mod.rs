@@ -762,6 +762,7 @@ impl EngineController {
 
         if rewrite_art {
             self.0.art.rewrite_json(&mut out);
+            crate::trim_heap();
         }
         Ok(out)
     }

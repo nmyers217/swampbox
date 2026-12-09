@@ -3,13 +3,11 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=src/pw_shim.c");
     println!("cargo:rerun-if-changed=src/mpris_shim.c");
-    println!("cargo:rerun-if-changed=src/curl_shim.c");
 
     let mut build = cc::Build::new();
     build
         .file("src/pw_shim.c")
         .file("src/mpris_shim.c")
-        .file("src/curl_shim.c")
         .warnings(true);
 
     if let Ok(output) = Command::new("pkg-config")
@@ -35,5 +33,4 @@ fn main() {
     println!("cargo:rustc-link-lib=pipewire-0.3");
     println!("cargo:rustc-link-lib=opus");
     println!("cargo:rustc-link-lib=systemd");
-    println!("cargo:rustc-link-lib=curl");
 }

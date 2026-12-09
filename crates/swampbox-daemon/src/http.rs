@@ -1,26 +1,33 @@
-#![allow(unsafe_code)]
-
-use std::collections::VecDeque;
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
+use std::collections::HashMap;
 use std::fmt;
-use std::fs::File;
-use std::io::Write;
+use std::io::Read as _;
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use log::{debug, warn};
+use flate2::read::GzDecoder;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::oneshot;
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
-use crate::trim_heap;
-
-/// Exit the shared `curl_multi` worker thread after this much idle time so a paused daemon
-/// releases its OS thread and libcurl connection/TLS caches.
-const CURL_WORKER_IDLE_EXIT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const POOL_MAX_PER_HOST: usize = 4;
+const POOL_MAX_TOTAL: usize = 12;
+const MAX_REDIRECTS: usize = 10;
+const MAX_HEADERS: usize = 128;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 
 /// Characters left unencoded in query values (RFC 3986 unreserved: A-Z a-z 0-9 - . _ ~).
 const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -29,58 +36,53 @@ const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-#[repr(C)]
-struct SbCurlMulti {
-    _private: [u8; 0],
+enum RawStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
 }
 
-#[repr(C)]
-struct SbCurlReq {
-    _private: [u8; 0],
+impl AsyncRead for RawStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+        }
+    }
 }
 
-type WriteCb = unsafe extern "C" fn(*const u8, usize, *mut c_void) -> usize;
-type HeaderCb = unsafe extern "C" fn(*const u8, usize, *mut c_void) -> usize;
-type CancelCb = unsafe extern "C" fn(*mut c_void) -> c_int;
+impl AsyncWrite for RawStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
 
-unsafe extern "C" {
-    fn sb_curl_multi_new() -> *mut SbCurlMulti;
-    fn sb_curl_multi_free(m: *mut SbCurlMulti);
-    fn sb_curl_multi_wakeup(m: *mut SbCurlMulti);
-    fn sb_curl_multi_add(
-        m: *mut SbCurlMulti,
-        url: *const c_char,
-        is_post: c_int,
-        headers: *const *const c_char,
-        header_count: usize,
-        body: *const u8,
-        body_len: usize,
-        timeout_ms: c_long,
-        write_cb: WriteCb,
-        header_cb: HeaderCb,
-        cancel_cb: CancelCb,
-        userdata: *mut c_void,
-    ) -> *mut SbCurlReq;
-    fn sb_curl_multi_perform(m: *mut SbCurlMulti) -> c_int;
-    fn sb_curl_multi_poll(m: *mut SbCurlMulti, timeout_ms: c_int) -> c_int;
-    fn sb_curl_multi_pop_done(
-        m: *mut SbCurlMulti,
-        out_userdata: *mut *mut c_void,
-        out_http_status: *mut c_long,
-        out_curl_code: *mut c_int,
-        out_is_timeout: *mut c_int,
-        err_buf: *mut c_char,
-        err_buf_len: usize,
-    ) -> c_int;
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-struct MultiPtr(*mut SbCurlMulti);
-
-// SAFETY: `SbCurlMulti` is driven exclusively by the single HTTP worker thread; only
-// `sb_curl_multi_wakeup` (documented thread-safe by libcurl) is called from other threads
-// while holding `HttpInner::worker` so the pointer is guaranteed live.
-unsafe impl Send for MultiPtr {}
+type Conn = BufReader<RawStream>;
+type PoolKey = (bool, String, u16);
 
 #[derive(Debug, Clone)]
 pub struct HttpError {
@@ -91,6 +93,42 @@ pub struct HttpError {
 }
 
 impl HttpError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timeout: false,
+            cancelled: false,
+            limit_exceeded: false,
+        }
+    }
+
+    fn timeout(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            timeout: true,
+            cancelled: false,
+            limit_exceeded: false,
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self {
+            message: "cancelled".to_string(),
+            timeout: false,
+            cancelled: true,
+            limit_exceeded: false,
+        }
+    }
+
+    fn limit_exceeded() -> Self {
+        Self {
+            message: "response exceeds size limit".to_string(),
+            timeout: false,
+            cancelled: false,
+            limit_exceeded: true,
+        }
+    }
+
     pub fn is_timeout(&self) -> bool {
         self.timeout
     }
@@ -152,57 +190,101 @@ pub struct DownloadOutcome {
     pub written: u64,
 }
 
-enum BodySink {
-    Memory {
-        buf: Vec<u8>,
-        max_bytes: Option<usize>,
-    },
-    File {
-        path: PathBuf,
-        file: Option<File>,
-        written: u64,
-        max_bytes: u64,
-        io_err: Option<String>,
-    },
-}
-
-struct TransferCtx {
-    sink: BodySink,
-    headers: Vec<(String, String)>,
-    last_status: u16,
-    cancel_fn: Option<Box<dyn Fn() -> bool + Send>>,
-    aborted_limit: bool,
-    aborted_cancel: bool,
-    aborted_non_2xx: bool,
-    done_tx: Option<oneshot::Sender<std::result::Result<CompletedTransfer, HttpError>>>,
-}
-
-enum CompletedTransfer {
-    Memory(HttpResponse),
-    File(DownloadOutcome),
-}
-
-struct HttpJob {
-    url: String,
-    is_post: bool,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    timeout_ms: c_long,
-    ctx: Box<TransferCtx>,
-}
-
-struct WorkerSlot {
-    multi: MultiPtr,
-    queue: VecDeque<HttpJob>,
-}
-
 struct HttpInner {
-    worker: Mutex<Option<WorkerSlot>>,
+    tls: OnceLock<TlsConnector>,
+    pool: Mutex<HashMap<PoolKey, Vec<(Conn, Instant)>>>,
 }
 
 impl fmt::Debug for HttpInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpInner").finish_non_exhaustive()
+    }
+}
+
+impl HttpInner {
+    fn tls_connector(&self) -> TlsConnector {
+        self.tls
+            .get_or_init(|| {
+                let mut roots = RootCertStore::empty();
+                let loaded = rustls_native_certs::load_native_certs();
+                for cert in loaded.certs {
+                    let _ = roots.add(cert);
+                }
+                #[allow(deprecated)] // ring avoids aws-lc-rs C/CMake build bloat
+                let provider = rustls::crypto::ring::default_provider();
+                let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+                    .with_safe_default_protocol_versions()
+                    .expect("valid TLS protocol versions")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+                TlsConnector::from(Arc::new(cfg))
+            })
+            .clone()
+    }
+
+    fn take_pooled(&self, key: &PoolKey) -> Option<Conn> {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let entries = pool.get_mut(key)?;
+        while let Some((conn, ts)) = entries.pop() {
+            if now.duration_since(ts) < POOL_IDLE_TTL {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    fn put_pooled(&self, key: PoolKey, conn: Conn) {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        pool.retain(|_, list| {
+            list.retain(|(_, ts)| now.duration_since(*ts) < POOL_IDLE_TTL);
+            !list.is_empty()
+        });
+        let total: usize = pool.values().map(Vec::len).sum();
+        if total >= POOL_MAX_TOTAL {
+            return;
+        }
+        let entries = pool.entry(key).or_default();
+        if entries.len() < POOL_MAX_PER_HOST {
+            entries.push((conn, now));
+        }
+    }
+
+    async fn connect(&self, https: bool, host: &str, port: u16) -> Result<Conn, HttpError> {
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| HttpError::timeout(format!("connect {host}:{port} timed out")))?
+            .map_err(|e| HttpError::new(format!("connect {host}:{port}: {e}")))?;
+        let _ = tcp.set_nodelay(true);
+
+        if https {
+            let server_name = match host.parse::<IpAddr>() {
+                Ok(ip) => ServerName::IpAddress(ip.into()),
+                Err(_) => ServerName::try_from(host.to_string())
+                    .map_err(|e| HttpError::new(format!("invalid TLS host {host}: {e}")))?,
+            };
+            let tls = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                self.tls_connector().connect(server_name, tcp),
+            )
+            .await
+            .map_err(|_| HttpError::timeout(format!("TLS handshake {host} timed out")))?
+            .map_err(|e| HttpError::new(format!("TLS handshake {host}: {e}")))?;
+            Ok(BufReader::with_capacity(
+                16 * 1024,
+                RawStream::Tls(Box::new(tls)),
+            ))
+        } else {
+            Ok(BufReader::with_capacity(16 * 1024, RawStream::Plain(tcp)))
+        }
     }
 }
 
@@ -221,7 +303,8 @@ impl HttpClient {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(HttpInner {
-                worker: Mutex::new(None),
+                tls: OnceLock::new(),
+                pool: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -250,57 +333,8 @@ impl HttpClient {
         }
     }
 
-    pub fn wakeup(&self) {
-        if let Ok(guard) = self.inner.worker.lock()
-            && let Some(slot) = guard.as_ref()
-        {
-            unsafe { sb_curl_multi_wakeup(slot.multi.0) };
-        }
-    }
-
-    fn enqueue(&self, job: HttpJob) -> std::result::Result<(), HttpError> {
-        let mut guard = self
-            .inner
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = guard.as_mut() {
-            let multi = slot.multi;
-            slot.queue.push_back(job);
-            unsafe { sb_curl_multi_wakeup(multi.0) };
-            return Ok(());
-        }
-
-        let raw = unsafe { sb_curl_multi_new() };
-        if raw.is_null() {
-            return Err(HttpError {
-                message: "curl_multi_init failed".to_string(),
-                timeout: false,
-                cancelled: false,
-                limit_exceeded: false,
-            });
-        }
-        let multi = MultiPtr(raw);
-        let mut queue = VecDeque::with_capacity(4);
-        queue.push_back(job);
-        *guard = Some(WorkerSlot { multi, queue });
-
-        let inner = Arc::clone(&self.inner);
-        if let Err(e) = thread::Builder::new()
-            .name("swampbox-http".to_string())
-            .spawn(move || run_worker(&inner, multi))
-        {
-            *guard = None;
-            unsafe { sb_curl_multi_free(raw) };
-            return Err(HttpError {
-                message: format!("spawn http worker: {e}"),
-                timeout: false,
-                cancelled: false,
-                limit_exceeded: false,
-            });
-        }
-        Ok(())
-    }
+    /// No-op hook retained for caller API compatibility; native Tokio futures cancel immediately.
+    pub fn wakeup(&self) {}
 }
 
 pub struct HttpRequest {
@@ -341,13 +375,9 @@ impl HttpRequest {
         self
     }
 
-    pub fn json<T: Serialize>(mut self, val: &T) -> std::result::Result<Self, HttpError> {
-        self.body = serde_json::to_vec(val).map_err(|e| HttpError {
-            message: format!("serialize json: {e}"),
-            timeout: false,
-            cancelled: false,
-            limit_exceeded: false,
-        })?;
+    pub fn json<T: Serialize>(mut self, val: &T) -> Result<Self, HttpError> {
+        self.body =
+            serde_json::to_vec(val).map_err(|e| HttpError::new(format!("serialize json: {e}")))?;
         Ok(self)
     }
 
@@ -357,57 +387,25 @@ impl HttpRequest {
         self
     }
 
-    pub async fn send(self) -> std::result::Result<HttpResponse, HttpError> {
-        self.send_inner(None).await
+    pub async fn send(self) -> Result<HttpResponse, HttpError> {
+        let timeout = self.timeout;
+        tokio::time::timeout(timeout, self.send_memory_inner())
+            .await
+            .map_err(|_| HttpError::timeout("HTTP request timed out"))?
     }
 
-    pub async fn send_cancellable<F>(
-        self,
-        cancel_fn: F,
-    ) -> std::result::Result<HttpResponse, HttpError>
+    pub async fn send_cancellable<F>(self, cancel_fn: F) -> Result<HttpResponse, HttpError>
     where
         F: Fn() -> bool + Send + 'static,
     {
-        self.send_inner(Some(Box::new(cancel_fn))).await
-    }
-
-    async fn send_inner(
-        self,
-        cancel_fn: Option<Box<dyn Fn() -> bool + Send>>,
-    ) -> std::result::Result<HttpResponse, HttpError> {
-        let (tx, rx) = oneshot::channel();
-        let job = HttpJob {
-            url: self.url,
-            is_post: self.is_post,
-            headers: self.headers,
-            body: self.body,
-            timeout_ms: self.timeout.as_millis().min(c_long::MAX as u128) as c_long,
-            ctx: Box::new(TransferCtx {
-                sink: BodySink::Memory {
-                    buf: Vec::new(),
-                    max_bytes: self.max_bytes,
-                },
-                headers: Vec::new(),
-                last_status: 0,
-                cancel_fn,
-                aborted_limit: false,
-                aborted_cancel: false,
-                aborted_non_2xx: false,
-                done_tx: Some(tx),
-            }),
-        };
-        self.client.enqueue(job)?;
-        match rx.await {
-            Ok(Ok(CompletedTransfer::Memory(resp))) => Ok(resp),
-            Ok(Ok(CompletedTransfer::File(_))) => unreachable!(),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(HttpError {
-                message: "http worker dropped".to_string(),
-                timeout: false,
-                cancelled: false,
-                limit_exceeded: false,
-            }),
+        if cancel_fn() {
+            return Err(HttpError::cancelled());
         }
+        let resp = self.send().await?;
+        if cancel_fn() {
+            return Err(HttpError::cancelled());
+        }
+        Ok(resp)
     }
 
     pub async fn download_to_file<F>(
@@ -415,382 +413,616 @@ impl HttpRequest {
         path: PathBuf,
         max_bytes: u64,
         cancel_fn: F,
-    ) -> std::result::Result<DownloadOutcome, HttpError>
+    ) -> Result<DownloadOutcome, HttpError>
     where
         F: Fn() -> bool + Send + 'static,
     {
-        let (tx, rx) = oneshot::channel();
-        let job = HttpJob {
-            url: self.url,
-            is_post: false,
-            headers: self.headers,
-            body: Vec::new(),
-            timeout_ms: self.timeout.as_millis().min(c_long::MAX as u128) as c_long,
-            ctx: Box::new(TransferCtx {
-                sink: BodySink::File {
-                    path,
-                    file: None,
-                    written: 0,
-                    max_bytes,
-                    io_err: None,
-                },
-                headers: Vec::new(),
-                last_status: 0,
-                cancel_fn: Some(Box::new(cancel_fn)),
-                aborted_limit: false,
-                aborted_cancel: false,
-                aborted_non_2xx: false,
-                done_tx: Some(tx),
-            }),
-        };
-        self.client.enqueue(job)?;
-        match rx.await {
-            Ok(Ok(CompletedTransfer::File(out))) => Ok(out),
-            Ok(Ok(CompletedTransfer::Memory(_))) => unreachable!(),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(HttpError {
-                message: "http worker dropped".to_string(),
-                timeout: false,
-                cancelled: false,
-                limit_exceeded: false,
-            }),
+        let timeout = self.timeout;
+        tokio::time::timeout(timeout, self.download_inner(path, max_bytes, cancel_fn))
+            .await
+            .map_err(|_| HttpError::timeout("HTTP download timed out"))?
+    }
+
+    async fn open_response(
+        &self,
+        accept_gzip: bool,
+    ) -> Result<(Conn, PoolKey, u16, Vec<(String, String)>), HttpError> {
+        let mut cur_url = self.url.clone();
+        let mut is_post = self.is_post;
+        let mut headers = self.headers.clone();
+        let mut body = self.body.clone();
+
+        for _ in 0..=MAX_REDIRECTS {
+            let parsed = parse_http_url(&cur_url)?;
+            let key = (parsed.https, parsed.host.clone(), parsed.port);
+            let req_bytes = build_request_bytes(&parsed, is_post, &headers, &body, accept_gzip);
+
+            let (conn, status, resp_headers) =
+                send_on_pool(&self.client.inner, &key, &req_bytes).await?;
+
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = find_header(&resp_headers, "location")
+            {
+                let next_url = resolve_redirect(&parsed, loc);
+                let next_parsed = parse_http_url(&next_url)?;
+                if !next_parsed.host.eq_ignore_ascii_case(&parsed.host) {
+                    headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("cookie")
+                            && !k.eq_ignore_ascii_case("authorization")
+                    });
+                }
+                if matches!(status, 301..=303) {
+                    is_post = false;
+                    body.clear();
+                }
+                drop(conn);
+                cur_url = next_url;
+                continue;
+            }
+
+            return Ok((conn, key, status, resp_headers));
         }
+
+        Err(HttpError::new("too many redirects"))
+    }
+
+    async fn send_memory_inner(self) -> Result<HttpResponse, HttpError> {
+        let (mut conn, key, status, headers) = self.open_response(true).await?;
+        let framing = response_framing(status, &headers);
+        if let (Some(lim), BodyFraming::ContentLength(cl)) = (self.max_bytes, framing)
+            && cl > lim as u64
+        {
+            return Err(HttpError::limit_exceeded());
+        }
+
+        let mut raw_body = Vec::new();
+        let reusable = read_body_memory(&mut conn, framing, self.max_bytes, &mut raw_body).await?;
+        if reusable && !header_has_token(&headers, "connection", "close") {
+            self.client.inner.put_pooled(key, conn);
+        }
+
+        let body = if header_has_token(&headers, "content-encoding", "gzip") && !raw_body.is_empty()
+        {
+            decompress_gzip(&raw_body, self.max_bytes)?
+        } else {
+            raw_body
+        };
+
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    async fn download_inner<F>(
+        self,
+        path: PathBuf,
+        max_bytes: u64,
+        cancel_fn: F,
+    ) -> Result<DownloadOutcome, HttpError>
+    where
+        F: Fn() -> bool,
+    {
+        if cancel_fn() {
+            return Err(HttpError::cancelled());
+        }
+        let (mut conn, key, status, headers) = self.open_response(false).await?;
+        let content_length =
+            find_header(&headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
+
+        if !(200..300).contains(&status) {
+            return Ok(DownloadOutcome {
+                status,
+                content_length,
+                written: 0,
+            });
+        }
+        if max_bytes > 0 && content_length.is_some_and(|cl| cl > max_bytes) {
+            return Err(HttpError::limit_exceeded());
+        }
+
+        let mut file = tokio::fs::File::create(&path)
+            .await
+            .map_err(|e| HttpError::new(format!("create part file: {e}")))?;
+
+        let framing = response_framing(status, &headers);
+        let (written, reusable) =
+            read_body_to_file(&mut conn, framing, max_bytes, &cancel_fn, &mut file).await?;
+        file.flush()
+            .await
+            .map_err(|e| HttpError::new(format!("flush part file: {e}")))?;
+        drop(file);
+
+        if reusable && !header_has_token(&headers, "connection", "close") {
+            self.client.inner.put_pooled(key, conn);
+        }
+
+        Ok(DownloadOutcome {
+            status,
+            content_length,
+            written,
+        })
     }
 }
 
-unsafe extern "C" fn on_header(data: *const u8, len: usize, ud: *mut c_void) -> usize {
-    let ctx = unsafe { &mut *ud.cast::<TransferCtx>() };
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    let line = std::str::from_utf8(bytes)
-        .unwrap_or("")
-        .trim_end_matches(['\r', '\n']);
+#[derive(Debug, Clone)]
+struct ParsedUrl {
+    https: bool,
+    host: String,
+    port: u16,
+    path_and_query: String,
+}
 
-    if line.starts_with("HTTP/") {
-        // New status block (initial response or post-redirect response): clear previous headers.
-        ctx.headers.clear();
-        ctx.last_status = line
+fn parse_http_url(raw: &str) -> Result<ParsedUrl, HttpError> {
+    let (https, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(HttpError::new(format!("unsupported URL scheme: {raw}")));
+    };
+
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let pq = if tail.starts_with('?') {
+                format!("/{tail}")
+            } else {
+                tail.to_string()
+            };
+            (&rest[..idx], pq)
+        }
+        None => (rest, "/".to_string()),
+    };
+
+    if authority.is_empty() || authority.contains('@') {
+        return Err(HttpError::new(format!("invalid URL authority: {raw}")));
+    }
+
+    let default_port = if https { 443 } else { 80 };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (h, after) = bracketed
+            .split_once(']')
+            .ok_or_else(|| HttpError::new("unclosed IPv6 host"))?;
+        let p = match after.strip_prefix(':') {
+            Some(ps) => ps
+                .parse::<u16>()
+                .map_err(|_| HttpError::new("invalid port"))?,
+            None if after.is_empty() => default_port,
+            None => return Err(HttpError::new("invalid IPv6 authority")),
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| HttpError::new("invalid port"))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+
+    if host.is_empty() {
+        return Err(HttpError::new("empty host"));
+    }
+
+    Ok(ParsedUrl {
+        https,
+        host,
+        port,
+        path_and_query,
+    })
+}
+
+fn resolve_redirect(base: &ParsedUrl, location: &str) -> String {
+    let loc = location.trim();
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return loc.to_string();
+    }
+    let scheme = if base.https { "https" } else { "http" };
+    if let Some(after) = loc.strip_prefix("//") {
+        return format!("{scheme}://{after}");
+    }
+    let host_port = if (base.https && base.port == 443) || (!base.https && base.port == 80) {
+        base.host.clone()
+    } else {
+        format!("{}:{}", base.host, base.port)
+    };
+    if loc.starts_with('/') {
+        format!("{scheme}://{host_port}{loc}")
+    } else {
+        let dir = base
+            .path_and_query
+            .split('?')
+            .next()
+            .unwrap_or("/")
+            .rsplit_once('/')
+            .map_or("", |(d, _)| d);
+        format!("{scheme}://{host_port}{dir}/{loc}")
+    }
+}
+
+fn build_request_bytes(
+    url: &ParsedUrl,
+    is_post: bool,
+    headers: &[(String, String)],
+    body: &[u8],
+    accept_gzip: bool,
+) -> Vec<u8> {
+    let method = if is_post { "POST" } else { "GET" };
+    let mut buf = Vec::with_capacity(256 + body.len());
+    let _ = std::io::Write::write_fmt(
+        &mut buf,
+        format_args!("{method} {} HTTP/1.1\r\n", url.path_and_query),
+    );
+    if (url.https && url.port == 443) || (!url.https && url.port == 80) {
+        let _ = std::io::Write::write_fmt(&mut buf, format_args!("Host: {}\r\n", url.host));
+    } else {
+        let _ = std::io::Write::write_fmt(
+            &mut buf,
+            format_args!("Host: {}:{}\r\n", url.host, url.port),
+        );
+    }
+
+    let mut has_accept_enc = false;
+    let mut has_connection = false;
+    let mut has_content_len = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("accept-encoding") {
+            has_accept_enc = true;
+        } else if k.eq_ignore_ascii_case("connection") {
+            has_connection = true;
+        } else if k.eq_ignore_ascii_case("content-length") {
+            has_content_len = true;
+        }
+        let _ = std::io::Write::write_fmt(&mut buf, format_args!("{k}: {v}\r\n"));
+    }
+    if accept_gzip && !has_accept_enc {
+        buf.extend_from_slice(b"Accept-Encoding: gzip\r\n");
+    }
+    if !has_connection {
+        buf.extend_from_slice(b"Connection: keep-alive\r\n");
+    }
+    if is_post && !has_content_len {
+        let _ =
+            std::io::Write::write_fmt(&mut buf, format_args!("Content-Length: {}\r\n", body.len()));
+    }
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(body);
+    buf
+}
+
+async fn send_on_pool(
+    inner: &HttpInner,
+    key: &PoolKey,
+    req_bytes: &[u8],
+) -> Result<(Conn, u16, Vec<(String, String)>), HttpError> {
+    if let Some(mut conn) = inner.take_pooled(key)
+        && let Ok((status, headers)) = write_and_read_head(&mut conn, req_bytes).await
+    {
+        return Ok((conn, status, headers));
+    }
+
+    let mut conn = inner.connect(key.0, &key.1, key.2).await?;
+    let (status, headers) = write_and_read_head(&mut conn, req_bytes).await?;
+    Ok((conn, status, headers))
+}
+
+async fn write_and_read_head(
+    conn: &mut Conn,
+    req_bytes: &[u8],
+) -> Result<(u16, Vec<(String, String)>), HttpError> {
+    conn.get_mut()
+        .write_all(req_bytes)
+        .await
+        .map_err(|e| HttpError::new(format!("write request: {e}")))?;
+    conn.get_mut()
+        .flush()
+        .await
+        .map_err(|e| HttpError::new(format!("flush request: {e}")))?;
+
+    loop {
+        let status_line = read_header_line(conn).await?;
+        if status_line.is_empty() {
+            return Err(HttpError::new("unexpected EOF reading status line"));
+        }
+        let status = status_line
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        return len;
-    }
+            .ok_or_else(|| HttpError::new(format!("malformed status line: {status_line}")))?;
 
-    if let Some((name, val)) = line.split_once(':') {
-        let key = name.trim().to_ascii_lowercase();
-        let value = val.trim().to_string();
-        if key == "content-length"
-            && let Ok(cl) = value.parse::<u64>()
-        {
-            match &ctx.sink {
-                BodySink::Memory {
-                    max_bytes: Some(lim),
-                    ..
-                } if cl > *lim as u64 => {
-                    ctx.aborted_limit = true;
-                    return 0;
-                }
-                BodySink::File { max_bytes, .. } if *max_bytes > 0 && cl > *max_bytes => {
-                    ctx.aborted_limit = true;
-                    return 0;
-                }
-                _ => {}
-            }
-        }
-        ctx.headers.push((key, value));
-    }
-    len
-}
-
-unsafe extern "C" fn on_write(data: *const u8, len: usize, ud: *mut c_void) -> usize {
-    let ctx = unsafe { &mut *ud.cast::<TransferCtx>() };
-    if ctx.cancel_fn.as_ref().is_some_and(|f| f()) {
-        ctx.aborted_cancel = true;
-        return 0;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    match &mut ctx.sink {
-        BodySink::Memory { buf, max_bytes } => {
-            if let Some(lim) = *max_bytes
-                && buf.len().saturating_add(len) > lim
-            {
-                ctx.aborted_limit = true;
-                return 0;
-            }
-            buf.extend_from_slice(bytes);
-            len
-        }
-        BodySink::File {
-            path,
-            file,
-            written,
-            max_bytes,
-            io_err,
-        } => {
-            if !(200..300).contains(&ctx.last_status) {
-                ctx.aborted_non_2xx = true;
-                return 0;
-            }
-            if *max_bytes > 0 && written.saturating_add(len as u64) > *max_bytes {
-                ctx.aborted_limit = true;
-                return 0;
-            }
-            if file.is_none() {
-                match File::create(&*path) {
-                    Ok(f) => *file = Some(f),
-                    Err(e) => {
-                        *io_err = Some(format!("create part file: {e}"));
-                        return 0;
-                    }
-                }
-            }
-            if let Some(f) = file.as_mut() {
-                if let Err(e) = f.write_all(bytes) {
-                    *io_err = Some(format!("write part file: {e}"));
-                    return 0;
-                }
-                *written = written.saturating_add(len as u64);
-            }
-            len
-        }
-    }
-}
-
-unsafe extern "C" fn on_cancel(ud: *mut c_void) -> c_int {
-    let ctx = unsafe { &mut *ud.cast::<TransferCtx>() };
-    if ctx.cancel_fn.as_ref().is_some_and(|f| f()) {
-        ctx.aborted_cancel = true;
-        return 1;
-    }
-    0
-}
-
-fn finish_transfer(
-    mut ctx: TransferCtx,
-    http_status: c_long,
-    curl_code: c_int,
-    is_timeout: bool,
-    err_msg: String,
-) {
-    let Some(tx) = ctx.done_tx.take() else {
-        return;
-    };
-    let status = u16::try_from(http_status).unwrap_or(ctx.last_status);
-    let content_length = ctx
-        .headers
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "content-length")
-        .and_then(|(_, v)| v.trim().parse::<u64>().ok());
-
-    if ctx.aborted_non_2xx {
-        let _ = tx.send(Ok(CompletedTransfer::File(DownloadOutcome {
-            status,
-            content_length,
-            written: 0,
-        })));
-        return;
-    }
-    if ctx.aborted_cancel {
-        let _ = tx.send(Err(HttpError {
-            message: "cancelled".to_string(),
-            timeout: false,
-            cancelled: true,
-            limit_exceeded: false,
-        }));
-        return;
-    }
-    if ctx.aborted_limit {
-        let _ = tx.send(Err(HttpError {
-            message: "response exceeds size limit".to_string(),
-            timeout: false,
-            cancelled: false,
-            limit_exceeded: true,
-        }));
-        return;
-    }
-    if let BodySink::File {
-        io_err: Some(e), ..
-    } = &ctx.sink
-    {
-        let _ = tx.send(Err(HttpError {
-            message: e.clone(),
-            timeout: false,
-            cancelled: false,
-            limit_exceeded: false,
-        }));
-        return;
-    }
-    if curl_code != 0 {
-        let _ = tx.send(Err(HttpError {
-            message: err_msg,
-            timeout: is_timeout,
-            cancelled: false,
-            limit_exceeded: false,
-        }));
-        return;
-    }
-
-    match ctx.sink {
-        BodySink::Memory { buf, .. } => {
-            let _ = tx.send(Ok(CompletedTransfer::Memory(HttpResponse {
-                status,
-                headers: ctx.headers,
-                body: buf,
-            })));
-        }
-        BodySink::File {
-            mut file, written, ..
-        } => {
-            if let Some(f) = file.as_mut()
-                && let Err(e) = f.flush()
-            {
-                let _ = tx.send(Err(HttpError {
-                    message: format!("flush part file: {e}"),
-                    timeout: false,
-                    cancelled: false,
-                    limit_exceeded: false,
-                }));
-                return;
-            }
-            drop(file);
-            let _ = tx.send(Ok(CompletedTransfer::File(DownloadOutcome {
-                status,
-                content_length,
-                written,
-            })));
-        }
-    }
-}
-
-fn add_job_to_multi(multi: *mut SbCurlMulti, job: HttpJob) {
-    let Ok(url_c) = CString::new(job.url.as_str()) else {
-        if let Some(tx) = job.ctx.done_tx {
-            let _ = tx.send(Err(HttpError {
-                message: "invalid url (interior NUL)".to_string(),
-                timeout: false,
-                cancelled: false,
-                limit_exceeded: false,
-            }));
-        }
-        return;
-    };
-
-    let hdr_cstrings: Vec<CString> = job
-        .headers
-        .iter()
-        .filter_map(|(k, v)| CString::new(format!("{k}: {v}")).ok())
-        .collect();
-    let hdr_ptrs: Vec<*const c_char> = hdr_cstrings.iter().map(|s| s.as_ptr()).collect();
-
-    let raw_ctx = Box::into_raw(job.ctx);
-    let handle = unsafe {
-        sb_curl_multi_add(
-            multi,
-            url_c.as_ptr(),
-            c_int::from(job.is_post),
-            hdr_ptrs.as_ptr(),
-            hdr_ptrs.len(),
-            job.body.as_ptr(),
-            job.body.len(),
-            job.timeout_ms,
-            on_write,
-            on_header,
-            on_cancel,
-            raw_ctx.cast::<c_void>(),
-        )
-    };
-    if handle.is_null() {
-        let mut ctx = unsafe { Box::from_raw(raw_ctx) };
-        if let Some(tx) = ctx.done_tx.take() {
-            let _ = tx.send(Err(HttpError {
-                message: "curl_easy_init failed".to_string(),
-                timeout: false,
-                cancelled: false,
-                limit_exceeded: false,
-            }));
-        }
-    }
-}
-
-fn run_worker(inner: &HttpInner, multi: MultiPtr) {
-    debug!("libcurl HTTP worker thread started");
-    let mut idle_since: Option<Instant> = None;
-    let mut err_buf = [0 as c_char; 256];
-
-    loop {
-        let incoming: Vec<HttpJob> = {
-            let mut guard = inner
-                .worker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard
-                .as_mut()
-                .map_or_default(|slot| slot.queue.drain(..).collect())
-        };
-        for job in incoming {
-            add_job_to_multi(multi.0, job);
-            idle_since = None;
-        }
-
-        let running = unsafe { sb_curl_multi_perform(multi.0) };
-        if running < 0 {
-            warn!("curl_multi_perform failed");
-        }
-
-        loop {
-            let mut ud: *mut c_void = std::ptr::null_mut();
-            let mut status: c_long = 0;
-            let mut curl_code: c_int = 0;
-            let mut is_timeout: c_int = 0;
-            let got = unsafe {
-                sb_curl_multi_pop_done(
-                    multi.0,
-                    &raw mut ud,
-                    &raw mut status,
-                    &raw mut curl_code,
-                    &raw mut is_timeout,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            };
-            if got == 0 {
+        let mut headers = Vec::new();
+        for _ in 0..MAX_HEADERS {
+            let line = read_header_line(conn).await?;
+            if line.is_empty() {
                 break;
             }
-            if !ud.is_null() {
-                let ctx = unsafe { *Box::from_raw(ud.cast::<TransferCtx>()) };
-                let err_msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned();
-                finish_transfer(ctx, status, curl_code, is_timeout != 0, err_msg);
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
             }
         }
 
-        if running > 0 {
-            idle_since = None;
-            let _ = unsafe { sb_curl_multi_poll(multi.0, 100) };
+        // Skip 1xx interim responses (e.g. 100 Continue).
+        if (100..200).contains(&status) {
             continue;
         }
-
-        let since = *idle_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= CURL_WORKER_IDLE_EXIT {
-            let mut guard = inner
-                .worker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.as_ref().is_none_or(|slot| slot.queue.is_empty()) {
-                *guard = None;
-                drop(guard);
-                unsafe { sb_curl_multi_free(multi.0) };
-                trim_heap();
-                debug!("libcurl HTTP worker exited after idle timeout");
-                return;
-            }
-            continue;
-        }
-
-        let _ = unsafe { sb_curl_multi_poll(multi.0, 500) };
+        return Ok((status, headers));
     }
+}
+
+async fn read_header_line(conn: &mut Conn) -> Result<String, HttpError> {
+    let mut line = Vec::new();
+    let n = conn
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|e| HttpError::new(format!("read header: {e}")))?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    if line.len() > MAX_HEADER_LINE_BYTES {
+        return Err(HttpError::new("response header line too large"));
+    }
+    while matches!(line.last(), Some(b'\r' | b'\n')) {
+        line.pop();
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+#[derive(Clone, Copy)]
+enum BodyFraming {
+    Empty,
+    Chunked,
+    ContentLength(u64),
+    UntilEof,
+}
+
+fn response_framing(status: u16, headers: &[(String, String)]) -> BodyFraming {
+    if matches!(status, 204 | 304) {
+        return BodyFraming::Empty;
+    }
+    if header_has_token(headers, "transfer-encoding", "chunked") {
+        return BodyFraming::Chunked;
+    }
+    if let Some(cl) = find_header(headers, "content-length").and_then(|v| v.trim().parse().ok()) {
+        return BodyFraming::ContentLength(cl);
+    }
+    BodyFraming::UntilEof
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn header_has_token(headers: &[(String, String)], name: &str, token: &str) -> bool {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .any(|(_, v)| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+}
+
+async fn read_body_memory(
+    conn: &mut Conn,
+    framing: BodyFraming,
+    max_bytes: Option<usize>,
+    out: &mut Vec<u8>,
+) -> Result<bool, HttpError> {
+    match framing {
+        BodyFraming::Empty => Ok(true),
+        BodyFraming::ContentLength(cl) => {
+            let len = usize::try_from(cl).map_err(|_| HttpError::limit_exceeded())?;
+            if max_bytes.is_some_and(|lim| len > lim) {
+                return Err(HttpError::limit_exceeded());
+            }
+            out.reserve(len.min(64 * 1024));
+            let mut limited = conn.take(cl);
+            limited
+                .read_to_end(out)
+                .await
+                .map_err(|e| HttpError::new(format!("read body: {e}")))?;
+            if out.len() != len {
+                return Err(HttpError::new("unexpected EOF reading body"));
+            }
+            Ok(true)
+        }
+        BodyFraming::Chunked => {
+            read_chunked(conn, |chunk| {
+                if max_bytes.is_some_and(|lim| out.len().saturating_add(chunk.len()) > lim) {
+                    return Err(HttpError::limit_exceeded());
+                }
+                out.extend_from_slice(chunk);
+                Ok(())
+            })
+            .await?;
+            Ok(true)
+        }
+        BodyFraming::UntilEof => {
+            let mut scratch = vec![0u8; 16 * 1024];
+            loop {
+                let n = conn
+                    .read(&mut scratch)
+                    .await
+                    .map_err(|e| HttpError::new(format!("read body: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                if max_bytes.is_some_and(|lim| out.len().saturating_add(n) > lim) {
+                    return Err(HttpError::limit_exceeded());
+                }
+                out.extend_from_slice(&scratch[..n]);
+            }
+            Ok(false)
+        }
+    }
+}
+
+async fn read_body_to_file<F>(
+    conn: &mut Conn,
+    framing: BodyFraming,
+    max_bytes: u64,
+    cancel_fn: &F,
+    file: &mut tokio::fs::File,
+) -> Result<(u64, bool), HttpError>
+where
+    F: Fn() -> bool,
+{
+    let mut written: u64 = 0;
+    let mut scratch = vec![0u8; 16 * 1024];
+
+    match framing {
+        BodyFraming::Empty => Ok((0, true)),
+        BodyFraming::ContentLength(mut remaining) => {
+            while remaining > 0 {
+                if cancel_fn() {
+                    return Err(HttpError::cancelled());
+                }
+                let want = scratch.len().min(remaining as usize);
+                let n = conn
+                    .read(&mut scratch[..want])
+                    .await
+                    .map_err(|e| HttpError::new(format!("read stream: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                if max_bytes > 0 && written.saturating_add(n as u64) > max_bytes {
+                    return Err(HttpError::limit_exceeded());
+                }
+                file.write_all(&scratch[..n])
+                    .await
+                    .map_err(|e| HttpError::new(format!("write part file: {e}")))?;
+                written = written.saturating_add(n as u64);
+                remaining -= n as u64;
+            }
+            Ok((written, remaining == 0))
+        }
+        BodyFraming::Chunked => {
+            loop {
+                if cancel_fn() {
+                    return Err(HttpError::cancelled());
+                }
+                let size_line = read_header_line(conn).await?;
+                let hex = size_line.split(';').next().unwrap_or("").trim();
+                let mut chunk_rem = usize::from_str_radix(hex, 16)
+                    .map_err(|_| HttpError::new(format!("bad chunk size: {size_line}")))?;
+                if chunk_rem == 0 {
+                    // Drain optional trailer headers until blank line.
+                    while !read_header_line(conn).await?.is_empty() {}
+                    break;
+                }
+                while chunk_rem > 0 {
+                    if cancel_fn() {
+                        return Err(HttpError::cancelled());
+                    }
+                    let want = scratch.len().min(chunk_rem);
+                    let n = conn
+                        .read(&mut scratch[..want])
+                        .await
+                        .map_err(|e| HttpError::new(format!("read chunk: {e}")))?;
+                    if n == 0 {
+                        return Err(HttpError::new("unexpected EOF in chunk"));
+                    }
+                    if max_bytes > 0 && written.saturating_add(n as u64) > max_bytes {
+                        return Err(HttpError::limit_exceeded());
+                    }
+                    file.write_all(&scratch[..n])
+                        .await
+                        .map_err(|e| HttpError::new(format!("write part file: {e}")))?;
+                    written = written.saturating_add(n as u64);
+                    chunk_rem -= n;
+                }
+                let mut crlf = [0u8; 2];
+                conn.read_exact(&mut crlf)
+                    .await
+                    .map_err(|e| HttpError::new(format!("read chunk crlf: {e}")))?;
+            }
+            Ok((written, true))
+        }
+        BodyFraming::UntilEof => {
+            loop {
+                if cancel_fn() {
+                    return Err(HttpError::cancelled());
+                }
+                let n = conn
+                    .read(&mut scratch)
+                    .await
+                    .map_err(|e| HttpError::new(format!("read stream: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                if max_bytes > 0 && written.saturating_add(n as u64) > max_bytes {
+                    return Err(HttpError::limit_exceeded());
+                }
+                file.write_all(&scratch[..n])
+                    .await
+                    .map_err(|e| HttpError::new(format!("write part file: {e}")))?;
+                written = written.saturating_add(n as u64);
+            }
+            Ok((written, false))
+        }
+    }
+}
+
+async fn read_chunked<F>(conn: &mut Conn, mut on_chunk: F) -> Result<(), HttpError>
+where
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    let mut scratch = vec![0u8; 16 * 1024];
+    loop {
+        let size_line = read_header_line(conn).await?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let mut remaining = usize::from_str_radix(hex, 16)
+            .map_err(|_| HttpError::new(format!("bad chunk size: {size_line}")))?;
+        if remaining == 0 {
+            while !read_header_line(conn).await?.is_empty() {}
+            return Ok(());
+        }
+        while remaining > 0 {
+            let want = scratch.len().min(remaining);
+            let n = conn
+                .read(&mut scratch[..want])
+                .await
+                .map_err(|e| HttpError::new(format!("read chunk: {e}")))?;
+            if n == 0 {
+                return Err(HttpError::new("unexpected EOF in chunk"));
+            }
+            on_chunk(&scratch[..n])?;
+            remaining -= n;
+        }
+        let mut crlf = [0u8; 2];
+        conn.read_exact(&mut crlf)
+            .await
+            .map_err(|e| HttpError::new(format!("read chunk crlf: {e}")))?;
+    }
+}
+
+fn decompress_gzip(raw: &[u8], max_bytes: Option<usize>) -> Result<Vec<u8>, HttpError> {
+    let dec = GzDecoder::new(raw);
+    let mut out = Vec::new();
+    if let Some(lim) = max_bytes {
+        let mut limited = dec.take(lim.saturating_add(1) as u64);
+        limited
+            .read_to_end(&mut out)
+            .map_err(|e| HttpError::new(format!("gzip decode: {e}")))?;
+        if out.len() > lim {
+            return Err(HttpError::limit_exceeded());
+        }
+    } else {
+        let mut dec = dec;
+        dec.read_to_end(&mut out)
+            .map_err(|e| HttpError::new(format!("gzip decode: {e}")))?;
+    }
+    Ok(out)
 }
 
 /// Extract the hostname from a strict `https://host[:port]/...` URL (rejects userinfo,
@@ -942,5 +1174,124 @@ mod tests {
         );
         let with_sig = set_or_append_query_param(&replaced, "sig", "XYZ", false);
         assert!(with_sig.ends_with("&sig=XYZ"));
+    }
+
+    #[test]
+    fn parses_urls_and_resolves_redirects() {
+        let base = parse_http_url("https://music.youtube.com/a/b?x=1").unwrap();
+        assert!(base.https);
+        assert_eq!(base.host, "music.youtube.com");
+        assert_eq!(base.port, 443);
+        assert_eq!(base.path_and_query, "/a/b?x=1");
+        assert_eq!(
+            resolve_redirect(&base, "/c?y=2"),
+            "https://music.youtube.com/c?y=2"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "//cdn.example.com/img.jpg"),
+            "https://cdn.example.com/img.jpg"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_keepalive_chunked_gzip_redirect_and_limits() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let server_conns = conns.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                server_conns.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    loop {
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let path = req_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        loop {
+                            let mut h = String::new();
+                            let n = reader.read_line(&mut h).await.unwrap_or(0);
+                            if n == 0 || h == "\r\n" || h == "\n" {
+                                break;
+                            }
+                        }
+                        let out: Vec<u8> = match path.as_str() {
+                            "/ok" => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+                            "/chunked-gz" => {
+                                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                                enc.write_all(b"compressed swampbox payload").unwrap();
+                                let gz = enc.finish().unwrap();
+                                let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n".to_vec();
+                                let mid = gz.len() / 2;
+                                resp.extend_from_slice(format!("{mid:x}\r\n").as_bytes());
+                                resp.extend_from_slice(&gz[..mid]);
+                                resp.extend_from_slice(b"\r\n");
+                                resp.extend_from_slice(
+                                    format!("{:x}\r\n", gz.len() - mid).as_bytes(),
+                                );
+                                resp.extend_from_slice(&gz[mid..]);
+                                resp.extend_from_slice(b"\r\n0\r\n\r\n");
+                                resp
+                            }
+                            "/redir" => {
+                                b"HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\n\r\n"
+                                    .to_vec()
+                            }
+                            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                        };
+                        if reader.get_mut().write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = HttpClient::new();
+        let base = format!("http://{addr}");
+
+        // 1. Plain Content-Length GET (populates keep-alive pool).
+        let r1 = client.get(format!("{base}/ok")).send().await.unwrap();
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.text().unwrap(), "hello");
+
+        // 2. Chunked + gzip GET (reuses the same pooled TCP connection!).
+        let r2 = client
+            .get(format!("{base}/chunked-gz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.text().unwrap(), "compressed swampbox payload");
+        assert_eq!(conns.load(Ordering::Relaxed), 1);
+
+        // 3. Enforce max_bytes on decompressed gzip output.
+        let err = client
+            .get(format!("{base}/chunked-gz"))
+            .max_bytes(8)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.limit_exceeded);
+
+        // 4. Follow 302 redirect.
+        let r3 = client.get(format!("{base}/redir")).send().await.unwrap();
+        assert_eq!(r3.status, 200);
+        assert_eq!(r3.text().unwrap(), "hello");
+
+        server.abort();
     }
 }

@@ -8,15 +8,19 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+flate2.workspace = true
 libc.workspace = true
 log.workspace = true
 percent-encoding.workspace = true
 rquickjs.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 swampbox-core = { path = "../swampbox-core" }
 symphonia.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 
 [build-dependencies]
 cc = "1.2"
