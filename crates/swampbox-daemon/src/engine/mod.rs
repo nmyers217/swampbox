@@ -302,7 +302,7 @@ impl EngineController {
         let _ = player.send(PlayerCmd::SetCrossfade(initial_crossfade));
         let _ = player.send(PlayerCmd::SetTrimSilence(initial_trim));
 
-        let mpris_pair = MprisHandle::start().await;
+        let mpris_pair = MprisHandle::start();
         let mut tasks = Vec::new();
 
         // Spawn native audio event handler
@@ -1520,7 +1520,7 @@ impl EngineController {
         let (payload, mpris_state) = self.build_player_and_mpris().await;
         self.emit("player", payload);
         if let Some(handle) = self.runtime.lock().await.mpris.clone() {
-            handle.update(mpris_state).await;
+            handle.update(mpris_state);
         }
     }
 

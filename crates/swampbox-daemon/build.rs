@@ -2,9 +2,13 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/pw_shim.c");
+    println!("cargo:rerun-if-changed=src/mpris_shim.c");
 
     let mut build = cc::Build::new();
-    build.file("src/pw_shim.c").warnings(true);
+    build
+        .file("src/pw_shim.c")
+        .file("src/mpris_shim.c")
+        .warnings(true);
 
     if let Ok(output) = Command::new("pkg-config")
         .args(["--cflags", "libpipewire-0.3"])
@@ -28,4 +32,5 @@ fn main() {
 
     println!("cargo:rustc-link-lib=pipewire-0.3");
     println!("cargo:rustc-link-lib=opus");
+    println!("cargo:rustc-link-lib=systemd");
 }

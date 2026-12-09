@@ -1,12 +1,11 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+#![allow(unsafe_code)]
 
-use tokio::sync::{RwLock, mpsc};
+use std::ffi::{CString, c_char, c_double, c_int, c_void};
+use std::os::fd::{AsRawFd, RawFd};
+
+use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use zbus::connection::Builder;
-use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{ObjectPath, OwnedValue, Value as ZValue};
-use zbus::{Connection, interface};
 
 #[derive(Debug, Clone)]
 pub enum MprisCommand {
@@ -41,313 +40,210 @@ pub struct MprisState {
 
 #[derive(Debug, Clone)]
 pub struct MprisHandle {
-    conn: Connection,
-    state: Arc<RwLock<MprisState>>,
+    state_tx: mpsc::UnboundedSender<MprisState>,
 }
 
-struct MediaPlayer2Root;
-
-#[allow(clippy::unused_self)]
-#[interface(name = "org.mpris.MediaPlayer2")]
-impl MediaPlayer2Root {
-    fn raise(&self) {}
-    fn quit(&self) {}
-
-    #[zbus(property)]
-    fn can_quit(&self) -> bool {
-        false
-    }
-
-    #[zbus(property)]
-    fn can_raise(&self) -> bool {
-        false
-    }
-
-    #[zbus(property)]
-    fn has_track_list(&self) -> bool {
-        false
-    }
-
-    #[zbus(property)]
-    fn identity(&self) -> String {
-        "Swampbox".to_string()
-    }
-
-    #[zbus(property)]
-    fn desktop_entry(&self) -> String {
-        "swampbox".to_string()
-    }
-
-    #[zbus(property)]
-    fn supported_uri_schemes(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    #[zbus(property)]
-    fn supported_mime_types(&self) -> Vec<String> {
-        Vec::new()
-    }
+#[repr(C)]
+struct MprisRaw {
+    _private: [u8; 0],
 }
 
-struct MediaPlayer2Player {
-    state: Arc<RwLock<MprisState>>,
-    cmd_tx: mpsc::UnboundedSender<MprisCommand>,
+#[repr(C)]
+struct MprisStateC {
+    playing: bool,
+    has_track: bool,
+    track_id_path: *const c_char,
+    title: *const c_char,
+    artists: *const *const c_char,
+    artist_count: usize,
+    album: *const c_char,
+    art_url: *const c_char,
+    position_secs: c_double,
+    duration_secs: c_double,
+    volume: u8,
+    can_next: bool,
+    can_prev: bool,
+    loop_status: *const c_char,
+    shuffle: bool,
 }
 
-#[allow(clippy::unused_self)]
-#[interface(name = "org.mpris.MediaPlayer2.Player")]
-impl MediaPlayer2Player {
-    fn next(&self) {
-        let _ = self.cmd_tx.send(MprisCommand::Next);
-    }
+type CmdCallback = extern "C" fn(*mut c_void, i32, c_double);
 
-    fn previous(&self) {
-        let _ = self.cmd_tx.send(MprisCommand::Previous);
-    }
-
-    fn pause(&self) {
-        let _ = self.cmd_tx.send(MprisCommand::Pause);
-    }
-
-    fn play_pause(&self) {
-        let _ = self.cmd_tx.send(MprisCommand::PlayPause);
-    }
-
-    fn stop(&self) {
-        let _ = self.cmd_tx.send(MprisCommand::Stop);
-    }
-
-    fn play(&self) {
-        let _ = self.cmd_tx.send(MprisCommand::Play);
-    }
-
-    fn seek(&self, offset_us: i64) {
-        let _ = self.cmd_tx.send(MprisCommand::SeekRelativeSecs(
-            offset_us as f64 / 1_000_000.0,
-        ));
-    }
-
-    #[allow(clippy::needless_pass_by_value)]
-    fn set_position(&self, track_id: ObjectPath<'_>, position_us: i64) {
-        let _ = track_id;
-        let secs = (position_us.max(0) as f64) / 1_000_000.0;
-        let _ = self.cmd_tx.send(MprisCommand::SetPositionSecs(secs));
-    }
-
-    #[zbus(property)]
-    async fn playback_status(&self) -> String {
-        let s = self.state.read().await;
-        if !s.has_track {
-            "Stopped".to_string()
-        } else if s.playing {
-            "Playing".to_string()
-        } else {
-            "Paused".to_string()
-        }
-    }
-
-    #[zbus(property)]
-    async fn loop_status(&self) -> String {
-        let s = self.state.read().await;
-        if s.loop_status.is_empty() {
-            "None".to_string()
-        } else {
-            s.loop_status.clone()
-        }
-    }
-
-    #[zbus(property)]
-    fn rate(&self) -> f64 {
-        1.0
-    }
-
-    #[zbus(property)]
-    async fn shuffle(&self) -> bool {
-        self.state.read().await.shuffle
-    }
-
-    #[zbus(property)]
-    async fn metadata(&self) -> HashMap<String, OwnedValue> {
-        let s = self.state.read().await;
-        build_metadata(&s)
-    }
-
-    #[zbus(property)]
-    async fn volume(&self) -> f64 {
-        f64::from(self.state.read().await.volume) / 100.0
-    }
-
-    #[zbus(property)]
-    fn set_volume(&self, level: f64) {
-        let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
-        let _ = self.cmd_tx.send(MprisCommand::SetVolume(pct));
-    }
-
-    #[zbus(property)]
-    async fn position(&self) -> i64 {
-        (self.state.read().await.position_secs.max(0.0) * 1_000_000.0) as i64
-    }
-
-    #[zbus(property)]
-    fn minimum_rate(&self) -> f64 {
-        1.0
-    }
-
-    #[zbus(property)]
-    fn maximum_rate(&self) -> f64 {
-        1.0
-    }
-
-    #[zbus(property)]
-    async fn can_go_next(&self) -> bool {
-        self.state.read().await.can_next
-    }
-
-    #[zbus(property)]
-    async fn can_go_previous(&self) -> bool {
-        self.state.read().await.can_prev
-    }
-
-    #[zbus(property)]
-    fn can_play(&self) -> bool {
-        true
-    }
-
-    #[zbus(property)]
-    fn can_pause(&self) -> bool {
-        true
-    }
-
-    #[zbus(property)]
-    fn can_seek(&self) -> bool {
-        true
-    }
-
-    #[zbus(property)]
-    fn can_control(&self) -> bool {
-        true
-    }
+unsafe extern "C" {
+    fn swampbox_mpris_new(on_cmd: CmdCallback, ud: *mut c_void) -> *mut MprisRaw;
+    fn swampbox_mpris_fd(m: *mut MprisRaw) -> c_int;
+    fn swampbox_mpris_process(m: *mut MprisRaw) -> c_int;
+    fn swampbox_mpris_update(m: *mut MprisRaw, next: *const MprisStateC);
+    fn swampbox_mpris_free(m: *mut MprisRaw);
 }
 
-fn insert_meta<'a>(map: &mut HashMap<String, OwnedValue>, key: &str, val: impl Into<ZValue<'a>>) {
-    if let Ok(v) = OwnedValue::try_from(val.into()) {
-        map.insert(key.to_string(), v);
+extern "C" fn on_mpris_cmd(ud: *mut c_void, kind: i32, arg: c_double) {
+    if ud.is_null() {
+        return;
     }
-}
-
-fn build_metadata(s: &MprisState) -> HashMap<String, OwnedValue> {
-    let mut map = HashMap::new();
-    if !s.has_track || s.video_id.is_empty() {
-        return map;
-    }
-    let clean_id: String = s
-        .video_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    if let Ok(path) =
-        ObjectPath::try_from(format!("/org/mpris/MediaPlayer2/Swampbox/Track/{clean_id}"))
-    {
-        insert_meta(&mut map, "mpris:trackid", path);
-    }
-    insert_meta(
-        &mut map,
-        "mpris:length",
-        (s.duration_secs.max(0.0) * 1_000_000.0) as i64,
-    );
-    insert_meta(&mut map, "xesam:title", s.title.as_str());
-    let artists = if s.artists.is_empty() {
-        vec!["YouTube Music".to_string()]
-    } else {
-        s.artists.clone()
+    let tx = unsafe { &*(ud.cast::<mpsc::UnboundedSender<MprisCommand>>()) };
+    let cmd = match kind {
+        1 => MprisCommand::Play,
+        2 => MprisCommand::Pause,
+        3 => MprisCommand::PlayPause,
+        4 => MprisCommand::Stop,
+        5 => MprisCommand::Next,
+        6 => MprisCommand::Previous,
+        7 => MprisCommand::SeekRelativeSecs(arg),
+        8 => MprisCommand::SetPositionSecs(arg.max(0.0)),
+        9 => MprisCommand::SetVolume((arg.clamp(0.0, 1.0) * 100.0).round() as u8),
+        _ => return,
     };
-    insert_meta(&mut map, "xesam:artist", artists);
-    if !s.album.is_empty() {
-        insert_meta(&mut map, "xesam:album", s.album.as_str());
+    let _ = tx.send(cmd);
+}
+
+struct MprisBus {
+    raw: *mut MprisRaw,
+    fd: c_int,
+    cmd_tx_ptr: *mut mpsc::UnboundedSender<MprisCommand>,
+}
+
+// SAFETY: `MprisBus` is owned exclusively by a single Tokio task and never accessed concurrently.
+unsafe impl Send for MprisBus {}
+unsafe impl Sync for MprisBus {}
+
+impl AsRawFd for MprisBus {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
     }
-    if !s.art_url.is_empty() {
-        insert_meta(&mut map, "mpris:artUrl", s.art_url.as_str());
+}
+
+impl Drop for MprisBus {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { swampbox_mpris_free(self.raw) };
+        }
+        if !self.cmd_tx_ptr.is_null() {
+            unsafe { drop(Box::from_raw(self.cmd_tx_ptr)) };
+        }
     }
-    map
+}
+
+fn to_cstr(s: &str) -> CString {
+    let clean = s.replace('\0', "");
+    CString::new(clean).unwrap_or_default()
+}
+
+fn apply_state(raw: *mut MprisRaw, s: &MprisState) {
+    let track_id_path = if s.has_track && !s.video_id.is_empty() {
+        let clean_id: String = s
+            .video_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        to_cstr(&format!(
+            "/org/mpris/MediaPlayer2/Swampbox/Track/{clean_id}"
+        ))
+    } else {
+        CString::default()
+    };
+    let title = to_cstr(&s.title);
+    let album = to_cstr(&s.album);
+    let art_url = to_cstr(&s.art_url);
+    let loop_status = to_cstr(if s.loop_status.is_empty() {
+        "None"
+    } else {
+        &s.loop_status
+    });
+    let artist_cstrs: Vec<CString> = s.artists.iter().map(|a| to_cstr(a)).collect();
+    let artist_ptrs: Vec<*const c_char> = artist_cstrs.iter().map(|c| c.as_ptr()).collect();
+
+    let c_state = MprisStateC {
+        playing: s.playing,
+        has_track: s.has_track,
+        track_id_path: track_id_path.as_ptr(),
+        title: title.as_ptr(),
+        artists: if artist_ptrs.is_empty() {
+            std::ptr::null()
+        } else {
+            artist_ptrs.as_ptr()
+        },
+        artist_count: artist_ptrs.len(),
+        album: album.as_ptr(),
+        art_url: art_url.as_ptr(),
+        position_secs: s.position_secs,
+        duration_secs: s.duration_secs,
+        volume: s.volume,
+        can_next: s.can_next,
+        can_prev: s.can_prev,
+        loop_status: loop_status.as_ptr(),
+        shuffle: s.shuffle,
+    };
+
+    unsafe { swampbox_mpris_update(raw, &raw const c_state) };
 }
 
 impl MprisHandle {
-    pub async fn start() -> Option<(Self, mpsc::UnboundedReceiver<MprisCommand>)> {
+    pub fn start() -> Option<(Self, mpsc::UnboundedReceiver<MprisCommand>)> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let state = Arc::new(RwLock::new(MprisState::default()));
+        let cmd_tx_ptr = Box::into_raw(Box::new(cmd_tx));
 
-        let player = MediaPlayer2Player {
-            state: Arc::clone(&state),
-            cmd_tx,
+        let raw = unsafe { swampbox_mpris_new(on_mpris_cmd, cmd_tx_ptr.cast::<c_void>()) };
+        if raw.is_null() {
+            unsafe { drop(Box::from_raw(cmd_tx_ptr)) };
+            warn!("MPRIS2 session bus registration failed (continuing without MPRIS)");
+            return None;
+        }
+
+        let fd = unsafe { swampbox_mpris_fd(raw) };
+        let bus = MprisBus {
+            raw,
+            fd,
+            cmd_tx_ptr,
+        };
+        // SAFETY: `bus` owns the `sd_bus` fd for the entire lifetime of `AsyncFd<MprisBus>`.
+        let Ok(async_fd) = (unsafe { AsyncFd::register(bus) }) else {
+            warn!("MPRIS2 fd watch failed (continuing without MPRIS)");
+            return None;
         };
 
-        let conn = match Builder::session()
-            .ok()?
-            .name("org.mpris.MediaPlayer2.swampbox")
-            .ok()?
-            .serve_at("/org/mpris/MediaPlayer2", MediaPlayer2Root)
-            .ok()?
-            .serve_at("/org/mpris/MediaPlayer2", player)
-            .ok()?
-            .build()
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("MPRIS2 session bus registration failed (continuing without MPRIS): {e}");
-                return None;
+        let (state_tx, mut state_rx) = mpsc::unbounded_channel::<MprisState>();
+        tokio::spawn(async move {
+            // Drain any initial handshake messages before waiting.
+            while unsafe { swampbox_mpris_process(async_fd.get_ref().raw) } > 0 {}
+
+            loop {
+                tokio::select! {
+                    ready = async_fd.readable() => {
+                        let Ok(mut guard) = ready else { break };
+                        let mut err = false;
+                        loop {
+                            let r = unsafe { swampbox_mpris_process(async_fd.get_ref().raw) };
+                            if r < 0 {
+                                err = true;
+                                break;
+                            }
+                            if r == 0 {
+                                break;
+                            }
+                        }
+                        if err {
+                            break;
+                        }
+                        guard.clear_ready();
+                    }
+                    maybe_state = state_rx.recv() => {
+                        let Some(next) = maybe_state else { break };
+                        apply_state(async_fd.get_ref().raw, &next);
+                        debug!(
+                            "MPRIS2 properties updated (playing={}, track={})",
+                            next.playing, next.video_id
+                        );
+                    }
+                }
             }
-        };
+        });
 
-        info!("registered native MPRIS2 service at org.mpris.MediaPlayer2.swampbox");
-        Some((Self { conn, state }, cmd_rx))
+        info!("registered native MPRIS2 service at org.mpris.MediaPlayer2.swampbox (sd-bus)");
+        Some((Self { state_tx }, cmd_rx))
     }
 
-    pub async fn update(&self, next: MprisState) {
-        let prev = {
-            let mut guard = self.state.write().await;
-            let old = guard.clone();
-            *guard = next.clone();
-            old
-        };
-
-        let status_changed = prev.playing != next.playing || prev.has_track != next.has_track;
-        let meta_changed = prev.video_id != next.video_id
-            || prev.title != next.title
-            || prev.art_url != next.art_url
-            || (prev.duration_secs - next.duration_secs).abs() > 0.5;
-        let nav_changed = prev.can_next != next.can_next || prev.can_prev != next.can_prev;
-        let vol_changed = prev.volume != next.volume;
-
-        if !(status_changed || meta_changed || nav_changed || vol_changed) {
-            return;
-        }
-
-        let Ok(iface_ref) = self
-            .conn
-            .object_server()
-            .interface::<_, MediaPlayer2Player>("/org/mpris/MediaPlayer2")
-            .await
-        else {
-            return;
-        };
-        let emitter: &SignalEmitter<'_> = iface_ref.signal_emitter();
-        if status_changed {
-            let _ = iface_ref.get().await.playback_status_changed(emitter).await;
-        }
-        if meta_changed {
-            let _ = iface_ref.get().await.metadata_changed(emitter).await;
-        }
-        if nav_changed {
-            let _ = iface_ref.get().await.can_go_next_changed(emitter).await;
-            let _ = iface_ref.get().await.can_go_previous_changed(emitter).await;
-        }
-        if vol_changed {
-            let _ = iface_ref.get().await.volume_changed(emitter).await;
-        }
-        debug!(
-            "MPRIS2 properties updated (playing={}, track={})",
-            next.playing, next.video_id
-        );
+    pub fn update(&self, next: MprisState) {
+        let _ = self.state_tx.send(next);
     }
 }
