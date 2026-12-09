@@ -21,7 +21,7 @@ Fixing everything wrong with YouTube Music on the desktop of the future — nati
 
 ## ✨ What it does
 
-Most third-party Youtube Music desktop music players wrap a full web browser in the background, quietly eating half a gigabyte of memory all day. Swampbox runs natively instead — using about **15 MB of memory** while playing — so you can leave your music running without noticing it's there.
+Most third-party Youtube Music desktop music players wrap a full web browser in the background, quietly eating half a gigabyte of memory all day. Swampbox runs natively instead — using about **10 MB of memory (`6.3 MB PSS`)** — so you can leave your music running without noticing it's there.
 
 - 🎛️ **Right in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
 - 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, cycle between a spinning CD wheel, Cover Flow, and a dedicated **live audio visualizer** showcase, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
@@ -110,28 +110,32 @@ omarchy restart shell
 
 For anyone curious about how it's built or looking to hack on it:
 
-### ⚡ Footprint
-Measured during active 395 kbps Opus playback on Arch / Omarchy:
+### ⚡ Footprint & v4.0 Performance
+Measured live on Arch / Omarchy (`scripts/bench.sh`, signed in with a track loaded & MPRIS2 active):
 
-| | Browser / Electron wrapper | **Swampbox v3** |
-| :--- | :--- | :--- |
-| **Playing RAM** | ~500–730 MB RSS | **15.6 MB RSS** (`9.9 MB PSS` · `4.7 MB PrivateDirty`) |
-| **Idle RAM** | ~300 MB RSS | **9.2 MB RSS** (`5.8 MB PSS` · `1.4 MB PrivateDirty`) |
-| **Binary size** | ~150+ MB | **6.6 MB** (single stripped Rust binary with embedded QuickJS, fat LTO) |
-| **Shared libs (`ldd`)** | 200+ | **7** (`libpipewire-0.3`, `libopus`, `libc`, `libm`, `libgcc_s`, `ld-linux`, `vdso`) |
-| **Track start** | ~1–2 s | **~200–300 ms** |
+| Metric | Browser / Electron wrapper | Swampbox v3.4.0 | **Swampbox v4.0** | v3.4 → v4.0 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Live Daemon RSS** | ~500–730 MB | 19.22 MB | **10.58 MB** | **-45.0%** |
+| **Live Daemon PSS** | ~450–650 MB | 13.44 MB | **6.28 MB** | **-53.3%** |
+| **PrivateDirty Heap** | ~400+ MB | 7.30 MB | **2.75 MB** | **-62.3%** |
+| **Threads / Open FDs** | 30+ / 200+ | 7 / 36 | **5 / 17** | **-2 threads · -53% FDs** |
+| **Release Binary** | ~150+ MB | 6.53 MB | **4.86 MB** *(with embedded QuickJS)* | **-25.6% (-1.67 MB)** |
+| **Cargo Packages** | — | 237 crates | **181 crates** | **-56 crates (-23.6%)** |
+| **Shared libs (`ldd`)** | 200+ | 7 | **8** (`libpipewire-0.3`, `libopus`, `libsystemd`, `libc`, `libm`, `libgcc_s`, `ld-linux`, `vdso`) | +`libsystemd.so.0` (drops `zbus`) |
+| **Track start** | ~1–2 s | ~200–300 ms | **~200–300 ms** *(instant offline)* | — |
 
 ### 🏗️ Architecture
 
 ```text
 BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
         │
-   Service.qml  ──(Unix socket 0600, JSON-lines)──▶  swampbox daemon (Rust / tokio)
+   Service.qml  ──(Unix socket 0600, JSON-lines)──▶  swampbox daemon (Rust / current_thread tokio)
+        │                                                ├── Single shared HTTP/TLS client (rustls + native roots)
         │                                                ├── InnerTube API client (WEB_REMIX + ANDROID_MUSIC)
-        │                                                ├── Stream resolver + idle-exiting yt-dlp/ejs worker
+        │                                                ├── Stream resolver + idle-exiting yt-dlp/ejs QuickJS worker
         │                                                ├── Audio: HTTP range / local offline ─▶ symphonia + libopus
         │                                                │     └─▶ Lock-free ring ─▶ 10-band biquad EQ ─▶ PipeWire RT (+ PCM visualizer tap)
-        ├── Quickshell.Services.Pipewire (sinks)         ├── Native D-Bus MPRIS2 (org.mpris.MediaPlayer2.swampbox)
+        ├── Quickshell.Services.Pipewire (sinks)         ├── Zero-thread native MPRIS2 via sd-bus (libsystemd)
         └── notify-send (cached local art)               ├── Loopback LRU artwork cache & offline audio store (~/.cache/ogremagi.swampbox/)
                                                          └── Session & playback state (0600 JSON, background cookie rotation)
 ```
@@ -159,10 +163,11 @@ swampbox uninstall           # stop daemon & remove all local data/caches
 
 ### 📁 Repository layout & checks
 - `crates/swampbox-core` — shared models (`Track`, `EqConfig`, `StartConfig`), RPC parser, XDG paths
-- `crates/swampbox-daemon` — native audio player (`player/`, `pw_shim.c`), playback engine (`engine/`), offline audio store (`offline.rs`), InnerTube client, parsers (`parse.rs` + golden fixtures), bundled `yt-dlp/ejs`, auth, MPRIS2, art proxy, Unix socket server
-- `crates/swampbox-cli` — single `swampbox` daemon + CLI binary
+- `crates/swampbox-daemon` — native audio player (`player/`, `pw_shim.c`), zero-thread `sd-bus` MPRIS2 (`mpris.rs`, `mpris_shim.c`), playback engine (`engine/`), offline audio store (`offline.rs`), InnerTube client, parsers (`parse.rs` + golden fixtures), bundled `yt-dlp/ejs`, auth, art proxy, Unix socket server
+- `crates/swampbox-cli` — single zero-`clap` `swampbox` daemon + CLI binary
 - `manifest.json`, `Service.qml`, `BarWidget.qml`, `ui/`, `player/`, `panel/`, `views/`, `theme/`, `lib/`, `i18n/` — Omarchy 4.5+ QML plugin with live `Commons.Translations` localization
 - `bin/swampbox` — launcher wrapper (downloads verified prebuilt `x86_64` releases with `cargo build` fallback)
+- `scripts/check.sh` & `scripts/bench.sh` — full validation suite and live RAM/binary/LOC footprint benchmark
 - `.github/workflows/ci.yml` — CI running `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and `node --test`
 - `.github/workflows/release.yml` — tagged `v*` release workflow publishing `swampbox-linux-x86_64.tar.gz`, `SHA256SUMS`, and `source.sha256`
 
