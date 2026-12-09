@@ -126,6 +126,7 @@ impl StreamResolver {
             Ok(s) => Some(s),
             Err(e) => {
                 warn!("WEB_REMIX+EJS resolve failed for {video_id}: {e}");
+                self.ejs.invalidate().await;
                 last_err = e.message;
                 let mut found = None;
                 for profile in FALLBACK_PROFILES {

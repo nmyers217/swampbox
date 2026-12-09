@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::http::HttpClient;
 use flate2::read::GzDecoder;
@@ -171,8 +171,50 @@ impl EjsSolver {
         }
     }
 
+    fn latest_meta_path(&self) -> PathBuf {
+        self.cache_dir.join("latest.json")
+    }
+
+    fn load_disk_latest(&self) -> Option<PlayerMeta> {
+        let raw = fs::read_to_string(self.latest_meta_path()).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let js_hash = val["js_hash"].as_str()?.to_string();
+        let sts = val["sts"].as_u64()?;
+        let saved_at = val["saved_at"].as_u64()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.saturating_sub(saved_at) >= PLAYER_META_TTL.as_secs() {
+            return None;
+        }
+        let preprocessed_path = self.cache_dir.join(format!("{js_hash}.pre.js"));
+        if !preprocessed_path.is_file() {
+            return None;
+        }
+        Some(PlayerMeta {
+            js_hash,
+            sts,
+            preprocessed_path,
+        })
+    }
+
+    fn save_disk_latest(&self, meta: &PlayerMeta) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let payload = json!({
+            "js_hash": meta.js_hash,
+            "sts": meta.sts,
+            "saved_at": now,
+        });
+        let _ = fs::write(self.latest_meta_path(), payload.to_string());
+    }
+
     pub async fn invalidate(&self) {
         *self.meta.lock().await = None;
+        let _ = fs::remove_file(self.latest_meta_path());
     }
 
     /// Ensure we have the current YouTube Music `base.js` preprocessed and `sts` extracted.
@@ -185,6 +227,20 @@ impl EjsSolver {
             {
                 return Ok(cached.meta.clone());
             }
+        }
+
+        // Reuse fresh disk-cached player metadata across daemon restarts without downloading the
+        // full music.youtube.com HTML page on the first play/resume critical path.
+        if let Some(disk_meta) = self.load_disk_latest() {
+            debug!(
+                "reusing recent disk player metadata {} (sts={})",
+                disk_meta.js_hash, disk_meta.sts
+            );
+            *self.meta.lock().await = Some(CachedMeta {
+                meta: disk_meta.clone(),
+                checked_at: Instant::now(),
+            });
+            return Ok(disk_meta);
         }
 
         fs::create_dir_all(&self.cache_dir)?;
@@ -225,6 +281,7 @@ impl EjsSolver {
                 sts,
                 preprocessed_path: pre_path,
             };
+            self.save_disk_latest(&saved);
             *self.meta.lock().await = Some(CachedMeta {
                 meta: saved.clone(),
                 checked_at: Instant::now(),
@@ -268,6 +325,7 @@ impl EjsSolver {
             sts,
             preprocessed_path: pre_path,
         };
+        self.save_disk_latest(&meta);
         *self.meta.lock().await = Some(CachedMeta {
             meta: meta.clone(),
             checked_at: Instant::now(),
@@ -627,6 +685,32 @@ mod tests {
             .unwrap();
         assert_eq!(n.as_deref(), Some("n:hello"));
         assert_eq!(sig.as_deref(), Some("s:world"));
+    }
+
+    #[tokio::test]
+    async fn disk_latest_meta_roundtrips_and_invalidates() {
+        let tmp = crate::test_util::TempDir::new();
+        let solver = EjsSolver::new(tmp.path());
+        fs::create_dir_all(&solver.cache_dir).unwrap();
+        let pre_path = solver.cache_dir.join("abc12345.pre.js");
+        fs::write(&pre_path, "// preprocessed").unwrap();
+
+        let meta = PlayerMeta {
+            js_hash: "abc12345".into(),
+            sts: 20500,
+            preprocessed_path: pre_path.clone(),
+        };
+        solver.save_disk_latest(&meta);
+
+        // Fresh solver instance (simulating daemon restart) reuses disk metadata without HTTP.
+        let restarted = EjsSolver::new(tmp.path());
+        let loaded = restarted.load_disk_latest().expect("disk meta should load");
+        assert_eq!(loaded.js_hash, "abc12345");
+        assert_eq!(loaded.sts, 20500);
+        assert_eq!(loaded.preprocessed_path, pre_path);
+
+        restarted.invalidate().await;
+        assert!(restarted.load_disk_latest().is_none());
     }
 
     #[tokio::test]

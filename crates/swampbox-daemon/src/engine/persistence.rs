@@ -100,7 +100,8 @@ impl EngineController {
         };
 
         if let Some(vid) = restored_vid {
-            self.spawn_like_status_refresh(vid);
+            self.spawn_like_status_refresh(vid.clone());
+            self.spawn_prewarm(vid);
         }
     }
 }
