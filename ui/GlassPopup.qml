@@ -2,12 +2,14 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
+import "../player" as Player
 
 // Unified bar-anchored Wayland layer-shell popup used by both Mini-Player and Library Panel.
 // Wraps PanelWindow inside an Item so QtQuick Loader instantiates it cleanly and qmllint stays happy.
 Item {
   id: root
 
+  property var svc: null
   property Item anchorItem: null
   property QtObject bar: null
   property var owner: null
@@ -16,11 +18,14 @@ Item {
   property int cardHeight: 420
   property int margin: Style.gapsOut
   property bool acceptsKeyboardFocus: true
-  property bool calmMotion: false
+  readonly property bool albumColors: !svc || String(svc.setting("albumColors", true)) !== "false"
+  readonly property bool compositorBlur: !!svc && !!svc.glass && svc.glass.compositor
+  readonly property bool calmMotion: !!svc && String(svc.setting("motion", "full")) === "reduced"
   property Item focusTarget: null
   property Item modalFocusRoot: null
   property bool dismissOnEscape: true
   property bool focusPrimed: false
+  property bool _countedPosObserver: false
 
   default property alias body: bodyHost.children
 
@@ -84,6 +89,15 @@ Item {
   }
 
   onOpenChanged: {
+    if (svc) {
+      if (open && !_countedPosObserver) {
+        _countedPosObserver = true
+        svc.positionObservers += 1
+      } else if (!open && _countedPosObserver) {
+        _countedPosObserver = false
+        svc.positionObservers = Math.max(0, svc.positionObservers - 1)
+      }
+    }
     if (!bar) return
     if (open) {
       if (typeof bar.requestPopout === "function") bar.requestPopout(coordinatorKey)
@@ -94,6 +108,13 @@ Item {
       if (typeof bar.releasePopout === "function" && bar.activePopout === coordinatorKey) {
         bar.releasePopout(coordinatorKey)
       }
+    }
+  }
+
+  Component.onDestruction: {
+    if (_countedPosObserver && svc) {
+      _countedPosObserver = false
+      svc.positionObservers = Math.max(0, svc.positionObservers - 1)
     }
   }
 
@@ -202,6 +223,15 @@ Item {
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons
         onPressed: function(mouse) { mouse.accepted = true }
+      }
+
+      Player.ColorBloomBackdrop {
+        anchors.fill: parent
+        artworkSource: root.svc ? root.svc.trackThumb : ""
+        albumColors: root.albumColors
+        compositorBlur: root.compositorBlur
+        calmMotion: root.calmMotion
+        radius: 16
       }
 
       Item {

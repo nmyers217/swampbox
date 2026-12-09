@@ -36,16 +36,6 @@ Item {
     return (cursor >= 0 && cursor < rows.length) ? rows[cursor] : null
   }
 
-  function currentItem() {
-    const r = currentRow()
-    if (!r) return null
-    if (r.item) return r.item
-    if ((r.shelf || r.grid) && Array.isArray(r.items) && r.items.length > 0) {
-      return r.items[Math.max(0, Math.min(r.items.length - 1, colCursor))]
-    }
-    return null
-  }
-
   function moveCursor(delta) {
     const r = currentRow()
     // Inside a wrapping grid, Up/Down steps by gridCols before leaving the grid row.

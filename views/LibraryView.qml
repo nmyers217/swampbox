@@ -19,28 +19,11 @@ Item {
   property var cache: ({})
   property var currentData: null
 
-  readonly property var sectionKeys: ["playlists", "songs", "albums", "artists", "offline"]
+  readonly property alias navTarget: rowList
   readonly property bool likedPinned: !!svc && svc.isCollectionPinned("liked")
   readonly property var likedPinInfo: likedPinned && svc ? svc.offlineCollection("liked") : null
   readonly property bool showSignedOutPrompt: section !== "offline" && (!svc || !svc.signedIn)
 
-  function moveCursor(delta) { rowList.moveCursor(delta) }
-  function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
-  function jumpEdge(toEnd) { rowList.jumpEdge(toEnd) }
-  function activateCurrent() { rowList.activateCurrent() }
-  function currentItem() { return rowList.currentItem() }
-  function currentRow() { return rowList.currentRow() }
-  function cycleSubSection(delta) {
-    const idx = sectionKeys.indexOf(section)
-    const next = ((idx < 0 ? 0 : idx) + (delta > 0 ? 1 : -1) + sectionKeys.length) % sectionKeys.length
-    loadSection(sectionKeys[next], false)
-    return true
-  }
-  function toggleViewMode() {
-    if (section === "songs" || section === "offline") return false
-    gridMode = !gridMode
-    return true
-  }
   function refreshCurrent() {
     if (section === "offline") {
       if (svc) svc.refreshOffline()

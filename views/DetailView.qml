@@ -18,12 +18,7 @@ Item {
   signal openMore(string browseId, string params)
   signal saveToPlaylistItem(var item)
 
-  function moveCursor(delta) { rowList.moveCursor(delta) }
-  function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
-  function jumpEdge(toEnd) { rowList.jumpEdge(toEnd) }
-  function activateCurrent() { rowList.activateCurrent() }
-  function currentItem() { return rowList.currentItem() }
-  function currentRow() { return rowList.currentRow() }
+  readonly property alias navTarget: rowList
 
   function open(id) {
     if (!id || !svc) return

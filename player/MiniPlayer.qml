@@ -9,7 +9,6 @@ import "../ui" as UI
 UI.GlassPopup {
   id: root
 
-  property var svc: null
   signal openLibraryRequested(string tab)
   signal openLibraryTargetRequested(string tab, string subSection, string browseId)
 
@@ -33,9 +32,6 @@ UI.GlassPopup {
   readonly property bool showAmbientVisualizer: visualizerStyle !== "off" && (compact || effectiveArtworkStyle !== "visualizer")
   readonly property bool wantsVisualizer: open && visualizerStyle !== "off"
   property bool _countedVizObserver: false
-  readonly property bool albumColors: !svc || String(svc.setting("albumColors", true)) !== "false"
-  readonly property bool compositorBlur: !!svc && !!svc.glass && svc.glass.compositor
-  readonly property bool calmMotionSetting: !!svc && String(svc.setting("motion", "full")) === "reduced"
 
   readonly property real progress: (svc && svc.duration > 0) ? Math.min(1, svc.livePosition / svc.duration) : 0
   property string activeDrawer: ""
@@ -45,7 +41,6 @@ UI.GlassPopup {
     circular: true
   }
 
-  calmMotion: calmMotionSetting
   cardWidth: small ? 324 : 364
   cardHeight: Math.max(Math.round(mainCol.implicitHeight + 28), commandPalette.opened ? 396 : 0)
   dismissOnEscape: false
@@ -61,7 +56,6 @@ UI.GlassPopup {
     } else {
       Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
     }
-    if (svc) svc.positionObservers += open ? 1 : -1
   }
   onWantsVisualizerChanged: {
     if (!svc) return
@@ -74,7 +68,6 @@ UI.GlassPopup {
     }
   }
   Component.onDestruction: {
-    if (open && svc) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
     if (_countedVizObserver && svc) {
       _countedVizObserver = false
       svc.visualizerObservers = Math.max(0, svc.visualizerObservers - 1)
@@ -107,15 +100,6 @@ UI.GlassPopup {
     activeDrawer = (activeDrawer === name) ? "" : name
   }
 
-  ColorBloomBackdrop {
-    anchors.fill: parent
-    artworkSource: root.svc ? root.svc.trackThumb : ""
-    albumColors: root.albumColors
-    compositorBlur: root.compositorBlur
-    calmMotion: root.calmMotionSetting
-    radius: 16
-  }
-
   // Subtle ambient audio visualizer behind the frosted glass card (works across Full, Compact & Small)
   AudioVisualizer {
     anchors.fill: parent
@@ -123,7 +107,7 @@ UI.GlassPopup {
     svc: root.svc
     variant: "ambient"
     mode: root.visualizerStyle
-    calmMotion: root.calmMotionSetting
+    calmMotion: root.calmMotion
     cardRadius: 16
     focalY: root.compact ? -1 : 128
   }
@@ -323,7 +307,7 @@ UI.GlassPopup {
         visible: root.effectiveArtworkStyle === "dial"
         svc: root.svc
         compact: false
-        calmMotion: root.calmMotionSetting
+        calmMotion: root.calmMotion
         progress: root.progress
         onSwitchStyleRequested: root.toggleArtworkStyle()
       }
@@ -332,7 +316,7 @@ UI.GlassPopup {
         anchors.fill: parent
         visible: root.effectiveArtworkStyle === "flow"
         svc: root.svc
-        calmMotion: root.calmMotionSetting
+        calmMotion: root.calmMotion
         onSwitchStyleRequested: root.toggleArtworkStyle()
       }
 
@@ -342,7 +326,7 @@ UI.GlassPopup {
         svc: root.svc
         variant: "showcase"
         mode: root.visualizerStyle
-        calmMotion: root.calmMotionSetting
+        calmMotion: root.calmMotion
         onCycleModeRequested: root.cycleVisualizerStyle()
         onSwitchShowcaseRequested: root.toggleArtworkStyle()
       }

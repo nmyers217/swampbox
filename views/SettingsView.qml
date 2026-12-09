@@ -32,17 +32,6 @@ Item {
     { key: "engine", label: SwampTheme.Strings.t("settings.section.engine"), glyph: "gear" }
   ]
 
-  function cycleSubSection(delta) {
-    let idx = 0
-    for (let i = 0; i < navSections.length; i++) {
-      if (navSections[i].key === section) { idx = i; break }
-    }
-    const next = (idx + (delta > 0 ? 1 : -1) + navSections.length) % navSections.length
-    section = navSections[next].key
-    settingsFlick.contentY = 0
-    return true
-  }
-
   function moveCursor(delta) {
     const maxY = Math.max(0, settingsFlick.contentHeight - settingsFlick.height)
     settingsFlick.contentY = Math.max(0, Math.min(maxY, settingsFlick.contentY + delta * 56))

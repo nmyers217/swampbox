@@ -1,5 +1,4 @@
 import QtQuick
-import "../player" as Player
 import "../theme" as SwampTheme
 import "../ui" as UI
 import "../views" as Views
@@ -9,7 +8,6 @@ import "../views" as Views
 UI.GlassPopup {
   id: root
 
-  property var svc: null
   property string initialTab: "library"
   property string initialSettingsSection: ""
   property string initialBrowseId: ""
@@ -19,11 +17,6 @@ UI.GlassPopup {
   property var detailStack: []
   readonly property bool showingDetail: detailStack.length > 0
 
-  readonly property bool albumColors: !svc || String(svc.setting("albumColors", true)) !== "false"
-  readonly property bool compositorBlur: !!svc && !!svc.glass && svc.glass.compositor
-  readonly property bool calmMotionSetting: !!svc && String(svc.setting("motion", "full")) === "reduced"
-
-  calmMotion: calmMotionSetting
   cardWidth: 720
   cardHeight: 560
   dismissOnEscape: false
@@ -49,16 +42,11 @@ UI.GlassPopup {
         }
         Qt.callLater(function() { keyRoot.forceActiveFocus() })
       }
-      if (svc) svc.positionObservers += 1
     } else {
       commandPalette.closePalette()
       hintOverlay.closeHints()
       paletteToast.hide()
-      if (svc) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
     }
-  }
-  Component.onDestruction: {
-    if (open && svc) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
   }
 
   function openDetail(browseId) {
@@ -109,15 +97,6 @@ UI.GlassPopup {
     }
   }
 
-  Player.ColorBloomBackdrop {
-    anchors.fill: parent
-    artworkSource: root.svc ? root.svc.trackThumb : ""
-    albumColors: root.albumColors
-    compositorBlur: root.compositorBlur
-    calmMotion: root.calmMotionSetting
-    radius: 16
-  }
-
   Item {
     id: keyRoot
     anchors.fill: parent
@@ -159,7 +138,8 @@ UI.GlassPopup {
       const tabKeys = [Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6]
       const tabNames = ["home", "library", "queue", "lyrics", "history", "settings"]
       const tabIdx = tabKeys.indexOf(k)
-      const v = root.activeView()
+      const active = root.activeView()
+      const v = (active && active.navTarget) ? active.navTarget : active
 
       if (k === Qt.Key_Slash || (ctrl && k === Qt.Key_F)) {
         root.detailStack = []

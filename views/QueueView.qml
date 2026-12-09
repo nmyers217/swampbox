@@ -13,13 +13,8 @@ Item {
   signal saveToPlaylistItem(var item)
 
   property bool loadingMore: false
+  readonly property alias navTarget: rowList
 
-  function moveCursor(delta) { rowList.moveCursor(delta) }
-  function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
-  function jumpEdge(toEnd) { rowList.jumpEdge(toEnd) }
-  function activateCurrent() { rowList.activateCurrent() }
-  function currentItem() { return rowList.currentItem() }
-  function currentRow() { return rowList.currentRow() }
   function moveSelectedInQueue(delta) {
     const r = rowList.currentRow()
     if (!svc || !r || r.automix || r.current || typeof r.queueIndex !== "number") return false

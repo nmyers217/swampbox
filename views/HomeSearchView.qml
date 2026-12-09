@@ -25,28 +25,12 @@ Item {
   property bool loading: false
   property bool homeLoaded: false
 
-  readonly property var filterKeys: ["", "songs", "albums", "artists", "playlists", "videos"]
+  readonly property alias navTarget: rowList
 
   function focusSearch() {
     suggestCursor = -1
     searchInput.forceActiveFocus()
     searchInput.selectAll()
-  }
-
-  function moveCursor(delta) { rowList.moveCursor(delta) }
-  function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
-  function jumpEdge(toEnd) { rowList.jumpEdge(toEnd) }
-  function activateCurrent() { rowList.activateCurrent() }
-  function currentItem() { return rowList.currentItem() }
-  function currentRow() { return rowList.currentRow() }
-
-  function cycleSubSection(delta) {
-    if (query === "") return false
-    const idx = filterKeys.indexOf(filter)
-    const next = ((idx < 0 ? 0 : idx) + (delta > 0 ? 1 : -1) + filterKeys.length) % filterKeys.length
-    filter = filterKeys[next]
-    runSearch(query, filter)
-    return true
   }
 
   function loadHome() {
