@@ -43,10 +43,26 @@ BarWidget {
     }
   }
 
-  onSvcChanged: pushSettings()
+  property var _registeredSvc: null
+  readonly property string screenName: (QsWindow.window && QsWindow.window.screen)
+    ? String(QsWindow.window.screen.name)
+    : ""
+
+  function syncBarRegistration() {
+    if (_registeredSvc === svc) return
+    if (_registeredSvc && typeof _registeredSvc.unregisterBarWidget === "function") {
+      _registeredSvc.unregisterBarWidget(root)
+    }
+    _registeredSvc = svc
+    if (_registeredSvc && typeof _registeredSvc.registerBarWidget === "function") {
+      _registeredSvc.registerBarWidget(root)
+    }
+  }
+
+  onSvcChanged: { syncBarRegistration(); pushSettings() }
   onEffectiveSettingsChanged: pushSettings()
   onBarChanged: pushSettings()
-  Component.onCompleted: pushSettings()
+  Component.onCompleted: { syncBarRegistration(); pushSettings() }
 
   // Popup state: "none" | "mini" | "library"
   property string openSurface: "none"
@@ -67,15 +83,6 @@ BarWidget {
     else openSurface = "none"
   }
 
-  // CLI IPC target: `omarchy-shell ogremagi.swampbox toggle|open|close|library`
-  IpcHandler {
-    target: "ogremagi.swampbox"
-    function toggle() { root.toggle() }
-    function open() { root.openMini() }
-    function close() { root.close() }
-    function library() { root.openLibrary("library") }
-  }
-
   // Bind SwampTheme.Palette.accent to the extracted album colour when enabled
   Binding {
     target: SwampTheme.Palette
@@ -92,6 +99,10 @@ BarWidget {
     svc.positionObservers += _watchingPos ? 1 : -1
   }
   Component.onDestruction: {
+    if (_registeredSvc && typeof _registeredSvc.unregisterBarWidget === "function") {
+      _registeredSvc.unregisterBarWidget(root)
+      _registeredSvc = null
+    }
     if (svc && _watchingPos) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
   }
 

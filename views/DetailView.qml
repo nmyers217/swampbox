@@ -140,7 +140,7 @@ Item {
             spacing: 8
 
             UI.HitButton {
-              visible: root.realPlaylistId !== "" || (!!root.detail && root.detail.tracks && root.detail.tracks.length > 0)
+              visible: root.realPlaylistId !== "" || !!(root.detail && root.detail.tracks && root.detail.tracks.length > 0)
               glyph: "play"
               label: SwampTheme.Strings.t("transport.play")
               glyphSize: 13

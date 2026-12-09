@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Services.Pipewire
 import qs.Commons
@@ -23,6 +24,58 @@ Item {
   property var shell: null
   property var settings: ({})
   property var pendingSettings: ({})
+  property var _barWidgets: []
+
+  function registerBarWidget(w) {
+    if (!w) return
+    const next = _barWidgets.filter(function(item) { return item && item !== w })
+    next.push(w)
+    _barWidgets = next
+  }
+
+  function unregisterBarWidget(w) {
+    if (!w) return
+    _barWidgets = _barWidgets.filter(function(item) { return item && item !== w })
+  }
+
+  function _dispatchIpc(action) {
+    const live = _barWidgets.filter(function(w) { return !!w })
+    _barWidgets = live
+    if (live.length === 0) return
+
+    let anyOpen = false
+    for (let i = 0; i < live.length; i++) {
+      if (live[i].openSurface !== "none") anyOpen = true
+    }
+    if (action === "close" || (action === "toggle" && anyOpen)) {
+      for (let j = 0; j < live.length; j++) live[j].close()
+      return
+    }
+
+    const focusedName = Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name) : ""
+    let target = null
+    if (focusedName) {
+      for (let k = live.length - 1; k >= 0; k--) {
+        if (live[k].screenName === focusedName) { target = live[k]; break }
+      }
+    }
+    if (!target) target = live[live.length - 1]
+    for (let m = 0; m < live.length; m++) {
+      if (live[m] !== target && live[m].openSurface !== "none") live[m].close()
+    }
+    if (action === "library") target.openLibrary("library")
+    else target.openMini()
+  }
+
+  // Single plugin-wide CLI IPC target (avoids duplicate-handler collisions across monitors):
+  // `omarchy-shell ogremagi.swampbox toggle|open|close|library`
+  IpcHandler {
+    target: "ogremagi.swampbox"
+    function toggle() { root._dispatchIpc("toggle") }
+    function open() { root._dispatchIpc("open") }
+    function close() { root._dispatchIpc("close") }
+    function library() { root._dispatchIpc("library") }
+  }
 
   function setting(name, fallback) {
     const val = settings ? settings[name] : undefined

@@ -23,6 +23,10 @@ use self::pipewire::PipeWireOut;
 pub use self::visualizer::{VisualizerAnalyzer, VisualizerFrame, VisualizerTap};
 use crate::trim_heap;
 
+/// Release the PipeWire playback stream after this much continuous pause/idle time so the
+/// daemon drops back to its idle memory/thread/FD footprint and stops holding an audio node.
+const PIPEWIRE_IDLE_RELEASE: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Clone)]
 pub enum PlayerCmd {
     LoadUrl {
@@ -303,6 +307,8 @@ struct PlayerState {
     active: Option<ActiveTrack>,
     cur_cancel: CancelToken,
     paused: bool,
+    paused_since: Option<Instant>,
+    paused_resume_pos: Option<f64>,
     dsp_cfg: DspSettings,
     crossfade_secs: u8,
     trim_silence: bool,
@@ -343,6 +349,8 @@ impl PlayerState {
             active: None,
             cur_cancel: CancelToken::new(),
             paused: true,
+            paused_since: None,
+            paused_resume_pos: None,
             dsp_cfg: DspSettings::new(),
             crossfade_secs: 0,
             trim_silence: false,
@@ -412,6 +420,31 @@ impl PlayerState {
         self.reset_playback_buffers();
         self.active = None;
         self.paused = true;
+        self.paused_since = Some(Instant::now());
+        self.paused_resume_pos = None;
+    }
+
+    fn release_idle_pipewire(&mut self) {
+        if self.pw_out.is_none() || (!self.paused && self.active.is_some()) {
+            return;
+        }
+        if self
+            .paused_since
+            .is_none_or(|t| t.elapsed() < PIPEWIRE_IDLE_RELEASE)
+        {
+            return;
+        }
+        let pos = self.current_pos_dur().0;
+        self.pending_transition = None;
+        self.active_crossfade = None;
+        if let Some(track) = &mut self.active {
+            track.seek_base_secs = pos;
+            self.paused_resume_pos = Some(pos);
+        }
+        self.pw_out = None;
+        self.paused_since = None;
+        trim_heap();
+        info!("released idle PipeWire playback stream after 5m pause");
     }
 
     fn activate_track(&mut self, mut track: ActiveTrack, fail_on_prefill_err: Option<f64>) -> bool {
@@ -460,6 +493,8 @@ impl PlayerState {
         }
 
         self.active = Some(track);
+        self.paused_since = self.paused.then(Instant::now);
+        self.paused_resume_pos = None;
         true
     }
 
@@ -520,6 +555,8 @@ impl PlayerState {
                 self.reset_playback_buffers();
                 self.active = None;
                 self.paused = start_paused;
+                self.paused_since = start_paused.then(Instant::now);
+                self.paused_resume_pos = None;
                 self.dsp_cfg.track_loudness_db = loudness_db;
 
                 let reused_pref = (seek_secs <= 0.25
@@ -570,7 +607,28 @@ impl PlayerState {
             }
             PlayerCmd::SetPaused(p) => {
                 self.paused = p;
-                if let Some(pw) = &self.pw_out {
+                self.paused_since = p.then(Instant::now);
+                if !p && self.pw_out.is_none() {
+                    if let Some(mut track) = self.active.take() {
+                        let resume_pos = self.paused_resume_pos.take();
+                        if let Some(pos) = resume_pos {
+                            match track.seek(pos) {
+                                Ok(_) => {}
+                                Err(err @ TrackErr::Expired(_)) => {
+                                    self.abort_track_on_err(err, pos);
+                                    return true;
+                                }
+                                Err(TrackErr::Failed(e)) => {
+                                    warn!("resume seek after idle release failed: {e}");
+                                }
+                            }
+                        }
+                        let fail_pos = resume_pos.unwrap_or(track.seek_base_secs);
+                        if !self.activate_track(track, Some(fail_pos)) {
+                            return true;
+                        }
+                    }
+                } else if let Some(pw) = &self.pw_out {
                     pw.set_active(!self.paused && self.active.is_some());
                 }
                 self.emit_state(false);
@@ -578,12 +636,14 @@ impl PlayerState {
             PlayerCmd::Seek(secs) => {
                 self.applied_seek_epoch = self.seek_epoch.load(Ordering::Acquire);
                 self.reset_playback_buffers();
-                let res = self.active.as_mut().map(|t| t.seek(secs));
-                if let (Some(res), Some(pw)) = (res, &self.pw_out) {
+                self.paused_resume_pos = None;
+                if let Some(res) = self.active.as_mut().map(|t| t.seek(secs)) {
                     match res {
                         Ok(_) => {
-                            pw.shared.played_frames.store(0, Ordering::Relaxed);
-                            pw.set_active(!self.paused);
+                            if let Some(pw) = &self.pw_out {
+                                pw.shared.played_frames.store(0, Ordering::Relaxed);
+                                pw.set_active(!self.paused);
+                            }
                             self.emit_state(false);
                         }
                         Err(err @ TrackErr::Expired(_)) => {
@@ -591,7 +651,9 @@ impl PlayerState {
                         }
                         Err(TrackErr::Failed(e)) => {
                             warn!("audio seek failed: {e}");
-                            pw.set_active(!self.paused);
+                            if let Some(pw) = &self.pw_out {
+                                pw.set_active(!self.paused);
+                            }
                         }
                     }
                 }
@@ -617,11 +679,11 @@ impl PlayerState {
             PlayerCmd::Stop => {
                 self.prefetch.clear(true);
                 self.reset_playback_buffers();
-                if let Some(pw) = &self.pw_out {
-                    pw.shared.played_frames.store(0, Ordering::Relaxed);
-                }
+                self.pw_out = None;
                 self.active = None;
                 self.paused = true;
+                self.paused_since = None;
+                self.paused_resume_pos = None;
                 self.dsp_cfg.track_loudness_db = None;
                 trim_heap();
                 self.emit_state(false);
@@ -783,7 +845,13 @@ impl PlayerState {
             self.prefetch.drain(&self.prefetch_rx);
 
             let mut first = if self.active.is_none() || self.paused {
-                match self.cmd_rx.recv_timeout(Duration::from_millis(120)) {
+                self.release_idle_pipewire();
+                let wait = if self.pw_out.is_some() {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(500)
+                };
+                match self.cmd_rx.recv_timeout(wait) {
                     Ok(c) => Some(c),
                     Err(std_mpsc::RecvTimeoutError::Timeout) => None,
                     Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'outer,
@@ -869,6 +937,7 @@ impl PlayerState {
                     pw.set_active(false);
                     let _ = self.evt_tx.send(PlayerEvent::Ended);
                     self.paused = true;
+                    self.paused_since = Some(Instant::now());
                 }
             }
 

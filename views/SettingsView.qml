@@ -337,7 +337,7 @@ Item {
           }
 
           Column {
-            visible: !!root.svc && root.svc.signedIn && root.svc.channels && root.svc.channels.length > 1
+            visible: !!root.svc && root.svc.signedIn && Array.isArray(root.svc.channels) && root.svc.channels.length > 1
             width: parent.width
             spacing: 6
 
