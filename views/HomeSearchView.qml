@@ -13,10 +13,7 @@ Item {
 
   signal activateItem(var row)
   signal openMore(string browseId, string params)
-  signal playNextItem(var item)
-  signal addToQueueItem(var item)
   signal saveToPlaylistItem(var item)
-  signal radioItem(var item)
   signal returnFocusRequested()
 
   property string query: ""
@@ -293,10 +290,7 @@ Item {
         : SwampTheme.Strings.t("search.loadingHome")
       onActivateItem: function(r) { root.activateItem(r) }
       onOpenMore: function(id, params) { root.openMore(id, params) }
-      onPlayNextItem: function(it) { root.playNextItem(it) }
-      onAddToQueueItem: function(it) { root.addToQueueItem(it) }
       onSaveToPlaylistItem: function(it) { root.saveToPlaylistItem(it) }
-      onRadioItem: function(it) { root.radioItem(it) }
     }
   }
 }

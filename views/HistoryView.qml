@@ -11,10 +11,7 @@ Item {
   property bool active: false
 
   signal activateItem(var row)
-  signal playNextItem(var item)
-  signal addToQueueItem(var item)
   signal saveToPlaylistItem(var item)
-  signal radioItem(var item)
 
   property var rows: []
   property bool loading: false
@@ -112,10 +109,7 @@ Item {
       loading: root.loading
       emptyText: SwampTheme.Strings.t("history.empty")
       onActivateItem: function(r) { root.activateItem(r) }
-      onPlayNextItem: function(it) { root.playNextItem(it) }
-      onAddToQueueItem: function(it) { root.addToQueueItem(it) }
       onSaveToPlaylistItem: function(it) { root.saveToPlaylistItem(it) }
-      onRadioItem: function(it) { root.radioItem(it) }
     }
   }
 }

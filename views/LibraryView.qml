@@ -11,10 +11,7 @@ Item {
   property bool active: false
 
   signal activateItem(var row)
-  signal playNextItem(var item)
-  signal addToQueueItem(var item)
   signal saveToPlaylistItem(var item)
-  signal radioItem(var item)
 
   property string section: "playlists"
   property bool gridMode: true
@@ -345,10 +342,7 @@ Item {
         }
         root.activateItem(r)
       }
-      onPlayNextItem: function(it) { root.playNextItem(it) }
-      onAddToQueueItem: function(it) { root.addToQueueItem(it) }
       onSaveToPlaylistItem: function(it) { root.saveToPlaylistItem(it) }
-      onRadioItem: function(it) { root.radioItem(it) }
     }
   }
 }

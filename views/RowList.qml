@@ -24,10 +24,7 @@ Item {
 
   signal activateItem(var row)
   signal openMore(string browseId, string params)
-  signal playNextItem(var item)
-  signal addToQueueItem(var item)
   signal saveToPlaylistItem(var item)
-  signal radioItem(var item)
   signal moveQueueItem(int fromIdx, int toIdx)
   signal removeQueueItem(int idx, bool automix)
 
@@ -455,14 +452,14 @@ Item {
                 }
               }
               RowBtn {
-                visible: !root.queueMode && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
+                visible: !root.queueMode && !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
                 glyph: "play-next"; tooltip: SwampTheme.Strings.t("row.playNext")
-                onClicked: root.playNextItem(rowDelegate.modelData.item)
+                onClicked: root.svc.queueAdd({ videoId: rowDelegate.modelData.item.videoId, mode: "next" })
               }
               RowBtn {
-                visible: !root.queueMode && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
+                visible: !root.queueMode && !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
                 glyph: "plus"; tooltip: SwampTheme.Strings.t("row.addToQueue")
-                onClicked: root.addToQueueItem(rowDelegate.modelData.item)
+                onClicked: root.svc.queueAdd({ videoId: rowDelegate.modelData.item.videoId, mode: "end" })
               }
               RowBtn {
                 visible: rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
@@ -470,9 +467,9 @@ Item {
                 onClicked: root.saveToPlaylistItem(rowDelegate.modelData.item)
               }
               RowBtn {
-                visible: !root.queueMode && rowDelegate.isItem && (!!rowDelegate.modelData.item.videoId || !!rowDelegate.modelData.item.radio)
+                visible: !root.queueMode && !!root.svc && rowDelegate.isItem && (!!rowDelegate.modelData.item.videoId || !!rowDelegate.modelData.item.radio)
                 glyph: "radio"; tooltip: SwampTheme.Strings.t("row.startRadio")
-                onClicked: root.radioItem(rowDelegate.modelData.item)
+                onClicked: root.svc.startRadio(rowDelegate.modelData.item.radio || { videoId: rowDelegate.modelData.item.videoId })
               }
             }
           }

@@ -96,9 +96,6 @@ UI.GlassPopup {
     }
   }
 
-  function queueAdd(it, mode) { if (svc) svc.queueAdd({ videoId: it.videoId, mode: mode }) }
-  function startRadio(it) { if (svc) svc.startRadio({ videoId: it.videoId }) }
-
   function activeView() {
     if (showingDetail) return detailView
     switch (tab) {
@@ -278,10 +275,7 @@ UI.GlassPopup {
           svc: root.svc
           onActivateItem: function(r) { root.handleActivateRow(r) }
           onOpenMore: function(id) { root.openDetail(id) }
-          onPlayNextItem: function(it) { root.queueAdd(it, "next") }
-          onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onRadioItem: function(it) { root.startRadio(it) }
           onReturnFocusRequested: keyRoot.forceActiveFocus()
         }
 
@@ -292,10 +286,7 @@ UI.GlassPopup {
           active: root.open && visible
           svc: root.svc
           onActivateItem: function(r) { root.handleActivateRow(r) }
-          onPlayNextItem: function(it) { root.queueAdd(it, "next") }
-          onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onRadioItem: function(it) { root.startRadio(it) }
         }
 
         Views.QueueView {
@@ -322,10 +313,7 @@ UI.GlassPopup {
           active: root.open && visible
           svc: root.svc
           onActivateItem: function(r) { root.handleActivateRow(r) }
-          onPlayNextItem: function(it) { root.queueAdd(it, "next") }
-          onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onRadioItem: function(it) { root.startRadio(it) }
         }
 
         Views.SettingsView {
@@ -343,10 +331,7 @@ UI.GlassPopup {
           onBackRequested: root.popDetail()
           onActivateItem: function(r) { root.handleActivateRow(r) }
           onOpenMore: function(id) { root.openDetail(id) }
-          onPlayNextItem: function(it) { root.queueAdd(it, "next") }
-          onAddToQueueItem: function(it) { root.queueAdd(it, "end") }
           onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onRadioItem: function(it) { root.startRadio(it) }
         }
       }
 

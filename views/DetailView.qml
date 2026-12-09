@@ -16,10 +16,7 @@ Item {
   signal backRequested()
   signal activateItem(var row)
   signal openMore(string browseId, string params)
-  signal playNextItem(var item)
-  signal addToQueueItem(var item)
   signal saveToPlaylistItem(var item)
-  signal radioItem(var item)
 
   function moveCursor(delta) { rowList.moveCursor(delta) }
   function moveHorizontal(delta) { return rowList.moveHorizontal(delta) }
@@ -253,10 +250,7 @@ Item {
         }
       }
       onOpenMore: function(id, params) { root.openMore(id, params) }
-      onPlayNextItem: function(it) { root.playNextItem(it) }
-      onAddToQueueItem: function(it) { root.addToQueueItem(it) }
       onSaveToPlaylistItem: function(it) { root.saveToPlaylistItem(it) }
-      onRadioItem: function(it) { root.radioItem(it) }
     }
 
     UI.HitButton {

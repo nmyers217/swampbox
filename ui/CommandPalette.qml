@@ -65,6 +65,19 @@ Rectangle {
     if (!opened) return []
     const cmds = []
     const s = root.svc
+    const stOn = SwampTheme.Strings.t("palette.state.on"), stOff = SwampTheme.Strings.t("palette.state.off"), stAct = SwampTheme.Strings.t("palette.state.active")
+
+    const add = function(id, cat, title, glyph, kw, action, arg, sub, active) {
+      cmds.push({
+        id: id, category: cat, title: title, subtitle: sub || "",
+        glyph: glyph, keywords: kw, active: !!active, action: action,
+        arg: arg === undefined ? "" : arg
+      })
+    }
+    const addToggle = function(id, cat, key, def, title, glyph, kw) {
+      const on = root.settingBool(key, def)
+      add(id, cat, title, glyph, kw, "toggleSetting", { key: key, def: def }, on ? stOn : stOff, on)
+    }
 
     const catNav = SwampTheme.Strings.t("palette.cat.navigation")
     const catPlay = SwampTheme.Strings.t("palette.cat.playback")
@@ -84,337 +97,90 @@ Rectangle {
       const upcomingCount = Math.max(0, qItems.length - qIdx - 1)
 
       if (s.hasTrack || qItems.length > 0) {
-        cmds.push({
-          id: "play-toggle",
-          category: catPlay,
-          title: s.playing ? SwampTheme.Strings.t("transport.pause") : SwampTheme.Strings.t("transport.play"),
-          subtitle: s.hasTrack ? s.trackTitle : "",
-          glyph: s.playing ? "pause" : "play",
-          keywords: "play pause toggle space playback",
-          active: s.playing,
-          action: "transport",
-          arg: "toggle"
-        })
+        add("play-toggle", catPlay, s.playing ? SwampTheme.Strings.t("transport.pause") : SwampTheme.Strings.t("transport.play"),
+            s.playing ? "pause" : "play", "play pause toggle space playback",
+            "transport", "toggle", s.hasTrack ? s.trackTitle : "", s.playing)
       }
       if (s.hasTrack) {
-        cmds.push({
-          id: "play-next",
-          category: catPlay,
-          title: SwampTheme.Strings.t("transport.next"),
-          subtitle: "",
-          glyph: "next",
-          keywords: "next skip forward track song",
-          active: false,
-          action: "transport",
-          arg: "next"
-        })
-        cmds.push({
-          id: "play-prev",
-          category: catPlay,
-          title: SwampTheme.Strings.t("transport.previous"),
-          subtitle: "",
-          glyph: "previous",
-          keywords: "previous prev back track song",
-          active: false,
-          action: "transport",
-          arg: "previous"
-        })
+        add("play-next", catPlay, SwampTheme.Strings.t("transport.next"), "next", "next skip forward track song", "transport", "next")
+        add("play-prev", catPlay, SwampTheme.Strings.t("transport.previous"), "previous", "previous prev back track song", "transport", "previous")
       }
       if (qItems.length > 2 && upcomingCount >= 2) {
-        cmds.push({
-          id: "play-shuffle",
-          category: catPlay,
-          title: SwampTheme.Strings.t("palette.cmd.shuffleQueue"),
-          subtitle: SwampTheme.Strings.tn("palette.upcomingCount", upcomingCount).arg(Commons.I18n.formatNumber(upcomingCount)),
-          glyph: "shuffle",
-          keywords: "shuffle random mix queue upcoming",
-          active: s.shuffled,
-          action: "shuffle",
-          arg: ""
-        })
+        const upSub = SwampTheme.Strings.tn("palette.upcomingCount", upcomingCount).arg(Commons.I18n.formatNumber(upcomingCount))
+        add("play-shuffle", catPlay, SwampTheme.Strings.t("palette.cmd.shuffleQueue"), "shuffle", "shuffle random mix queue upcoming", "shuffle", "", upSub, s.shuffled)
       }
-      cmds.push({
-        id: "play-repeat",
-        category: catPlay,
-        title: SwampTheme.Strings.t("palette.cmd.cycleRepeat"),
-        subtitle: Model.repeatLabel(s.repeatMode),
-        glyph: s.repeatMode === "ONE" ? "repeat-one" : "repeat",
-        keywords: "repeat loop all one off",
-        active: s.repeatMode !== "NONE",
-        action: "repeat",
-        arg: ""
-      })
+      add("play-repeat", catPlay, SwampTheme.Strings.t("palette.cmd.cycleRepeat"), s.repeatMode === "ONE" ? "repeat-one" : "repeat",
+          "repeat loop all one off", "repeat", "", Model.repeatLabel(s.repeatMode), s.repeatMode !== "NONE")
       if (s.hasTrack && s.signedIn) {
-        cmds.push({
-          id: "play-like",
-          category: catPlay,
-          title: s.likeStatus === "LIKE" ? SwampTheme.Strings.t("transport.removeLike") : SwampTheme.Strings.t("transport.like"),
-          subtitle: s.trackTitle,
-          glyph: s.likeStatus === "LIKE" ? "heart-fill" : "heart",
-          keywords: "like heart favorite love",
-          active: s.likeStatus === "LIKE",
-          action: "like",
-          arg: ""
-        })
-        cmds.push({
-          id: "play-dislike",
-          category: catPlay,
-          title: SwampTheme.Strings.t("transport.dislike"),
-          subtitle: s.trackTitle,
-          glyph: "thumb-down",
-          keywords: "dislike thumb down",
-          active: s.likeStatus === "DISLIKE",
-          action: "dislike",
-          arg: ""
-        })
+        const liked = s.likeStatus === "LIKE"
+        add("play-like", catPlay, liked ? SwampTheme.Strings.t("transport.removeLike") : SwampTheme.Strings.t("transport.like"),
+            liked ? "heart-fill" : "heart", "like heart favorite love", "like", "", s.trackTitle, liked)
+        add("play-dislike", catPlay, SwampTheme.Strings.t("transport.dislike"), "thumb-down", "dislike thumb down",
+            "dislike", "", s.trackTitle, s.likeStatus === "DISLIKE")
       }
       if (s.hasTrack) {
-        cmds.push({
-          id: "play-radio",
-          category: catPlay,
-          title: SwampTheme.Strings.t("palette.cmd.startRadio"),
-          subtitle: s.trackTitle,
-          glyph: "radio",
-          keywords: "radio mix similar station",
-          active: false,
-          action: "radioCurrent",
-          arg: ""
-        })
+        add("play-radio", catPlay, SwampTheme.Strings.t("palette.cmd.startRadio"), "radio", "radio mix similar station", "radioCurrent", "", s.trackTitle)
         if (s.duration > 0) {
-          cmds.push({
-            id: "seek-fwd",
-            category: catPlay,
-            title: SwampTheme.Strings.t("palette.cmd.seekForward"),
-            subtitle: "",
-            glyph: "forward",
-            keywords: "seek forward skip ahead 10s",
-            active: false,
-            action: "seekDelta",
-            arg: 10
-          })
-          cmds.push({
-            id: "seek-back",
-            category: catPlay,
-            title: SwampTheme.Strings.t("palette.cmd.seekBack"),
-            subtitle: "",
-            glyph: "back",
-            keywords: "seek back rewind 10s",
-            active: false,
-            action: "seekDelta",
-            arg: -10
-          })
+          add("seek-fwd", catPlay, SwampTheme.Strings.t("palette.cmd.seekForward"), "forward", "seek forward skip ahead 10s", "seekDelta", 10)
+          add("seek-back", catPlay, SwampTheme.Strings.t("palette.cmd.seekBack"), "back", "seek back rewind 10s", "seekDelta", -10)
         }
       }
-      cmds.push({
-        id: "play-mute",
-        category: catPlay,
-        title: s.muted ? SwampTheme.Strings.t("transport.unmute") : SwampTheme.Strings.t("transport.mute"),
-        subtitle: String(s.volume) + "%",
-        glyph: s.muted ? "volume-mute" : "volume-high",
-        keywords: "mute unmute silence volume audio",
-        active: s.muted,
-        action: "muteToggle",
-        arg: ""
-      })
-      cmds.push({
-        id: "vol-up",
-        category: catPlay,
-        title: SwampTheme.Strings.t("palette.cmd.volumeUp"),
-        subtitle: String(s.volume) + "%",
-        glyph: "volume-high",
-        keywords: "volume up louder audio",
-        active: false,
-        action: "volumeDelta",
-        arg: 2
-      })
-      cmds.push({
-        id: "vol-down",
-        category: catPlay,
-        title: SwampTheme.Strings.t("palette.cmd.volumeDown"),
-        subtitle: String(s.volume) + "%",
-        glyph: "volume-low",
-        keywords: "volume down quieter audio",
-        active: false,
-        action: "volumeDelta",
-        arg: -2
-      })
+      const volStr = String(s.volume) + "%"
+      add("play-mute", catPlay, s.muted ? SwampTheme.Strings.t("transport.unmute") : SwampTheme.Strings.t("transport.mute"),
+          s.muted ? "volume-mute" : "volume-high", "mute unmute silence volume audio", "muteToggle", "", volStr, s.muted)
+      add("vol-up", catPlay, SwampTheme.Strings.t("palette.cmd.volumeUp"), "volume-high", "volume up louder audio", "volumeDelta", 2, volStr)
+      add("vol-down", catPlay, SwampTheme.Strings.t("palette.cmd.volumeDown"), "volume-low", "volume down quieter audio", "volumeDelta", -2, volStr)
     }
 
     // ---- Navigation / Tabs ----
-    cmds.push({
-      id: "nav-search",
-      category: catNav,
-      title: SwampTheme.Strings.t("palette.cmd.search"),
-      subtitle: "/",
-      glyph: "search",
-      keywords: "search find query home",
-      active: false,
-      action: "openTab",
-      arg: { tab: "search", sub: "" }
-    })
-    cmds.push({
-      id: "nav-home",
-      category: catNav,
-      title: SwampTheme.Strings.t("nav.home"),
-      subtitle: "",
-      glyph: "search",
-      keywords: "home tab discover",
-      active: false,
-      action: "openTab",
-      arg: { tab: "home", sub: "" }
-    })
-    cmds.push({
-      id: "nav-library",
-      category: catNav,
-      title: SwampTheme.Strings.t("nav.library"),
-      subtitle: "",
-      glyph: "list",
-      keywords: "library tab playlists songs albums artists",
-      active: false,
-      action: "openTab",
-      arg: { tab: "library", sub: "" }
-    })
-    cmds.push({
-      id: "nav-queue",
-      category: catNav,
-      title: SwampTheme.Strings.t("nav.queue"),
-      subtitle: "",
-      glyph: "queue",
-      keywords: "queue up next tracks",
-      active: false,
-      action: "openTab",
-      arg: { tab: "queue", sub: "" }
-    })
-    cmds.push({
-      id: "nav-lyrics",
-      category: catNav,
-      title: SwampTheme.Strings.t("nav.lyrics"),
-      subtitle: "",
-      glyph: "lyrics",
-      keywords: "lyrics synced words",
-      active: false,
-      action: "openTab",
-      arg: { tab: "lyrics", sub: "" }
-    })
-    cmds.push({
-      id: "nav-history",
-      category: catNav,
-      title: SwampTheme.Strings.t("nav.history"),
-      subtitle: "",
-      glyph: "sleep",
-      keywords: "history recent played",
-      active: false,
-      action: "openTab",
-      arg: { tab: "history", sub: "" }
-    })
-    cmds.push({
-      id: "nav-settings",
-      category: catNav,
-      title: SwampTheme.Strings.t("nav.settings"),
-      subtitle: "",
-      glyph: "gear",
-      keywords: "settings preferences config",
-      active: false,
-      action: "openTab",
-      arg: { tab: "settings", sub: "" }
-    })
+    const navTabs = [
+      ["nav-search", SwampTheme.Strings.t("palette.cmd.search"), "search", "search find query home", "search", "/"],
+      ["nav-home", SwampTheme.Strings.t("nav.home"), "search", "home tab discover", "home", ""],
+      ["nav-library", SwampTheme.Strings.t("nav.library"), "list", "library tab playlists songs albums artists", "library", ""],
+      ["nav-queue", SwampTheme.Strings.t("nav.queue"), "queue", "queue up next tracks", "queue", ""],
+      ["nav-lyrics", SwampTheme.Strings.t("nav.lyrics"), "lyrics", "lyrics synced words", "lyrics", ""],
+      ["nav-history", SwampTheme.Strings.t("nav.history"), "sleep", "history recent played", "history", ""],
+      ["nav-settings", SwampTheme.Strings.t("nav.settings"), "gear", "settings preferences config", "settings", ""]
+    ]
+    for (let ni = 0; ni < navTabs.length; ni++) {
+      const nt = navTabs[ni]
+      add(nt[0], catNav, nt[1], nt[2], nt[3], "openTab", { tab: nt[4], sub: "" }, nt[5])
+    }
     const settingSections = [
-      { key: "account", label: SwampTheme.Strings.t("settings.section.account"), glyph: "artist" },
-      { key: "appearance", label: SwampTheme.Strings.t("settings.section.appearance"), glyph: "grid" },
-      { key: "sound", label: SwampTheme.Strings.t("settings.section.sound"), glyph: "volume-high" },
-      { key: "engine", label: SwampTheme.Strings.t("settings.section.engine"), glyph: "gear" }
+      ["account", SwampTheme.Strings.t("settings.section.account"), "artist"],
+      ["appearance", SwampTheme.Strings.t("settings.section.appearance"), "grid"],
+      ["sound", SwampTheme.Strings.t("settings.section.sound"), "volume-high"],
+      ["engine", SwampTheme.Strings.t("settings.section.engine"), "gear"]
     ]
     for (let si = 0; si < settingSections.length; si++) {
       const sec = settingSections[si]
-      cmds.push({
-        id: "nav-settings-" + sec.key,
-        category: catNav,
-        title: SwampTheme.Strings.t("palette.cmd.settingsSection").arg(sec.label),
-        subtitle: "",
-        glyph: sec.glyph,
-        keywords: "settings " + sec.key + " " + sec.label,
-        active: false,
-        action: "openTab",
-        arg: { tab: "settings", sub: sec.key }
-      })
+      add("nav-settings-" + sec[0], catNav, SwampTheme.Strings.t("palette.cmd.settingsSection").arg(sec[1]), sec[2],
+          "settings " + sec[0] + " " + sec[1], "openTab", { tab: "settings", sub: sec[0] })
     }
     if (root.surface === "library") {
-      cmds.push({
-        id: "nav-mini",
-        category: catNav,
-        title: SwampTheme.Strings.t("nav.backToMini"),
-        subtitle: "",
-        glyph: "shrink",
-        keywords: "mini player compact back",
-        active: false,
-        action: "openMini",
-        arg: ""
-      })
+      add("nav-mini", catNav, SwampTheme.Strings.t("nav.backToMini"), "shrink", "mini player compact back", "openMini", "")
     } else {
-      cmds.push({
-        id: "drawer-queue",
-        category: catNav,
-        title: SwampTheme.Strings.t("player.quickQueue"),
-        subtitle: root.activeDrawer === "queue" ? SwampTheme.Strings.t("palette.state.active") : "",
-        glyph: root.activeDrawer === "queue" ? "check" : "queue",
-        keywords: "drawer quick queue mini",
-        active: root.activeDrawer === "queue",
-        action: "drawer",
-        arg: "queue"
-      })
-      cmds.push({
-        id: "drawer-eq",
-        category: catNav,
-        title: SwampTheme.Strings.t("player.equalizer"),
-        subtitle: root.activeDrawer === "eq" ? SwampTheme.Strings.t("palette.state.active") : "",
-        glyph: root.activeDrawer === "eq" ? "check" : "more",
-        keywords: "drawer eq equalizer bands",
-        active: root.activeDrawer === "eq",
-        action: "drawer",
-        arg: "eq"
-      })
-      cmds.push({
-        id: "drawer-sleep",
-        category: catNav,
-        title: SwampTheme.Strings.t("player.sleepTimer"),
-        subtitle: root.activeDrawer === "sleep" ? SwampTheme.Strings.t("palette.state.active") : "",
-        glyph: root.activeDrawer === "sleep" ? "check" : "sleep",
-        keywords: "drawer sleep timer",
-        active: root.activeDrawer === "sleep",
-        action: "drawer",
-        arg: "sleep"
-      })
-      cmds.push({
-        id: "drawer-output",
-        category: catNav,
-        title: SwampTheme.Strings.t("player.pipewireOutput"),
-        subtitle: root.activeDrawer === "output" ? SwampTheme.Strings.t("palette.state.active") : "",
-        glyph: root.activeDrawer === "output" ? "check" : "output",
-        keywords: "drawer pipewire output audio sink",
-        active: root.activeDrawer === "output",
-        action: "drawer",
-        arg: "output"
-      })
+      const drawers = [
+        ["queue", SwampTheme.Strings.t("player.quickQueue"), "queue", "drawer quick queue mini"],
+        ["eq", SwampTheme.Strings.t("player.equalizer"), "more", "drawer eq equalizer bands"],
+        ["sleep", SwampTheme.Strings.t("player.sleepTimer"), "sleep", "drawer sleep timer"],
+        ["output", SwampTheme.Strings.t("player.pipewireOutput"), "output", "drawer pipewire output audio sink"]
+      ]
+      for (let di = 0; di < drawers.length; di++) {
+        const d = drawers[di]
+        const act = root.activeDrawer === d[0]
+        add("drawer-" + d[0], catNav, d[1], act ? "check" : d[2], d[3], "drawer", d[0], act ? stAct : "", act)
+      }
     }
 
     // ---- Playlists ----
     const playlists = (s && Array.isArray(s.cachedPlaylists)) ? s.cachedPlaylists : []
     for (let pi = 0; pi < playlists.length; pi++) {
       const pl = playlists[pi]
-      cmds.push({
-        id: "pl-" + pl.browseId,
-        category: catPlaylist,
-        title: pl.title,
-        subtitle: pl.subtitle || "",
-        glyph: "list",
-        keywords: "playlist pl library " + pl.title,
-        active: false,
-        action: "openDetail",
-        arg: pl.browseId
-      })
+      add("pl-" + pl.browseId, catPlaylist, pl.title, "list", "playlist pl library " + pl.title, "openDetail", pl.browseId, pl.subtitle || "")
     }
 
-    // ---- Equalizer Presets & Controls ----
+    // ---- Equalizer ----
     if (s) {
       const eqOn = root.settingBool("eqEnabled", false)
       const eqCur = root.settingStr("eqPreset", "flat")
@@ -422,59 +188,22 @@ Rectangle {
       for (let ei = 0; ei < eqKeys.length; ei++) {
         const key = eqKeys[ei]
         const preset = Model.EQ_PRESETS[key]
-        cmds.push({
-          id: "eq-preset-" + key,
-          category: catEq,
-          title: SwampTheme.Strings.t("palette.cmd.eqPreset").arg(preset.label),
-          subtitle: eqOn && eqCur === key ? SwampTheme.Strings.t("palette.state.active") : "",
-          glyph: eqOn && eqCur === key ? "check" : "more",
-          keywords: "eq equalizer preset " + key + " " + preset.label,
-          active: eqOn && eqCur === key,
-          action: "eqPreset",
-          arg: key
-        })
+        const act = eqOn && eqCur === key
+        add("eq-preset-" + key, catEq, SwampTheme.Strings.t("palette.cmd.eqPreset").arg(preset.label), act ? "check" : "more",
+            "eq equalizer preset " + key + " " + preset.label, "eqPreset", key, act ? stAct : "", act)
       }
-      cmds.push({
-        id: "eq-toggle",
-        category: catEq,
-        title: SwampTheme.Strings.t("settings.sound.eqEnabled"),
-        subtitle: eqOn ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "more",
-        keywords: "eq equalizer toggle enable disable",
-        active: eqOn,
-        action: "toggleSetting",
-        arg: { key: "eqEnabled", def: false }
-      })
-      const eqLoud = root.settingBool("eqLoudness", false)
-      cmds.push({
-        id: "eq-loudness",
-        category: catEq,
-        title: SwampTheme.Strings.t("settings.sound.eqLoudness"),
-        subtitle: eqLoud ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "more",
-        keywords: "eq loudness compressor dynamics",
-        active: eqLoud,
-        action: "toggleSetting",
-        arg: { key: "eqLoudness", def: false }
-      })
+      addToggle("eq-toggle", catEq, "eqEnabled", false, SwampTheme.Strings.t("settings.sound.eqEnabled"), "more", "eq equalizer toggle enable disable")
+      addToggle("eq-loudness", catEq, "eqLoudness", false, SwampTheme.Strings.t("settings.sound.eqLoudness"), "more", "eq loudness compressor dynamics")
     }
 
-    // ---- PipeWire Audio Outputs ----
+    // ---- PipeWire Outputs ----
     const sinks = (s && Array.isArray(s.audioSinks)) ? s.audioSinks : []
     for (let oi = 0; oi < sinks.length; oi++) {
       const sk = sinks[oi]
       const chosen = !!s && ((s.selectedSink && s.selectedSink === sk.name) || (!s.selectedSink && sk.isDefault))
-      cmds.push({
-        id: "sink-" + sk.name,
-        category: catOutput,
-        title: sk.isDefault ? SwampTheme.Strings.t("drawer.defaultSink").arg(sk.label) : sk.label,
-        subtitle: chosen ? SwampTheme.Strings.t("palette.state.active") : "",
-        glyph: chosen ? "check" : "output",
-        keywords: "output audio sink pipewire device speaker headphones " + sk.label + " " + sk.name,
-        active: chosen,
-        action: "audioSink",
-        arg: sk.name
-      })
+      add("sink-" + sk.name, catOutput, sk.isDefault ? SwampTheme.Strings.t("drawer.defaultSink").arg(sk.label) : sk.label,
+          chosen ? "check" : "output", "output audio sink pipewire device speaker headphones " + sk.label + " " + sk.name,
+          "audioSink", sk.name, chosen ? stAct : "", chosen)
     }
 
     // ---- Sleep Timer ----
@@ -482,307 +211,96 @@ Rectangle {
       for (let ti = 0; ti < Model.SLEEP_OPTIONS.length; ti++) {
         const opt = Model.SLEEP_OPTIONS[ti]
         if (opt.minutes < 0 && !s.hasTrack) continue
-        const label = opt.minutes === 0
-          ? SwampTheme.Strings.t("drawer.sleepOff")
-          : (opt.minutes < 0 ? SwampTheme.Strings.t("drawer.sleepAfterTrack") : opt.label)
-        const isCurrent = (opt.minutes === 0 && !s.sleepEndOfTrack && s.sleepMinutes === 0)
+        const label = opt.minutes === 0 ? SwampTheme.Strings.t("drawer.sleepOff") : (opt.minutes < 0 ? SwampTheme.Strings.t("drawer.sleepAfterTrack") : opt.label)
+        const isCur = (opt.minutes === 0 && !s.sleepEndOfTrack && s.sleepMinutes === 0)
           || (opt.minutes < 0 && s.sleepEndOfTrack)
           || (opt.minutes > 0 && s.sleepMinutes === opt.minutes)
-        cmds.push({
-          id: "sleep-" + opt.minutes,
-          category: catSleep,
-          title: SwampTheme.Strings.t("palette.cmd.sleepTimer").arg(label),
-          subtitle: isCurrent ? SwampTheme.Strings.t("palette.state.active") : "",
-          glyph: isCurrent ? "check" : "sleep",
-          keywords: "sleep timer stop pause " + label + " " + opt.minutes,
-          active: isCurrent && opt.minutes !== 0,
-          action: "sleepTimer",
-          arg: opt.minutes
-        })
+        add("sleep-" + opt.minutes, catSleep, SwampTheme.Strings.t("palette.cmd.sleepTimer").arg(label), isCur ? "check" : "sleep",
+            "sleep timer stop pause " + label + " " + opt.minutes, "sleepTimer", opt.minutes, isCur ? stAct : "", isCur && opt.minutes !== 0)
       }
     }
 
-    // ---- Visualizer & Appearance ----
+    // ---- Visualizer, Appearance, Sound, Engine & Offline ----
     if (s) {
       const curViz = root.settingStr("visualizer", "spectrum")
       const vizModes = [
-        { k: "spectrum", l: SwampTheme.Strings.t("settings.appearance.visualizerSpectrum") },
-        { k: "waveform", l: SwampTheme.Strings.t("settings.appearance.visualizerWaveform") },
-        { k: "radial", l: SwampTheme.Strings.t("settings.appearance.visualizerRadial") },
-        { k: "off", l: SwampTheme.Strings.t("settings.appearance.visualizerOff") }
+        ["spectrum", SwampTheme.Strings.t("settings.appearance.visualizerSpectrum")],
+        ["waveform", SwampTheme.Strings.t("settings.appearance.visualizerWaveform")],
+        ["radial", SwampTheme.Strings.t("settings.appearance.visualizerRadial")],
+        ["off", SwampTheme.Strings.t("settings.appearance.visualizerOff")]
       ]
       for (let vi = 0; vi < vizModes.length; vi++) {
-        const vm = vizModes[vi]
-        cmds.push({
-          id: "viz-" + vm.k,
-          category: catVis,
-          title: SwampTheme.Strings.t("palette.cmd.visualizerMode").arg(vm.l),
-          subtitle: curViz === vm.k ? SwampTheme.Strings.t("palette.state.active") : "",
-          glyph: curViz === vm.k ? "check" : "radio",
-          keywords: "visualizer vis spectrum waveform radial halo audio " + vm.k + " " + vm.l,
-          active: curViz === vm.k,
-          action: "setSetting",
-          arg: { key: "visualizer", value: vm.k }
-        })
+        const vm = vizModes[vi], act = curViz === vm[0]
+        add("viz-" + vm[0], catVis, SwampTheme.Strings.t("palette.cmd.visualizerMode").arg(vm[1]), act ? "check" : "radio",
+            "visualizer vis spectrum waveform radial halo audio " + vm[0] + " " + vm[1],
+            "setSetting", { key: "visualizer", value: vm[0] }, act ? stAct : "", act)
       }
 
       const curArt = root.settingStr("artwork", "dial")
       const artModes = [
-        { k: "dial", l: SwampTheme.Strings.t("settings.appearance.cdWheel"), g: "album" },
-        { k: "flow", l: SwampTheme.Strings.t("settings.appearance.coverFlow"), g: "grid" },
-        { k: "visualizer", l: SwampTheme.Strings.t("settings.appearance.visualizerShowcase"), g: "radio" }
+        ["dial", SwampTheme.Strings.t("settings.appearance.cdWheel"), "album"],
+        ["flow", SwampTheme.Strings.t("settings.appearance.coverFlow"), "grid"],
+        ["visualizer", SwampTheme.Strings.t("settings.appearance.visualizerShowcase"), "radio"]
       ]
       for (let ai = 0; ai < artModes.length; ai++) {
-        const am = artModes[ai]
-        cmds.push({
-          id: "art-" + am.k,
-          category: catApp,
-          title: SwampTheme.Strings.t("palette.cmd.artworkStyle").arg(am.l),
-          subtitle: curArt === am.k ? SwampTheme.Strings.t("palette.state.active") : "",
-          glyph: curArt === am.k ? "check" : am.g,
-          keywords: "artwork showcase style cd wheel cover flow visualizer " + am.k + " " + am.l,
-          active: curArt === am.k,
-          action: "setArtwork",
-          arg: am.k
-        })
+        const am = artModes[ai], act = curArt === am[0]
+        add("art-" + am[0], catApp, SwampTheme.Strings.t("palette.cmd.artworkStyle").arg(am[1]), act ? "check" : am[2],
+            "artwork showcase style cd wheel cover flow visualizer " + am[0] + " " + am[1],
+            "setArtwork", am[0], act ? stAct : "", act)
       }
 
       const curSize = root.settingStr("playerSize", "full")
       const sizes = [
-        { k: "full", l: SwampTheme.Strings.t("settings.appearance.sizeFull") },
-        { k: "compact", l: SwampTheme.Strings.t("settings.appearance.sizeCompact") },
-        { k: "small", l: SwampTheme.Strings.t("settings.appearance.sizeSmall") }
+        ["full", SwampTheme.Strings.t("settings.appearance.sizeFull")],
+        ["compact", SwampTheme.Strings.t("settings.appearance.sizeCompact")],
+        ["small", SwampTheme.Strings.t("settings.appearance.sizeSmall")]
       ]
       for (let szi = 0; szi < sizes.length; szi++) {
-        const sz = sizes[szi]
-        cmds.push({
-          id: "size-" + sz.k,
-          category: catApp,
-          title: SwampTheme.Strings.t("palette.cmd.playerSize").arg(sz.l),
-          subtitle: curSize === sz.k ? SwampTheme.Strings.t("palette.state.active") : "",
-          glyph: curSize === sz.k ? "check" : (sz.k === "full" ? "expand" : "shrink"),
-          keywords: "size player mini full compact small " + sz.k,
-          active: curSize === sz.k,
-          action: "setSetting",
-          arg: { key: "playerSize", value: sz.k }
-        })
+        const sz = sizes[szi], act = curSize === sz[0]
+        add("size-" + sz[0], catApp, SwampTheme.Strings.t("palette.cmd.playerSize").arg(sz[1]),
+            act ? "check" : (sz[0] === "full" ? "expand" : "shrink"),
+            "size player mini full compact small " + sz[0], "setSetting", { key: "playerSize", value: sz[0] }, act ? stAct : "", act)
       }
 
-      const bloomOn = root.settingBool("albumColors", true)
-      cmds.push({
-        id: "app-bloom",
-        category: catApp,
-        title: SwampTheme.Strings.t("settings.appearance.albumColors"),
-        subtitle: bloomOn ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "design",
-        keywords: "album colors bloom accent theme",
-        active: bloomOn,
-        action: "toggleSetting",
-        arg: { key: "albumColors", def: true }
-      })
-
-      const blurOn = root.settingBool("desktopBlur", true)
-      cmds.push({
-        id: "app-blur",
-        category: catApp,
-        title: SwampTheme.Strings.t("settings.appearance.desktopBlur"),
-        subtitle: blurOn ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "design",
-        keywords: "blur frosted glass hyprland",
-        active: blurOn,
-        action: "toggleSetting",
-        arg: { key: "desktopBlur", def: true }
-      })
-
+      addToggle("app-bloom", catApp, "albumColors", true, SwampTheme.Strings.t("settings.appearance.albumColors"), "design", "album colors bloom accent theme")
+      addToggle("app-blur", catApp, "desktopBlur", true, SwampTheme.Strings.t("settings.appearance.desktopBlur"), "design", "blur frosted glass hyprland")
       const calmOn = root.settingStr("motion", "full") === "reduced"
-      cmds.push({
-        id: "app-motion",
-        category: catApp,
-        title: SwampTheme.Strings.t("settings.appearance.motionCalm"),
-        subtitle: calmOn ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "design",
-        keywords: "motion reduced calm animations",
-        active: calmOn,
-        action: "setSetting",
-        arg: { key: "motion", value: calmOn ? "full" : "reduced" }
-      })
+      add("app-motion", catApp, SwampTheme.Strings.t("settings.appearance.motionCalm"), "design", "motion reduced calm animations",
+          "setSetting", { key: "motion", value: calmOn ? "full" : "reduced" }, calmOn ? stOn : stOff, calmOn)
 
-      // ---- Sound & Engine Settings ----
-      const normOn = root.settingBool("normalizeLoudness", true)
-      cmds.push({
-        id: "snd-norm",
-        category: catSettings,
-        title: SwampTheme.Strings.t("settings.sound.normalizeLoudness"),
-        subtitle: normOn ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "volume-high",
-        keywords: "normalize loudness lufs gain volume",
-        active: normOn,
-        action: "toggleSetting",
-        arg: { key: "normalizeLoudness", def: true }
-      })
-
-      const trimOn = root.settingBool("trimSilence", false)
-      cmds.push({
-        id: "snd-trim",
-        category: catSettings,
-        title: SwampTheme.Strings.t("settings.sound.trimSilence"),
-        subtitle: trimOn ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "volume-low",
-        keywords: "trim silence gapless intro outro",
-        active: trimOn,
-        action: "toggleSetting",
-        arg: { key: "trimSilence", def: false }
-      })
-
+      addToggle("snd-norm", catSettings, "normalizeLoudness", true, SwampTheme.Strings.t("settings.sound.normalizeLoudness"), "volume-high", "normalize loudness lufs gain volume")
+      addToggle("snd-trim", catSettings, "trimSilence", false, SwampTheme.Strings.t("settings.sound.trimSilence"), "volume-low", "trim silence gapless intro outro")
       const curXfade = root.settingStr("crossfadeSecs", "0")
-      const xfades = [
-        { k: "0", l: SwampTheme.Strings.t("settings.sound.crossfadeOff") },
-        { k: "2", l: "2s" }, { k: "4", l: "4s" }, { k: "6", l: "6s" },
-        { k: "8", l: "8s" }, { k: "12", l: "12s" }
-      ]
+      const xfades = [["0", SwampTheme.Strings.t("settings.sound.crossfadeOff")], ["2", "2s"], ["4", "4s"], ["6", "6s"], ["8", "8s"], ["12", "12s"]]
       for (let xi = 0; xi < xfades.length; xi++) {
-        const xf = xfades[xi]
-        cmds.push({
-          id: "xfade-" + xf.k,
-          category: catSettings,
-          title: SwampTheme.Strings.t("palette.cmd.crossfade").arg(xf.l),
-          subtitle: curXfade === xf.k ? SwampTheme.Strings.t("palette.state.active") : "",
-          glyph: curXfade === xf.k ? "check" : "shuffle",
-          keywords: "crossfade fade blend transition " + xf.l,
-          active: curXfade === xf.k && xf.k !== "0",
-          action: "setSetting",
-          arg: { key: "crossfadeSecs", value: xf.k }
-        })
+        const xf = xfades[xi], act = curXfade === xf[0]
+        add("xfade-" + xf[0], catSettings, SwampTheme.Strings.t("palette.cmd.crossfade").arg(xf[1]), act ? "check" : "shuffle",
+            "crossfade fade blend transition " + xf[1], "setSetting", { key: "crossfadeSecs", value: xf[0] }, act ? stAct : "", act && xf[0] !== "0")
       }
-
-      const notifyOn = root.settingBool("notify", true)
-      cmds.push({
-        id: "snd-notify",
-        category: catSettings,
-        title: SwampTheme.Strings.t("settings.sound.notify"),
-        subtitle: notifyOn ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "note",
-        keywords: "notify notifications desktop popup",
-        active: notifyOn,
-        action: "toggleSetting",
-        arg: { key: "notify", def: true }
-      })
-
-      const keysOn = root.settingBool("globalKeys", true)
-      cmds.push({
-        id: "eng-keys",
-        category: catSettings,
-        title: SwampTheme.Strings.t("settings.engine.globalKeys"),
-        subtitle: keysOn ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "gear",
-        keywords: "global hotkeys shortcuts hyprland",
-        active: keysOn,
-        action: "toggleSetting",
-        arg: { key: "globalKeys", def: true }
-      })
+      addToggle("snd-notify", catSettings, "notify", true, SwampTheme.Strings.t("settings.sound.notify"), "note", "notify notifications desktop popup")
+      addToggle("eng-keys", catSettings, "globalKeys", true, SwampTheme.Strings.t("settings.engine.globalKeys"), "gear", "global hotkeys shortcuts hyprland")
 
       const isStopped = s.engine && s.engine.status === "stopped"
-      cmds.push({
-        id: "eng-start-stop",
-        category: catSettings,
-        title: isStopped ? SwampTheme.Strings.t("settings.engine.start") : SwampTheme.Strings.t("settings.engine.stop"),
-        subtitle: "",
-        glyph: "gear",
-        keywords: "engine daemon start stop",
-        active: false,
-        action: isStopped ? "engineStart" : "engineStop",
-        arg: ""
-      })
-      cmds.push({
-        id: "eng-restart",
-        category: catSettings,
-        title: SwampTheme.Strings.t("settings.engine.restart"),
-        subtitle: "",
-        glyph: "gear",
-        keywords: "engine daemon restart reload",
-        active: false,
-        action: "engineRestart",
-        arg: ""
-      })
-      cmds.push({
-        id: "eng-clear-cache",
-        category: catSettings,
-        title: SwampTheme.Strings.t("settings.engine.clearArtCache"),
-        subtitle: "",
-        glyph: "gear",
-        keywords: "clear artwork cache images disk",
-        active: false,
-        action: "clearCache",
-        arg: ""
-      })
+      add("eng-start-stop", catSettings, isStopped ? SwampTheme.Strings.t("settings.engine.start") : SwampTheme.Strings.t("settings.engine.stop"), "gear", "engine daemon start stop", isStopped ? "engineStart" : "engineStop")
+      add("eng-restart", catSettings, SwampTheme.Strings.t("settings.engine.restart"), "gear", "engine daemon restart reload", "engineRestart")
+      add("eng-clear-cache", catSettings, SwampTheme.Strings.t("settings.engine.clearArtCache"), "gear", "clear artwork cache images disk", "clearCache")
 
-      // ---- Offline Caching ----
-      cmds.push({
-        id: "offline-open",
-        category: catOffline,
-        title: SwampTheme.Strings.t("palette.cmd.openOffline"),
-        subtitle: s.offlineTrackCount > 0
-          ? SwampTheme.Strings.t("offline.summary").arg(s.offlineTrackCount).arg(Model.formatBytes(s.offlineTotalBytes))
-          : "",
-        glyph: "download",
-        keywords: "offline cache downloaded local pinned library",
-        active: false,
-        action: "openTab",
-        arg: { tab: "library", sub: "offline" }
-      })
+      const offSub = s.offlineTrackCount > 0 ? SwampTheme.Strings.t("offline.summary").arg(s.offlineTrackCount).arg(Model.formatBytes(s.offlineTotalBytes)) : ""
+      add("offline-open", catOffline, SwampTheme.Strings.t("palette.cmd.openOffline"), "download", "offline cache downloaded local pinned library", "openTab", { tab: "library", sub: "offline" }, offSub)
       if (s.offlineTrackCount > 0) {
-        cmds.push({
-          id: "offline-play",
-          category: catOffline,
-          title: SwampTheme.Strings.t("palette.cmd.playOffline"),
-          subtitle: SwampTheme.Strings.t("offline.summary").arg(s.offlineTrackCount).arg(Model.formatBytes(s.offlineTotalBytes)),
-          glyph: "play",
-          keywords: "play offline local cached tracks",
-          active: false,
-          action: "playOffline",
-          arg: { shuffle: false }
-        })
-        cmds.push({
-          id: "offline-shuffle",
-          category: catOffline,
-          title: SwampTheme.Strings.t("palette.cmd.shuffleOffline"),
-          subtitle: SwampTheme.Strings.t("offline.summary").arg(s.offlineTrackCount).arg(Model.formatBytes(s.offlineTotalBytes)),
-          glyph: "shuffle",
-          keywords: "shuffle offline local cached tracks",
-          active: false,
-          action: "playOffline",
-          arg: { shuffle: true }
-        })
+        add("offline-play", catOffline, SwampTheme.Strings.t("palette.cmd.playOffline"), "play", "play offline local cached tracks", "playOffline", { shuffle: false }, offSub)
+        add("offline-shuffle", catOffline, SwampTheme.Strings.t("palette.cmd.shuffleOffline"), "shuffle", "shuffle offline local cached tracks", "playOffline", { shuffle: true }, offSub)
       }
       if (s.hasTrack && s.player && s.player.videoId) {
         const curOff = s.isTrackOffline(s.player.videoId)
-        cmds.push({
-          id: "offline-pin-current",
-          category: catOffline,
-          title: curOff
-            ? SwampTheme.Strings.t("palette.cmd.unpinCurrentOffline")
-            : SwampTheme.Strings.t("palette.cmd.pinCurrentOffline"),
-          subtitle: s.trackTitle,
-          glyph: curOff ? "check" : "download",
-          keywords: "pin unpin save download offline current track song",
-          active: curOff,
-          action: curOff ? "unpinCurrentOffline" : "pinCurrentOffline",
-          arg: ""
-        })
+        add("offline-pin-current", catOffline, curOff ? SwampTheme.Strings.t("palette.cmd.unpinCurrentOffline") : SwampTheme.Strings.t("palette.cmd.pinCurrentOffline"),
+            curOff ? "check" : "download", "pin unpin save download offline current track song",
+            curOff ? "unpinCurrentOffline" : "pinCurrentOffline", "", s.trackTitle, curOff)
       }
       if (s.signedIn) {
         const likedOff = s.isCollectionPinned("liked")
-        cmds.push({
-          id: "offline-pin-liked",
-          category: catOffline,
-          title: SwampTheme.Strings.t("palette.cmd.pinLikedOffline"),
-          subtitle: likedOff ? SwampTheme.Strings.t("palette.state.active") : "",
-          glyph: likedOff ? "check" : "download",
-          keywords: "pin download liked songs offline cache",
-          active: likedOff,
-          action: "pinLikedOffline",
-          arg: ""
-        })
+        add("offline-pin-liked", catOffline, SwampTheme.Strings.t("palette.cmd.pinLikedOffline"), likedOff ? "check" : "download",
+            "pin download liked songs offline cache", "pinLikedOffline", "", likedOff ? stAct : "", likedOff)
       }
     }
 
