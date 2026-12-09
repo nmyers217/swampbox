@@ -636,25 +636,18 @@ Item {
     if (connected && engine.status === "stopped") startEngine()
   }
 
-  function startEngine(cb) {
+  function engineRpc(op, cb) {
     if (!bridge.connected) {
       maybeSpawnDaemon(true)
       if (cb) cb(false, null, "starting")
       return
     }
-    rpc("engine.start", {}, cb)
+    rpc(op, {}, cb)
   }
 
+  function startEngine(cb) { engineRpc("engine.start", cb) }
   function stopEngine(cb) { rpc("engine.stop", {}, cb) }
-
-  function restartEngine(cb) {
-    if (!bridge.connected) {
-      maybeSpawnDaemon(true)
-      if (cb) cb(false, null, "starting")
-      return
-    }
-    rpc("engine.restart", {}, cb)
-  }
+  function restartEngine(cb) { engineRpc("engine.restart", cb) }
 
   function transport(action) { rpc("transport", { action: action }) }
   function seek(seconds) {
@@ -780,12 +773,14 @@ Item {
   function clearArtCache(cb) { rpc("cache.clear", {}, cb) }
   function eraseProfile(cb) { rpc("profile.erase", {}, cb) }
 
-  function refreshOffline(cb) {
-    rpc("offline.status", {}, function(ok, data, err) {
+  function offlineRpc(op, args, cb) {
+    rpc(op, args || {}, function(ok, data, err) {
       if (ok && data) root.applyOffline(data)
       if (cb) cb(ok, data, err)
     })
   }
+
+  function refreshOffline(cb) { offlineRpc("offline.status", {}, cb) }
 
   function pinTrack(trackOrVideoId, cb) {
     let args = {}
@@ -798,41 +793,28 @@ Item {
       if (cb) cb(false, null, "missing videoId")
       return
     }
-    rpc("offline.pin", args, function(ok, data, err) {
-      if (ok && data) root.applyOffline(data)
-      if (cb) cb(ok, data, err)
-    })
+    offlineRpc("offline.pin", args, cb)
   }
 
   function unpinTrack(videoId, cb) {
     if (!videoId) return
-    rpc("offline.unpin", { videoId: String(videoId) }, function(ok, data, err) {
-      if (ok && data) root.applyOffline(data)
-      if (cb) cb(ok, data, err)
-    })
+    offlineRpc("offline.unpin", { videoId: String(videoId) }, cb)
   }
 
   function pinCollection(opts, cb) {
     if (!opts || !opts.collectionId) return
     const args = { collectionId: String(opts.collectionId) }
-    if (opts.kind) args.kind = String(opts.kind)
-    if (opts.title) args.title = String(opts.title)
-    if (opts.subtitle) args.subtitle = String(opts.subtitle)
-    if (opts.thumb) args.thumb = String(opts.thumb)
-    if (opts.playlistId) args.playlistId = String(opts.playlistId)
+    const strKeys = ["kind", "title", "subtitle", "thumb", "playlistId"]
+    for (let i = 0; i < strKeys.length; i++) {
+      if (opts[strKeys[i]]) args[strKeys[i]] = String(opts[strKeys[i]])
+    }
     if (Array.isArray(opts.tracks) && opts.tracks.length > 0) args.tracks = opts.tracks
-    rpc("offline.pin", args, function(ok, data, err) {
-      if (ok && data) root.applyOffline(data)
-      if (cb) cb(ok, data, err)
-    })
+    offlineRpc("offline.pin", args, cb)
   }
 
   function unpinCollection(collectionId, cb) {
     if (!collectionId) return
-    rpc("offline.unpin", { collectionId: String(collectionId) }, function(ok, data, err) {
-      if (ok && data) root.applyOffline(data)
-      if (cb) cb(ok, data, err)
-    })
+    offlineRpc("offline.unpin", { collectionId: String(collectionId) }, cb)
   }
 
   function playOffline(collectionId, videoId, shuffle, cb) {
@@ -842,12 +824,7 @@ Item {
     rpc("offline.play", args, cb)
   }
 
-  function clearOfflineCache(cb) {
-    rpc("offline.clear", {}, function(ok, data, err) {
-      if (ok && data) root.applyOffline(data)
-      if (cb) cb(ok, data, err)
-    })
-  }
+  function clearOfflineCache(cb) { offlineRpc("offline.clear", {}, cb) }
 
   function refreshAccountDetails(cb) {
     rpc("account.info", {}, function(ok, data, err) {

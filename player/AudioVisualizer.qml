@@ -50,20 +50,12 @@ Item {
   Accessible.role: isShowcase ? Accessible.Button : Accessible.Graphic
   Accessible.name: isShowcase ? tipText : SwampTheme.Strings.t("settings.appearance.visualizer")
 
-  Keys.onReturnPressed: function(event) {
+  Keys.onPressed: function(event) {
     if (!root.isShowcase) return
-    root.cycleModeRequested()
-    event.accepted = true
-  }
-  Keys.onEnterPressed: function(event) {
-    if (!root.isShowcase) return
-    root.cycleModeRequested()
-    event.accepted = true
-  }
-  Keys.onSpacePressed: function(event) {
-    if (!root.isShowcase) return
-    root.cycleModeRequested()
-    event.accepted = true
+    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+      root.cycleModeRequested()
+      event.accepted = true
+    }
   }
 
   function stepAnimation() {
@@ -249,6 +241,26 @@ Item {
       ctx.closePath()
     }
 
+    function triColor(cCool, ac, cWarm, t) {
+      return t < 0.5 ? lerpRgb(cCool, ac, t * 2) : lerpRgb(ac, cWarm, (t - 0.5) * 2)
+    }
+
+    function drawEllipticalAura(ctx, cx, cy, rx, ry, colInner, colMid, midBaseA, alphaScale) {
+      if (rx <= 4 || ry <= 4) return
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.scale(rx / ry, 1.0)
+      const g = ctx.createRadialGradient(0, 0, 2, 0, 0, ry)
+      g.addColorStop(0.0, rgba(colInner, (0.14 + 0.18 * root.bassEnergy) * alphaScale))
+      g.addColorStop(0.55, rgba(colMid, (midBaseA + 0.08 * root.bassEnergy) * alphaScale))
+      g.addColorStop(1.0, rgba(colInner, 0.0))
+      ctx.fillStyle = g
+      ctx.beginPath()
+      ctx.arc(0, 0, ry, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.restore()
+    }
+
     // ---- Shared Spectrum Renderer (ambient & showcase) --------------------
     function drawSpectrum(ctx, w, h, showcase) {
       const ac = accentColor
@@ -257,29 +269,16 @@ Item {
       const n = 24
       const padX = showcase ? 10 : 12
       const usableW = w - padX * 2
-      const gap = showcase ? 4 : 4
+      const gap = 4
       const barW = Math.max(4, (usableW - gap * (n - 1)) / n)
       const baseline = showcase ? Math.round(h * 0.76) : h
       const maxBarH = showcase ? (baseline - 16) : (h * 0.44)
       const reflMaxH = showcase ? (h - baseline - 6) : 0
       const alphaScale = showcase ? 1.0 : 0.46
 
-      // Bass-reactive ambient floor glow (elliptical & strictly bounded inside canvas so no rectangular edge appears)
+      // Bass-reactive ambient floor glow (elliptical & strictly bounded inside canvas)
       const maxGlowY = showcase ? Math.min(baseline - 4, h - baseline - 2) : maxBarH
-      if (maxGlowY > 4) {
-        ctx.save()
-        ctx.translate(w * 0.5, baseline)
-        ctx.scale((w * 0.48) / maxGlowY, 1.0)
-        const floorGlow = ctx.createRadialGradient(0, 0, 2, 0, 0, maxGlowY)
-        floorGlow.addColorStop(0.0, rgba(ac, (0.14 + 0.18 * root.bassEnergy) * alphaScale))
-        floorGlow.addColorStop(0.55, rgba(cWarm, (0.04 + 0.08 * root.bassEnergy) * alphaScale))
-        floorGlow.addColorStop(1.0, rgba(ac, 0.0))
-        ctx.fillStyle = floorGlow
-        ctx.beginPath()
-        ctx.arc(0, 0, maxGlowY, 0, Math.PI * 2)
-        ctx.fill()
-        ctx.restore()
-      }
+      drawEllipticalAura(ctx, w * 0.5, baseline, w * 0.48, maxGlowY, ac, cWarm, 0.04, alphaScale)
 
       if (showcase) {
         const hGrad = ctx.createLinearGradient(padX, 0, padX + usableW, 0)
@@ -299,7 +298,7 @@ Item {
         const x = padX + i * (barW + gap)
         const bh = Math.max(3, v * maxBarH)
         const r = Math.min(barW * 0.48, 4.5)
-        const barColor = t < 0.5 ? lerpRgb(cCool, ac, t * 2) : lerpRgb(ac, cWarm, (t - 0.5) * 2)
+        const barColor = triColor(cCool, ac, cWarm, t)
         const tipColor = hotTip(barColor, 0.35 + 0.45 * v)
 
         // Soft luminous bloom behind energetic bars
@@ -366,22 +365,8 @@ Item {
       const alphaScale = showcase ? 1.0 : 0.64
 
       // Bass-reactive elliptical nebula aura strictly bounded inside the canvas (zero rectangular edge)
-      const auraRx = w * 0.46
       const auraRy = Math.min(cy - 2, h - cy - 2) * (0.78 + 0.18 * root.bassEnergy)
-      if (auraRx > 4 && auraRy > 4) {
-        ctx.save()
-        ctx.translate(w * 0.5, cy)
-        ctx.scale(auraRx / auraRy, 1.0)
-        const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, auraRy)
-        aura.addColorStop(0.0, rgba(ac, (0.14 + 0.18 * root.bassEnergy) * alphaScale))
-        aura.addColorStop(0.55, rgba(cCool, (0.05 + 0.08 * root.bassEnergy) * alphaScale))
-        aura.addColorStop(1.0, rgba(ac, 0.0))
-        ctx.fillStyle = aura
-        ctx.beginPath()
-        ctx.arc(0, 0, auraRy, 0, Math.PI * 2)
-        ctx.fill()
-        ctx.restore()
-      }
+      drawEllipticalAura(ctx, w * 0.5, cy, w * 0.46, auraRy, ac, cCool, 0.05, alphaScale)
 
       // 3 phase-drifting harmonic ribbons: Back (cool), Main (accent), Front (warm/hot core)
       const layers = [
@@ -519,7 +504,7 @@ Item {
         const angle = (i / rays) * Math.PI * 2 - Math.PI * 0.5 + root.radialAngle
         const cosA = Math.cos(angle)
         const sinA = Math.sin(angle)
-        const rayCol = t < 0.5 ? lerpRgb(cCool, ac, t * 2) : lerpRgb(ac, cWarm, (t - 0.5) * 2)
+        const rayCol = triColor(cCool, ac, cWarm, t)
         const len = 4 + v * maxRay
         const x0 = cx + cosA * (innerR + 3)
         const y0 = cy + sinA * (innerR + 3)

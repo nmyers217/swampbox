@@ -83,9 +83,12 @@ Item {
             activeFocusOnTab: root.activeDrawer === "eq"
             checked: root.eqEnabled
             onToggled: if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled)
-            Keys.onReturnPressed: function(event) { if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled); event.accepted = true }
-            Keys.onEnterPressed: function(event) { if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled); event.accepted = true }
-            Keys.onSpacePressed: function(event) { if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled); event.accepted = true }
+            Keys.onPressed: function(event) {
+              if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+                if (root.svc) root.svc.saveSetting("eqEnabled", !root.eqEnabled)
+                event.accepted = true
+              }
+            }
           }
         }
 
@@ -122,12 +125,10 @@ Item {
               readonly property real gain: root.eqBands[index] || 0
               activeFocusOnTab: root.activeDrawer === "eq"
 
-              Keys.onUpPressed: function(event) { root.updateBand(index, gain + 1); event.accepted = true }
-              Keys.onDownPressed: function(event) { root.updateBand(index, gain - 1); event.accepted = true }
-              Keys.onRightPressed: function(event) { root.updateBand(index, gain + 1); event.accepted = true }
-              Keys.onLeftPressed: function(event) { root.updateBand(index, gain - 1); event.accepted = true }
               Keys.onPressed: function(event) {
-                if (event.key === Qt.Key_0) { root.updateBand(index, 0); event.accepted = true }
+                if (event.key === Qt.Key_Up || event.key === Qt.Key_Right) { root.updateBand(index, gain + 1); event.accepted = true }
+                else if (event.key === Qt.Key_Down || event.key === Qt.Key_Left) { root.updateBand(index, gain - 1); event.accepted = true }
+                else if (event.key === Qt.Key_0) { root.updateBand(index, 0); event.accepted = true }
               }
 
               Rectangle {
@@ -301,58 +302,20 @@ Item {
 
         Repeater {
           model: root.svc ? root.svc.audioSinks : []
-          delegate: Rectangle {
-            id: sinkItem
+          delegate: UI.HitButton {
             required property var modelData
-            readonly property bool isHintTarget: root.activeDrawer === "output"
-            function hintActivate() { if (root.svc) root.svc.moveAudioToSink(modelData.name) }
             readonly property bool isChosen: !!root.svc && (
               root.svc.selectedSink !== ""
                 ? root.svc.selectedSink === modelData.name
                 : modelData.isDefault
             )
-            activeFocusOnTab: root.activeDrawer === "output"
             width: parent.width
-            height: 32
-            radius: 8
-            color: (sinkItem.activeFocus || isChosen) ? SwampTheme.Palette.selected : (sinkMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
-            border.width: sinkItem.activeFocus ? 2 : 0
-            border.color: SwampTheme.Palette.accent
-            Keys.onReturnPressed: function(event) { if (root.svc) root.svc.moveAudioToSink(modelData.name); event.accepted = true }
-            Keys.onEnterPressed: function(event) { if (root.svc) root.svc.moveAudioToSink(modelData.name); event.accepted = true }
-            Keys.onSpacePressed: function(event) { if (root.svc) root.svc.moveAudioToSink(modelData.name); event.accepted = true }
-
-            Row {
-              anchors.fill: parent
-              anchors.leftMargin: 10
-              anchors.rightMargin: 10
-              spacing: 8
-
-              UI.Glyph {
-                anchors.verticalCenter: parent.verticalCenter
-                name: isChosen ? "check" : "output"
-                size: 14
-                color: isChosen ? SwampTheme.Palette.accent : SwampTheme.Palette.secondary
-              }
-
-              UI.CrispText {
-                anchors.verticalCenter: parent.verticalCenter
-                width: Math.max(40, parent.width - 24)
-                text: modelData.isDefault
-                  ? SwampTheme.Strings.t("drawer.defaultSink").arg(modelData.label)
-                  : modelData.label
-                role: "body"
-                font.weight: isChosen ? Font.Bold : Font.Normal
-              }
-            }
-
-            MouseArea {
-              id: sinkMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: if (root.svc) root.svc.moveAudioToSink(modelData.name)
-            }
+            glyph: isChosen ? "check" : "output"
+            label: modelData.isDefault
+              ? SwampTheme.Strings.t("drawer.defaultSink").arg(modelData.label)
+              : modelData.label
+            active: isChosen
+            onClicked: if (root.svc) root.svc.moveAudioToSink(modelData.name)
           }
         }
 
@@ -405,17 +368,11 @@ Item {
             color: qItem.activeFocus ? SwampTheme.Palette.selected : (qMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
             border.width: qItem.activeFocus ? 2 : 0
             border.color: SwampTheme.Palette.accent
-            Keys.onReturnPressed: function(event) {
-              if (root.svc && typeof modelData.queueIndex === "number") root.svc.queueJump(modelData.queueIndex, false)
-              event.accepted = true
-            }
-            Keys.onEnterPressed: function(event) {
-              if (root.svc && typeof modelData.queueIndex === "number") root.svc.queueJump(modelData.queueIndex, false)
-              event.accepted = true
-            }
-            Keys.onSpacePressed: function(event) {
-              if (root.svc && typeof modelData.queueIndex === "number") root.svc.queueJump(modelData.queueIndex, false)
-              event.accepted = true
+            Keys.onPressed: function(event) {
+              if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+                qItem.hintActivate()
+                event.accepted = true
+              }
             }
 
             Row {
@@ -456,11 +413,7 @@ Item {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                if (root.svc && typeof modelData.queueIndex === "number") {
-                  root.svc.queueJump(modelData.queueIndex, false)
-                }
-              }
+              onClicked: qItem.hintActivate()
             }
           }
         }

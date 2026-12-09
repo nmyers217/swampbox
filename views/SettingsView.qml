@@ -11,10 +11,19 @@ Item {
 
   property var svc: null
   property string section: "account"
-  property bool signOutArmed: false
-  property bool eraseArmed: false
-  property bool clearOfflineArmed: false
+  property string armedAction: ""
   property string actionNote: ""
+
+  function armOrRun(actionId, fn) {
+    if (!svc) return
+    if (armedAction !== actionId) {
+      armedAction = actionId
+      disarmTimer.restart()
+      return
+    }
+    armedAction = ""
+    fn()
+  }
 
   readonly property var navSections: [
     { key: "account", label: SwampTheme.Strings.t("settings.section.account"), glyph: "artist" },
@@ -76,9 +85,12 @@ Item {
         Accessible.name: modelData.label
         Accessible.checked: val
 
-        Keys.onReturnPressed: function(event) { if (root.svc) root.svc.saveSetting(modelData.key, !val); event.accepted = true }
-        Keys.onEnterPressed: function(event) { if (root.svc) root.svc.saveSetting(modelData.key, !val); event.accepted = true }
-        Keys.onSpacePressed: function(event) { if (root.svc) root.svc.saveSetting(modelData.key, !val); event.accepted = true }
+        Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+            toggleRow.hintActivate()
+            event.accepted = true
+          }
+        }
 
         UI.CrispText {
           anchors.left: parent.left
@@ -132,11 +144,7 @@ Item {
   Timer {
     id: disarmTimer
     interval: 5000
-    onTriggered: {
-      root.signOutArmed = false
-      root.eraseArmed = false
-      root.clearOfflineArmed = false
-    }
+    onTriggered: root.armedAction = ""
   }
 
   Row {
@@ -167,9 +175,12 @@ Item {
           Accessible.role: Accessible.PageTab
           Accessible.name: modelData.label
 
-          Keys.onReturnPressed: function(event) { root.section = modelData.key; settingsFlick.contentY = 0; event.accepted = true }
-          Keys.onEnterPressed: function(event) { root.section = modelData.key; settingsFlick.contentY = 0; event.accepted = true }
-          Keys.onSpacePressed: function(event) { root.section = modelData.key; settingsFlick.contentY = 0; event.accepted = true }
+          Keys.onPressed: function(event) {
+            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+              navItem.hintActivate()
+              event.accepted = true
+            }
+          }
 
           Row {
             anchors.fill: parent
@@ -339,21 +350,14 @@ Item {
 
             UI.HitButton {
               visible: !!root.svc && root.svc.signedIn
-              label: root.signOutArmed
+              label: root.armedAction === "signout"
                 ? SwampTheme.Strings.t("settings.account.confirmSignOut")
                 : SwampTheme.Strings.t("settings.account.signOut")
-              foreground: root.signOutArmed ? SwampTheme.Palette.danger : SwampTheme.Palette.text
-              onClicked: {
-                if (!root.svc) return
-                if (!root.signOutArmed) {
-                  root.signOutArmed = true
-                  disarmTimer.restart()
-                  return
-                }
-                root.signOutArmed = false
+              foreground: root.armedAction === "signout" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
+              onClicked: root.armOrRun("signout", function() {
                 root.svc.signOut()
                 root.actionNote = SwampTheme.Strings.t("settings.account.signedOut")
-              }
+              })
             }
           }
 
@@ -644,24 +648,17 @@ Item {
                 visible: !!root.svc && (root.svc.offlineTrackCount > 0 || root.svc.offlineDownloading)
                 glyph: "download"
                 glyphSize: 13
-                label: root.clearOfflineArmed
+                label: root.armedAction === "clearOffline"
                   ? SwampTheme.Strings.t("settings.engine.confirmClearOffline")
                   : SwampTheme.Strings.t("settings.engine.clearOfflineCache")
-                foreground: root.clearOfflineArmed ? SwampTheme.Palette.danger : SwampTheme.Palette.text
-                onClicked: {
-                  if (!root.svc) return
-                  if (!root.clearOfflineArmed) {
-                    root.clearOfflineArmed = true
-                    disarmTimer.restart()
-                    return
-                  }
-                  root.clearOfflineArmed = false
+                foreground: root.armedAction === "clearOffline" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
+                onClicked: root.armOrRun("clearOffline", function() {
                   root.svc.clearOfflineCache(function(ok) {
                     root.actionNote = ok
                       ? SwampTheme.Strings.t("settings.engine.offlineCleared")
                       : SwampTheme.Strings.t("settings.engine.clearCacheFailed")
                   })
-                }
+                })
               }
             }
           }
@@ -700,25 +697,17 @@ Item {
             }
 
             UI.HitButton {
-              label: root.eraseArmed
+              label: root.armedAction === "erase"
                 ? SwampTheme.Strings.t("settings.engine.confirmReset")
                 : SwampTheme.Strings.t("settings.engine.resetSession")
-              foreground: root.eraseArmed ? SwampTheme.Palette.danger : SwampTheme.Palette.text
-              onClicked: {
-                if (!root.svc) return
-                if (!root.eraseArmed) {
-                  root.eraseArmed = true
-                  disarmTimer.restart()
-                  return
-                }
-                root.eraseArmed = false
-      root.clearOfflineArmed = false
+              foreground: root.armedAction === "erase" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
+              onClicked: root.armOrRun("erase", function() {
                 root.svc.eraseProfile(function(ok) {
                   root.actionNote = ok
                     ? SwampTheme.Strings.t("settings.engine.sessionCleared")
                     : SwampTheme.Strings.t("settings.engine.resetFailed")
                 })
-              }
+              })
             }
           }
 
