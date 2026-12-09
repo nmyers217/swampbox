@@ -30,15 +30,24 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
     let listener = UnixListener::bind(&paths.socket_path)?;
     std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600))?;
 
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| SwampboxError::new(ErrorCode::Internal, format!("http client: {e}")))?;
+
     let (art_cache, art_handle) = ArtCache::start(
         paths.art_cache_dir.clone(),
         tuning.art_cache_max_bytes,
         tuning.art_fetch_concurrency,
+        http.clone(),
     )
     .await?;
 
     let (events_tx, _) = broadcast::channel::<BroadcastMsg>(256);
-    let engine = EngineController::new(paths.clone(), tuning, art_cache, events_tx.clone());
+    let engine = EngineController::new(paths.clone(), tuning, http, art_cache, events_tx.clone());
     if let Err(e) = engine.start().await {
         warn!("initial native engine start failed: {e}");
     }

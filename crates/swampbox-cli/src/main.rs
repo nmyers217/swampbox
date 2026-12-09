@@ -120,8 +120,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let paths = Paths::from_env();
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {

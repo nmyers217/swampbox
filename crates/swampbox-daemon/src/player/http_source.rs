@@ -144,6 +144,7 @@ impl HttpRangeSource {
                     let resp = self
                         .client
                         .get(&self.url)
+                        .timeout(std::time::Duration::from_secs(20))
                         .header(USER_AGENT, &self.user_agent)
                         .header(RANGE, &range_hdr)
                         .send()

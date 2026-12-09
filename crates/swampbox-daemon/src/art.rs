@@ -41,14 +41,9 @@ impl ArtCache {
         dir: PathBuf,
         max_bytes: u64,
         max_concurrency: usize,
+        client: reqwest::Client,
     ) -> Result<(Self, tokio::task::JoinHandle<()>)> {
         tokio::fs::create_dir_all(&dir).await?;
-
-        let client = reqwest::Client::builder()
-            .timeout(FETCH_TIMEOUT)
-            .user_agent(format!("Swampbox/{}", swampbox_core::VERSION))
-            .build()
-            .map_err(|e| SwampboxError::new(ErrorCode::Internal, format!("http client: {e}")))?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -213,10 +208,18 @@ impl ArtCache {
             return Ok(());
         }
 
-        let resp =
-            self.inner.client.get(url).send().await.map_err(|e| {
-                SwampboxError::new(ErrorCode::ArtFailed, format!("fetch failed: {e}"))
-            })?;
+        let resp = self
+            .inner
+            .client
+            .get(url)
+            .timeout(FETCH_TIMEOUT)
+            .header(
+                reqwest::header::USER_AGENT,
+                format!("Swampbox/{}", swampbox_core::VERSION),
+            )
+            .send()
+            .await
+            .map_err(|e| SwampboxError::new(ErrorCode::ArtFailed, format!("fetch failed: {e}")))?;
 
         if !resp.status().is_success() {
             return Err(SwampboxError::new(
@@ -410,9 +413,14 @@ mod tests {
     #[tokio::test]
     async fn rewrites_allowed_thumbs_and_serves_cached_art() {
         let tmp = tempdir().unwrap();
-        let (cache, handle) = ArtCache::start(tmp.path().to_path_buf(), 1024 * 1024, 2)
-            .await
-            .unwrap();
+        let (cache, handle) = ArtCache::start(
+            tmp.path().to_path_buf(),
+            1024 * 1024,
+            2,
+            reqwest::Client::new(),
+        )
+        .await
+        .unwrap();
 
         let remote = "https://lh3.googleusercontent.com/test-cover=w240-h240";
         let key = cache_key(remote);

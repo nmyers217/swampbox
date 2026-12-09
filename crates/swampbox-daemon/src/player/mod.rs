@@ -99,33 +99,41 @@ pub struct AudioPlayer {
     viz_tap: Arc<VisualizerTap>,
 }
 
+struct PlayerThreadCtx {
+    client: reqwest::Client,
+    cmd_rx: std_mpsc::Receiver<PlayerCmd>,
+    evt_tx: mpsc::UnboundedSender<PlayerEvent>,
+    rt_handle: TokioHandle,
+    active_cancel: Arc<Mutex<CancelToken>>,
+    load_gen: Arc<AtomicU64>,
+    seek_epoch: Arc<AtomicU64>,
+    viz_tap: Arc<VisualizerTap>,
+}
+
 impl AudioPlayer {
-    pub fn spawn() -> Result<(Self, mpsc::UnboundedReceiver<PlayerEvent>)> {
+    pub fn spawn(client: reqwest::Client) -> Result<(Self, mpsc::UnboundedReceiver<PlayerEvent>)> {
         let rt_handle = TokioHandle::current();
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<PlayerCmd>();
         let (evt_tx, evt_rx) = mpsc::unbounded_channel::<PlayerEvent>();
         let active_cancel = Arc::new(Mutex::new(CancelToken::new()));
-        let active_cancel_clone = Arc::clone(&active_cancel);
         let load_gen = Arc::new(AtomicU64::new(0));
-        let load_gen_clone = Arc::clone(&load_gen);
         let seek_epoch = Arc::new(AtomicU64::new(0));
-        let seek_epoch_clone = Arc::clone(&seek_epoch);
         let viz_tap = Arc::new(VisualizerTap::new());
-        let viz_tap_clone = Arc::clone(&viz_tap);
+
+        let ctx = PlayerThreadCtx {
+            client,
+            cmd_rx,
+            evt_tx,
+            rt_handle,
+            active_cancel: Arc::clone(&active_cancel),
+            load_gen: Arc::clone(&load_gen),
+            seek_epoch: Arc::clone(&seek_epoch),
+            viz_tap: Arc::clone(&viz_tap),
+        };
 
         thread::Builder::new()
             .name("swampbox-audio".to_string())
-            .spawn(move || {
-                run_player_thread(
-                    &cmd_rx,
-                    &evt_tx,
-                    &rt_handle,
-                    &active_cancel_clone,
-                    &load_gen_clone,
-                    &seek_epoch_clone,
-                    &viz_tap_clone,
-                );
-            })
+            .spawn(move || run_player_thread(&ctx))
             .map_err(|e| {
                 SwampboxError::new(ErrorCode::AudioFailed, format!("audio thread: {e}"))
             })?;
@@ -236,24 +244,15 @@ fn install_active_cancel(slot: &Arc<Mutex<CancelToken>>, tok: &CancelToken) {
     }
 }
 
-fn run_player_thread(
-    cmd_rx: &std_mpsc::Receiver<PlayerCmd>,
-    evt_tx: &mpsc::UnboundedSender<PlayerEvent>,
-    rt_handle: &TokioHandle,
-    active_cancel: &Arc<Mutex<CancelToken>>,
-    load_gen: &Arc<AtomicU64>,
-    seek_epoch: &Arc<AtomicU64>,
-    viz_tap: &Arc<VisualizerTap>,
-) {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(2)
-        .pool_idle_timeout(Duration::from_secs(30))
-        .tcp_keepalive(Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
+fn run_player_thread(ctx: &PlayerThreadCtx) {
+    let client = &ctx.client;
+    let cmd_rx = &ctx.cmd_rx;
+    let evt_tx = &ctx.evt_tx;
+    let rt_handle = &ctx.rt_handle;
+    let active_cancel = &ctx.active_cancel;
+    let load_gen = &ctx.load_gen;
+    let seek_epoch = &ctx.seek_epoch;
+    let viz_tap = &ctx.viz_tap;
     let mut pw_out: Option<PipeWireOut> = None;
     let mut active: Option<ActiveTrack> = None;
     let mut cur_cancel = CancelToken::new();
@@ -443,7 +442,7 @@ fn run_player_thread(
                         cur_cancel = CancelToken::new();
                         install_active_cancel(active_cancel, &cur_cancel);
                         ActiveTrack::open(
-                            &client,
+                            client,
                             rt_handle,
                             url,
                             user_agent,

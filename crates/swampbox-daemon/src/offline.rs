@@ -926,10 +926,10 @@ mod tests {
     use crate::ejs::EjsSolver;
 
     async fn test_store(dir: &Path) -> OfflineStore {
-        let (art, _handle) = ArtCache::start(dir.join("art"), 10 * 1024 * 1024, 2)
+        let http = reqwest::Client::new();
+        let (art, _handle) = ArtCache::start(dir.join("art"), 10 * 1024 * 1024, 2, http.clone())
             .await
             .unwrap();
-        let http = reqwest::Client::new();
         let auth = AuthStore::load(dir.join("session.json"));
         let ejs = EjsSolver::new(&dir.join("ejs"));
         let streams = StreamResolver::new(http.clone(), auth, ejs);

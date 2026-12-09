@@ -115,6 +115,7 @@ impl std::fmt::Debug for RuntimeHandles {
 pub struct EngineController {
     paths: Paths,
     tuning: DaemonTuning,
+    http: reqwest::Client,
     art: ArtCache,
     events_tx: broadcast::Sender<BroadcastMsg>,
     auth: AuthStore,
@@ -136,13 +137,10 @@ impl EngineController {
     pub fn new(
         paths: Paths,
         tuning: DaemonTuning,
+        http: reqwest::Client,
         art: ArtCache,
         events_tx: broadcast::Sender<BroadcastMsg>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         let auth = AuthStore::load(paths.data_dir.join("session.json"));
         let innertube = InnerTube::new(http.clone(), auth.clone());
         let ejs = EjsSolver::new(&paths.cache_dir);
@@ -151,7 +149,7 @@ impl EngineController {
             &paths.offline_cache_dir,
             tuning.offline_cache_max_bytes,
             tuning.offline_download_concurrency,
-            http,
+            http.clone(),
             streams.clone(),
             art.clone(),
             events_tx.clone(),
@@ -168,6 +166,7 @@ impl EngineController {
         Self {
             paths,
             tuning,
+            http,
             art,
             events_tx,
             auth,
@@ -284,7 +283,7 @@ impl EngineController {
 
         self.set_engine_status(EngineStatus::Starting, "").await;
 
-        let (player, mut player_rx) = AudioPlayer::spawn()?;
+        let (player, mut player_rx) = AudioPlayer::spawn(self.http.clone())?;
         let initial_vol = self.playback.read().await.volume;
         let initial_muted = self.playback.read().await.muted;
         let initial_eq = self.playback.read().await.eq.clone();
