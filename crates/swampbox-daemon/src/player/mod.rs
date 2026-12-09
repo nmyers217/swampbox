@@ -121,7 +121,7 @@ impl AudioPlayer {
                 SwampboxError::new(ErrorCode::AudioFailed, format!("audio thread: {e}"))
             })?;
 
-        info!("native Rust audio player spawned (symphonia + libopus + PipeWire)");
+        info!("native Rust audio player spawned (WebM/MP4 + libopus/fdk-aac + PipeWire)");
 
         Ok((
             Self {
@@ -536,7 +536,7 @@ impl PlayerState {
                             });
                         }
                         Err(err) if !tok.is_cancelled() => {
-                            debug!("next-track prefetch failed for {video_id}: {err:?}");
+                            warn!("next-track prefetch failed for {video_id}: {err:?}");
                         }
                         _ => {}
                     }

@@ -13,9 +13,45 @@ UI.GlassPopup {
   property string initialBrowseId: ""
   signal backToMiniRequested()
 
-  property string tab: "library"
+  property string tab: (initialTab && initialTab !== "search") ? initialTab : (initialTab === "search" ? "home" : "library")
   property var detailStack: []
   readonly property bool showingDetail: detailStack.length > 0
+  property string _pendingSettingsSection: ""
+  property string _pendingLibrarySection: ""
+  property bool _pendingFocusSearch: false
+  property string _pendingDetailId: ""
+
+  function focusHomeSearch() {
+    if (homeLoader.item && typeof homeLoader.item.focusSearch === "function") {
+      homeLoader.item.focusSearch()
+    } else {
+      _pendingFocusSearch = true
+    }
+  }
+
+  function setSettingsSection(sub) {
+    if (!sub) return
+    if (settingsLoader.item) settingsLoader.item.section = sub
+    else _pendingSettingsSection = sub
+  }
+
+  function loadLibrarySection(sub) {
+    if (!sub) return
+    if (libraryViewLoader.item && typeof libraryViewLoader.item.loadSection === "function") {
+      libraryViewLoader.item.loadSection(sub, false)
+    } else {
+      _pendingLibrarySection = sub
+    }
+  }
+
+  function openDetailItem(browseId) {
+    if (!browseId) return
+    if (detailLoader.item && typeof detailLoader.item.open === "function") {
+      detailLoader.item.open(browseId)
+    } else {
+      _pendingDetailId = browseId
+    }
+  }
 
   cardWidth: 720
   cardHeight: 560
@@ -30,11 +66,11 @@ UI.GlassPopup {
     root.detailStack = []
     if (t === "search") {
       root.tab = "home"
-      Qt.callLater(function() { homeView.focusSearch() })
+      Qt.callLater(function() { root.focusHomeSearch() })
     } else {
       root.tab = t || "home"
-      if (root.tab === "settings" && sub) settingsView.section = sub
-      else if (root.tab === "library" && sub) libraryView.loadSection(sub, false)
+      if (root.tab === "settings" && sub) root.setSettingsSection(sub)
+      else if (root.tab === "library" && sub) root.loadLibrarySection(sub)
       keyRoot.forceActiveFocus()
     }
   }
@@ -53,13 +89,13 @@ UI.GlassPopup {
       Qt.callLater(function() { keyRoot.forceActiveFocus() })
     } else if (initialTab === "search") {
       tab = "home"
-      Qt.callLater(function() { homeView.focusSearch() })
+      Qt.callLater(function() { root.focusHomeSearch() })
     } else {
       if (initialTab) tab = initialTab
       if (tab === "settings" && initialSettingsSection) {
-        settingsView.section = initialSettingsSection
+        root.setSettingsSection(initialSettingsSection)
       } else if (tab === "library" && initialSettingsSection) {
-        libraryView.loadSection(initialSettingsSection, false)
+        root.loadLibrarySection(initialSettingsSection)
       }
       Qt.callLater(function() { keyRoot.forceActiveFocus() })
     }
@@ -68,11 +104,11 @@ UI.GlassPopup {
   function openDetail(browseId) {
     if (!browseId) return
     if (detailStack.length > 0 && detailStack[detailStack.length - 1] === browseId) {
-      detailView.open(browseId)
+      openDetailItem(browseId)
       return
     }
     detailStack = detailStack.concat([browseId])
-    detailView.open(browseId)
+    openDetailItem(browseId)
   }
 
   function popDetail() {
@@ -82,7 +118,7 @@ UI.GlassPopup {
     }
     const next = detailStack.slice(0, detailStack.length - 1)
     detailStack = next
-    detailView.open(next[next.length - 1])
+    openDetailItem(next[next.length - 1])
   }
 
   function handleActivateRow(row) {
@@ -101,14 +137,14 @@ UI.GlassPopup {
   }
 
   function activeView() {
-    if (showingDetail) return detailView
+    if (showingDetail) return detailLoader.item
     switch (tab) {
-      case "home": return homeView
-      case "library": return libraryView
-      case "queue": return queueView
-      case "lyrics": return lyricsView
-      case "history": return historyView
-      case "settings": return settingsView
+      case "home": return homeLoader.item
+      case "library": return libraryViewLoader.item
+      case "queue": return queueLoader.item
+      case "lyrics": return lyricsLoader.item
+      case "history": return historyLoader.item
+      case "settings": return settingsLoader.item
       default: return null
     }
   }
@@ -142,7 +178,7 @@ UI.GlassPopup {
       if (k === Qt.Key_Slash || (ctrl && k === Qt.Key_F)) {
         root.detailStack = []
         root.tab = "home"
-        homeView.focusSearch()
+        root.focusHomeSearch()
         event.accepted = true
       } else if (tabIdx >= 0) {
         root.detailStack = []
@@ -153,8 +189,8 @@ UI.GlassPopup {
         root.popDetail()
         event.accepted = true
       } else if (ctrl && (k === Qt.Key_Up || k === Qt.Key_Down)) {
-        if (root.tab === "queue" && !root.showingDetail) {
-          if (queueView.moveSelectedInQueue(k === Qt.Key_Down ? 1 : -1)) event.accepted = true
+        if (root.tab === "queue" && !root.showingDetail && queueLoader.item) {
+          if (queueLoader.item.moveSelectedInQueue(k === Qt.Key_Down ? 1 : -1)) event.accepted = true
         }
       } else if (k === Qt.Key_Down || k === Qt.Key_J || k === Qt.Key_Up || k === Qt.Key_K) {
         const delta = (k === Qt.Key_Down || k === Qt.Key_J) ? 1 : -1
@@ -240,76 +276,143 @@ UI.GlassPopup {
         }
       }
 
-      // ---- Active view body ----
+      // ---- Active view body (lazy-loaded per tab so opening Settings/Library is instant) ----
       Item {
         width: parent.width
         height: Math.max(200, parent.height - 96)
 
-        Views.HomeSearchView {
-          id: homeView
+        Loader {
+          id: homeLoader
           anchors.fill: parent
+          property bool visited: false
+          readonly property bool isCurrent: root.open && !root.showingDetail && root.tab === "home"
+          onIsCurrentChanged: if (isCurrent) visited = true
+          active: visited || isCurrent
           visible: !root.showingDetail && root.tab === "home"
-          active: root.open && visible
-          svc: root.svc
-          onActivateItem: function(r) { root.handleActivateRow(r) }
-          onOpenMore: function(id) { root.openDetail(id) }
-          onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
-          onReturnFocusRequested: keyRoot.forceActiveFocus()
+          sourceComponent: Views.HomeSearchView {
+            active: root.open && homeLoader.isCurrent
+            svc: root.svc
+            onActivateItem: function(r) { root.handleActivateRow(r) }
+            onOpenMore: function(id) { root.openDetail(id) }
+            onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+            onReturnFocusRequested: keyRoot.forceActiveFocus()
+          }
+          onLoaded: {
+            if (root._pendingFocusSearch && item && typeof item.focusSearch === "function") {
+              root._pendingFocusSearch = false
+              Qt.callLater(function() { if (homeLoader.item) homeLoader.item.focusSearch() })
+            }
+          }
         }
 
-        Views.LibraryView {
-          id: libraryView
+        Loader {
+          id: libraryViewLoader
           anchors.fill: parent
+          property bool visited: false
+          readonly property bool isCurrent: root.open && !root.showingDetail && root.tab === "library"
+          onIsCurrentChanged: if (isCurrent) visited = true
+          active: visited || isCurrent
           visible: !root.showingDetail && root.tab === "library"
-          active: root.open && visible
-          svc: root.svc
-          onActivateItem: function(r) { root.handleActivateRow(r) }
-          onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+          sourceComponent: Views.LibraryView {
+            active: root.open && libraryViewLoader.isCurrent
+            svc: root.svc
+            onActivateItem: function(r) { root.handleActivateRow(r) }
+            onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+          }
+          onLoaded: {
+            if (root._pendingLibrarySection && item && typeof item.loadSection === "function") {
+              const sec = root._pendingLibrarySection
+              root._pendingLibrarySection = ""
+              item.loadSection(sec, false)
+            }
+          }
         }
 
-        Views.QueueView {
-          id: queueView
+        Loader {
+          id: queueLoader
           anchors.fill: parent
+          property bool visited: false
+          readonly property bool isCurrent: root.open && !root.showingDetail && root.tab === "queue"
+          onIsCurrentChanged: if (isCurrent) visited = true
+          active: visited || isCurrent
           visible: !root.showingDetail && root.tab === "queue"
-          active: root.open && visible
-          svc: root.svc
-          onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+          sourceComponent: Views.QueueView {
+            active: root.open && queueLoader.isCurrent
+            svc: root.svc
+            onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+          }
         }
 
-        Views.LyricsView {
-          id: lyricsView
+        Loader {
+          id: lyricsLoader
           anchors.fill: parent
+          property bool visited: false
+          readonly property bool isCurrent: root.open && !root.showingDetail && root.tab === "lyrics"
+          onIsCurrentChanged: if (isCurrent) visited = true
+          active: visited || isCurrent
           visible: !root.showingDetail && root.tab === "lyrics"
-          active: root.open && visible
-          svc: root.svc
+          sourceComponent: Views.LyricsView {
+            active: root.open && lyricsLoader.isCurrent
+            svc: root.svc
+          }
         }
 
-        Views.HistoryView {
-          id: historyView
+        Loader {
+          id: historyLoader
           anchors.fill: parent
+          property bool visited: false
+          readonly property bool isCurrent: root.open && !root.showingDetail && root.tab === "history"
+          onIsCurrentChanged: if (isCurrent) visited = true
+          active: visited || isCurrent
           visible: !root.showingDetail && root.tab === "history"
-          active: root.open && visible
-          svc: root.svc
-          onActivateItem: function(r) { root.handleActivateRow(r) }
-          onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+          sourceComponent: Views.HistoryView {
+            active: root.open && historyLoader.isCurrent
+            svc: root.svc
+            onActivateItem: function(r) { root.handleActivateRow(r) }
+            onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+          }
         }
 
-        Views.SettingsView {
-          id: settingsView
+        Loader {
+          id: settingsLoader
           anchors.fill: parent
+          property bool visited: false
+          readonly property bool isCurrent: root.open && !root.showingDetail && root.tab === "settings"
+          onIsCurrentChanged: if (isCurrent) visited = true
+          active: visited || isCurrent
           visible: !root.showingDetail && root.tab === "settings"
-          svc: root.svc
+          sourceComponent: Views.SettingsView {
+            svc: root.svc
+          }
+          onLoaded: {
+            if (root._pendingSettingsSection && item) {
+              item.section = root._pendingSettingsSection
+              root._pendingSettingsSection = ""
+            }
+          }
         }
 
-        Views.DetailView {
-          id: detailView
+        Loader {
+          id: detailLoader
           anchors.fill: parent
+          property bool visited: false
+          onVisibleChanged: if (visible) visited = true
+          active: visited || root.showingDetail
           visible: root.showingDetail
-          svc: root.svc
-          onBackRequested: root.popDetail()
-          onActivateItem: function(r) { root.handleActivateRow(r) }
-          onOpenMore: function(id) { root.openDetail(id) }
-          onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+          sourceComponent: Views.DetailView {
+            svc: root.svc
+            onBackRequested: root.popDetail()
+            onActivateItem: function(r) { root.handleActivateRow(r) }
+            onOpenMore: function(id) { root.openDetail(id) }
+            onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
+          }
+          onLoaded: {
+            if (root._pendingDetailId && item && typeof item.open === "function") {
+              const id = root._pendingDetailId
+              root._pendingDetailId = ""
+              item.open(id)
+            }
+          }
         }
       }
 

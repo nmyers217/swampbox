@@ -333,6 +333,77 @@ impl Drop for FdkAacDec {
 // ActiveTrack
 // ---------------------------------------------------------------------------
 
+const OUTPUT_SAMPLE_RATE: u32 = 48_000;
+
+/// 4-point Catmull-Rom cubic Hermite stereo resampler to 48 kHz so 44.1 kHz AAC tracks
+/// crossfade seamlessly with 48 kHz Opus tracks without reopening PipeWire.
+struct StereoResampler {
+    step: f64,
+    pos: f64,
+    // Sliding window of input stereo frames (3-frame history kept across packet boundaries).
+    hist: Vec<f32>,
+    raw_scratch: Vec<f32>,
+}
+
+impl StereoResampler {
+    fn new(in_rate: u32) -> Self {
+        Self {
+            step: f64::from(in_rate.max(1)) / f64::from(OUTPUT_SAMPLE_RATE),
+            pos: 1.0,
+            hist: vec![0.0; 6], // 3 stereo frames of zero history
+            raw_scratch: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pos = 1.0;
+        self.hist.clear();
+        self.hist.resize(6, 0.0);
+    }
+
+    fn resample(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        if input.len() < 2 {
+            return;
+        }
+        self.hist.extend_from_slice(input);
+        let frames = self.hist.len() / 2;
+        if frames < 4 {
+            return;
+        }
+        let max_pos = (frames - 2) as f64;
+        let est = ((max_pos - self.pos) / self.step).max(0.0) as usize + 4;
+        out.reserve(est * 2);
+
+        while self.pos < max_pos {
+            let idx = self.pos as usize;
+            let t = (self.pos - idx as f64) as f32;
+            let i0 = (idx - 1) * 2;
+            let i1 = idx * 2;
+            let i2 = (idx + 1) * 2;
+            let i3 = (idx + 2) * 2;
+            for ch in 0..2 {
+                let y0 = self.hist[i0 + ch];
+                let y1 = self.hist[i1 + ch];
+                let y2 = self.hist[i2 + ch];
+                let y3 = self.hist[i3 + ch];
+                let c0 = y1;
+                let c1 = 0.5 * (y2 - y0);
+                let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                out.push(((c3 * t + c2) * t + c1) * t + c0);
+            }
+            self.pos += self.step;
+        }
+
+        let consume = (self.pos as usize).saturating_sub(1).min(frames - 3);
+        if consume > 0 {
+            self.hist.drain(..consume * 2);
+            self.pos -= consume as f64;
+        }
+    }
+}
+
 enum TrackDecoder {
     Opus(OpusDec),
     Aac(FdkAacDec),
@@ -341,6 +412,7 @@ enum TrackDecoder {
 pub(crate) struct ActiveTrack {
     demux: Demuxer,
     decoder: TrackDecoder,
+    resampler: Option<StereoResampler>,
     pub(crate) sample_rate: u32,
     pub(crate) duration_secs: f64,
     pub(crate) seek_base_secs: f64,
@@ -392,10 +464,14 @@ impl ActiveTrack {
             }
         };
 
+        let resampler = (info.sample_rate != OUTPUT_SAMPLE_RATE)
+            .then(|| StereoResampler::new(info.sample_rate));
+
         let mut active = Self {
             demux,
             decoder,
-            sample_rate: info.sample_rate,
+            resampler,
+            sample_rate: OUTPUT_SAMPLE_RATE,
             duration_secs: info.duration_secs,
             seek_base_secs: 0.0,
             decoded_frames: 0,
@@ -439,6 +515,9 @@ impl ActiveTrack {
         match &mut self.decoder {
             TrackDecoder::Opus(d) => d.reset(),
             TrackDecoder::Aac(d) => d.reset(),
+        }
+        if let Some(rs) = &mut self.resampler {
+            rs.reset();
         }
         self.pending_pcm.clear();
         self.pending_offset = 0;
@@ -553,11 +632,29 @@ impl ActiveTrack {
                 return Ok(false);
             };
 
-            let produced = match &mut self.decoder {
-                TrackDecoder::Opus(dec) => dec
-                    .decode(&packet.data, &mut self.pending_pcm)
-                    .map_err(TrackErr::Failed)?,
-                TrackDecoder::Aac(dec) => dec.decode(&packet.data, &mut self.pending_pcm),
+            let produced = if let Some(rs) = &mut self.resampler {
+                let raw = match &mut self.decoder {
+                    TrackDecoder::Opus(dec) => dec
+                        .decode(&packet.data, &mut rs.raw_scratch)
+                        .map_err(TrackErr::Failed)?,
+                    TrackDecoder::Aac(dec) => dec.decode(&packet.data, &mut rs.raw_scratch),
+                };
+                if raw {
+                    let mut tmp = std::mem::take(&mut rs.raw_scratch);
+                    rs.resample(&tmp, &mut self.pending_pcm);
+                    tmp.clear();
+                    rs.raw_scratch = tmp;
+                    !self.pending_pcm.is_empty()
+                } else {
+                    false
+                }
+            } else {
+                match &mut self.decoder {
+                    TrackDecoder::Opus(dec) => dec
+                        .decode(&packet.data, &mut self.pending_pcm)
+                        .map_err(TrackErr::Failed)?,
+                    TrackDecoder::Aac(dec) => dec.decode(&packet.data, &mut self.pending_pcm),
+                }
             };
             if produced {
                 self.pending_offset = 0;
@@ -645,6 +742,6 @@ mod tests {
         let webm = format!("{home}/.cache/ogremagi.swampbox/offline/tracks/cnkST69S8VM.webm");
         let m4a = format!("{home}/.cache/ogremagi.swampbox/offline/tracks/duHs5gJfyW0.m4a");
         verify_real_file(&webm, 48_000);
-        verify_real_file(&m4a, 44_100);
+        verify_real_file(&m4a, 48_000);
     }
 }

@@ -64,9 +64,7 @@ impl TrackErr {
 }
 
 fn cancelled_io_err() -> io::Error {
-    // IMPORTANT: Never use `ErrorKind::Interrupted` here — Symphonia's
-    // `MediaSourceStream` treats `Interrupted` as EINTR and retries `read()`
-    // in a tight infinite loop, wedging the audio thread at 100% CPU.
+    // Use `ConnectionAborted` (never `Interrupted`) so standard `read_exact` loops abort immediately.
     io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled")
 }
 

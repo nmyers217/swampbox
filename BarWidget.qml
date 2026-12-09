@@ -357,13 +357,13 @@ BarWidget {
 
   Timer {
     id: miniUnloadTimer
-    interval: 15000
+    interval: 180000
     onTriggered: if (root.openSurface !== "mini") root._miniWarm = false
   }
 
   Timer {
     id: libraryUnloadTimer
-    interval: 15000
+    interval: 180000
     onTriggered: if (root.openSurface !== "library") root._libraryWarm = false
   }
 

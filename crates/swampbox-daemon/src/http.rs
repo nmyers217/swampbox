@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,9 +21,10 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
-const POOL_MAX_PER_HOST: usize = 4;
-const POOL_MAX_TOTAL: usize = 12;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
+const POOL_MAX_PER_HOST: usize = 8;
+const POOL_MAX_TOTAL: usize = 24;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
 const MAX_REDIRECTS: usize = 10;
 const MAX_HEADERS: usize = 128;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -120,6 +121,19 @@ enum RawStream {
     Tls(Box<TlsStream<TcpStream>>),
 }
 
+impl RawStream {
+    /// Non-blocking liveness probe for idle pooled connections: any readable byte (FIN/RST/
+    /// TLS close_notify) or socket error means the peer closed the connection.
+    fn is_idle_alive(&self) -> bool {
+        let tcp = match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => s.get_ref().0,
+        };
+        let mut buf = [0u8; 1];
+        matches!(tcp.try_read(&mut buf), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
 impl AsyncRead for RawStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -162,6 +176,7 @@ impl AsyncWrite for RawStream {
 
 type Conn = BufReader<RawStream>;
 type PoolKey = (bool, String, u16);
+type DnsCache = HashMap<(String, u16), (Vec<SocketAddr>, Instant)>;
 
 #[derive(Debug, Clone)]
 pub struct HttpError {
@@ -272,6 +287,7 @@ pub struct DownloadOutcome {
 struct HttpInner {
     tls: OnceLock<TlsConnector>,
     pool: Mutex<HashMap<PoolKey, Vec<(Conn, Instant)>>>,
+    dns_cache: Mutex<DnsCache>,
 }
 
 impl fmt::Debug for HttpInner {
@@ -306,7 +322,7 @@ impl HttpInner {
         let now = Instant::now();
         let entries = pool.get_mut(key)?;
         while let Some((conn, ts)) = entries.pop() {
-            if now.duration_since(ts) < POOL_IDLE_TTL {
+            if now.duration_since(ts) < POOL_IDLE_TTL && conn.get_ref().is_idle_alive() {
                 return Some(conn);
             }
         }
@@ -333,8 +349,48 @@ impl HttpInner {
         }
     }
 
+    async fn resolve_addrs(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let key = (host.to_string(), port);
+        {
+            let cache = self
+                .dns_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((addrs, ts)) = cache.get(&key)
+                && ts.elapsed() < DNS_CACHE_TTL
+                && !addrs.is_empty()
+            {
+                return Ok(addrs.clone());
+            }
+        }
+        let mut addrs: Vec<SocketAddr> =
+            tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| HttpError::timeout(format!("DNS {host} timed out")))?
+                .map_err(|e| HttpError::new(format!("DNS {host}: {e}")))?
+                .collect();
+        if addrs.is_empty() {
+            return Err(HttpError::new(format!("DNS {host}: no addresses")));
+        }
+        // Prefer IPv4 first so networks without IPv6 routing never stall on v6 attempts.
+        addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
+        let mut cache = self
+            .dns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 64 {
+            cache.retain(|_, (_, ts)| ts.elapsed() < DNS_CACHE_TTL);
+        }
+        cache.insert(key, (addrs.clone(), Instant::now()));
+        Ok(addrs)
+    }
+
     async fn connect(&self, https: bool, host: &str, port: u16) -> Result<Conn, HttpError> {
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        let addrs = self.resolve_addrs(host, port).await?;
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs.as_slice()))
             .await
             .map_err(|_| HttpError::timeout(format!("connect {host}:{port} timed out")))?
             .map_err(|e| HttpError::new(format!("connect {host}:{port}: {e}")))?;
@@ -380,6 +436,7 @@ impl HttpClient {
             inner: Arc::new(HttpInner {
                 tls: OnceLock::new(),
                 pool: Mutex::new(HashMap::new()),
+                dns_cache: Mutex::new(HashMap::new()),
             }),
         }
     }

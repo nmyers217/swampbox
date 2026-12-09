@@ -1119,7 +1119,7 @@ impl EngineController {
         let Some((next_idx, next_vid)) = ({
             let mut st = self.0.state.write().await;
             let xfade = st.start_cfg.crossfade_secs.min(12);
-            let lead_secs = PREFETCH_LEAD_SECS.max(f64::from(xfade) + 8.0);
+            let lead_secs = PREFETCH_LEAD_SECS.max(f64::from(xfade) + 14.0);
             if (duration - position) > lead_secs {
                 None
             } else if let Some((idx, vid)) = st.queue.next_track_target(st.pb.repeat)
