@@ -31,13 +31,7 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
     let listener = UnixListener::bind(&paths.socket_path)?;
     std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600))?;
 
-    let http = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .pool_max_idle_per_host(4)
-        .pool_idle_timeout(std::time::Duration::from_secs(30))
-        .tcp_keepalive(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| SwampboxError::new(ErrorCode::Internal, format!("http client: {e}")))?;
+    let http = crate::http::HttpClient::new();
 
     let (art_cache, art_handle) = ArtCache::start(
         paths.art_cache_dir.clone(),

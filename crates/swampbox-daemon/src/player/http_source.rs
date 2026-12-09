@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use log::warn;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT};
 use swampbox_core::error::{ErrorCode, SwampboxError};
 use symphonia::core::io::MediaSource;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::Notify;
+
+use crate::http::HttpClient;
 
 /// HTTP range chunk size (256 KB keeps memory flat and streams smoothly from googlevideo).
 const HTTP_CHUNK_BYTES: u64 = 256 * 1024;
@@ -70,12 +71,12 @@ fn cancelled_io_err() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled")
 }
 
-fn is_expired_status(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE
+fn is_expired_status(status: u16) -> bool {
+    status == 403 || status == 410
 }
 
 pub(crate) struct HttpRangeSource {
-    client: reqwest::Client,
+    client: HttpClient,
     rt: TokioHandle,
     url: String,
     user_agent: String,
@@ -88,7 +89,7 @@ pub(crate) struct HttpRangeSource {
 
 impl HttpRangeSource {
     pub(crate) fn open(
-        client: reqwest::Client,
+        client: HttpClient,
         rt: TokioHandle,
         url: String,
         user_agent: String,
@@ -135,20 +136,27 @@ impl HttpRangeSource {
             }
 
             let cancel = &self.cancel;
+            let cancel_for_cb = cancel.clone();
             let res = self.rt.block_on(async {
                 let fetch_fut = async {
                     let resp = self
                         .client
                         .get(&self.url)
                         .timeout(Duration::from_secs(20))
-                        .header(USER_AGENT, &self.user_agent)
-                        .header(RANGE, &range_hdr)
-                        .send()
+                        .header("User-Agent", &self.user_agent)
+                        .header("Range", &range_hdr)
+                        .send_cancellable(move || cancel_for_cb.is_cancelled())
                         .await
-                        .map_err(|e| io::Error::other(e.to_string()))?;
+                        .map_err(|e| {
+                            if e.cancelled {
+                                cancelled_io_err()
+                            } else {
+                                io::Error::other(e.to_string())
+                            }
+                        })?;
 
-                    let status = resp.status();
-                    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                    let status = resp.status;
+                    if status == 416 {
                         return Ok((Vec::new(), self.total_len));
                     }
                     if is_expired_status(status) {
@@ -157,36 +165,22 @@ impl HttpRangeSource {
                             format!("HTTP {status}"),
                         ));
                     }
-                    if !status.is_success() {
+                    if !resp.is_success() {
                         return Err(io::Error::other(format!("HTTP {status}")));
                     }
 
-                    let total = parse_content_range_total(
-                        resp.headers()
-                            .get(CONTENT_RANGE)
-                            .and_then(|v| v.to_str().ok()),
-                    )
-                    .or_else(|| {
-                        (status == reqwest::StatusCode::OK)
-                            .then(|| {
-                                resp.headers()
-                                    .get(CONTENT_LENGTH)
-                                    .and_then(|v| v.to_str().ok())
-                                    .and_then(|s| s.parse::<u64>().ok())
-                            })
-                            .flatten()
-                    });
+                    let total = parse_content_range_total(resp.header("content-range"))
+                        .or_else(|| (status == 200).then(|| resp.content_length()).flatten());
 
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    Ok((bytes.to_vec(), total))
+                    Ok((resp.body, total))
                 };
 
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Err(cancelled_io_err()),
+                    () = cancel.cancelled() => {
+                        self.client.wakeup();
+                        Err(cancelled_io_err())
+                    }
                     out = fetch_fut => out,
                 }
             });
@@ -310,12 +304,10 @@ mod tests {
 
     #[test]
     fn expired_http_status_matches_403_and_410() {
-        assert!(is_expired_status(reqwest::StatusCode::FORBIDDEN));
-        assert!(is_expired_status(reqwest::StatusCode::GONE));
-        assert!(!is_expired_status(reqwest::StatusCode::OK));
-        assert!(!is_expired_status(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR
-        ));
+        assert!(is_expired_status(403));
+        assert!(is_expired_status(410));
+        assert!(!is_expired_status(200));
+        assert!(!is_expired_status(500));
     }
 
     #[test]
@@ -327,7 +319,7 @@ mod tests {
         let cancel = CancelToken::new();
         cancel.cancel();
         let src = HttpRangeSource {
-            client: reqwest::Client::new(),
+            client: HttpClient::new(),
             rt: rt.handle().clone(),
             url: "http://127.0.0.1:1/unused".to_string(),
             user_agent: "test".to_string(),

@@ -11,17 +11,12 @@ workspace = true
 libc.workspace = true
 log.workspace = true
 percent-encoding.workspace = true
-reqwest.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 swampbox-core = { path = "../swampbox-core" }
 symphonia.workspace = true
 tokio.workspace = true
-url.workspace = true
 
 [build-dependencies]
 cc = "1.2"
-
-[dev-dependencies]
-tempfile = "3.19"

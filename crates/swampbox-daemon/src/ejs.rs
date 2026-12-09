@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::http::HttpClient;
 use log::{debug, info, warn};
-use reqwest::header;
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
@@ -159,7 +159,7 @@ impl EjsSolver {
     }
 
     /// Ensure we have the current YouTube Music `base.js` preprocessed and `sts` extracted.
-    pub async fn ensure_player(&self, http: &reqwest::Client, cookies: &str) -> Result<PlayerMeta> {
+    pub async fn ensure_player(&self, http: &HttpClient, cookies: &str) -> Result<PlayerMeta> {
         {
             let guard = self.meta.lock().await;
             if let Some(cached) = guard.as_ref()
@@ -175,16 +175,15 @@ impl EjsSolver {
         let mut req = http
             .get(format!("{YTM_ORIGIN}/"))
             .timeout(Duration::from_secs(12))
-            .header(header::USER_AGENT, CHROME_UA);
+            .header("User-Agent", CHROME_UA);
         if !cookies.is_empty() {
-            req = req.header(header::COOKIE, cookies);
+            req = req.header("Cookie", cookies);
         }
         let html = req
             .send()
             .await
             .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("ytm html: {e}")))?
             .text()
-            .await
             .map_err(|e| {
                 SwampboxError::new(ErrorCode::AudioFailed, format!("ytm html body: {e}"))
             })?;
@@ -225,12 +224,11 @@ impl EjsSolver {
         let base_js = http
             .get(&js_url)
             .timeout(Duration::from_secs(20))
-            .header(header::USER_AGENT, CHROME_UA)
+            .header("User-Agent", CHROME_UA)
             .send()
             .await
             .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("base.js http: {e}")))?
             .text()
-            .await
             .map_err(|e| {
                 SwampboxError::new(ErrorCode::AudioFailed, format!("base.js body: {e}"))
             })?;
@@ -590,7 +588,7 @@ mod tests {
 
     #[tokio::test]
     async fn ejs_solver_dispatches_to_quickjs_worker_thread() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_util::TempDir::new();
         let pre_path = tmp.path().join("mock.pre.js");
         fs::write(
             &pre_path,
@@ -614,9 +612,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "hits live YouTube Music to verify real base.js preprocess and n-challenge solve"]
     async fn live_youtube_base_js_preprocess_and_solve() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_util::TempDir::new();
         let solver = EjsSolver::new(tmp.path());
-        let http = reqwest::Client::new();
+        let http = HttpClient::new();
 
         let t0 = Instant::now();
         let meta = solver

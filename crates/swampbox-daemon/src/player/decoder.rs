@@ -21,6 +21,7 @@ use super::dsp::{
     SILENCE_THRESHOLD, apply_fade_in, find_first_non_silent_frame, update_trailing_silence,
 };
 use super::http_source::{CancelToken, HttpRangeSource, TrackErr};
+use crate::http::HttpClient;
 
 /// Maximum Opus frame size (120 ms @ 48 kHz).
 const OPUS_MAX_FRAME_SAMPLES: c_int = 5760;
@@ -140,7 +141,7 @@ pub(crate) struct ActiveTrack {
 
 impl ActiveTrack {
     pub(crate) fn open(
-        client: &reqwest::Client,
+        client: &HttpClient,
         rt: &TokioHandle,
         url: String,
         user_agent: String,

@@ -1,23 +1,23 @@
 use std::time::Duration;
 
 use log::debug;
-use reqwest::header;
 use serde_json::{Map, Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 
 use crate::auth::{AuthStore, YTM_ORIGIN};
+use crate::http::HttpClient;
 
 const WEB_REMIX_VERSION: &str = "1.20250401.01.00";
 const ANDROID_MUSIC_VERSION: &str = "7.29.52";
 
 #[derive(Debug, Clone)]
 pub struct InnerTube {
-    pub(crate) http: reqwest::Client,
+    pub(crate) http: HttpClient,
     pub(crate) auth: AuthStore,
 }
 
 impl InnerTube {
-    pub fn new(http: reqwest::Client, auth: AuthStore) -> Self {
+    pub fn new(http: HttpClient, auth: AuthStore) -> Self {
         Self { http, auth }
     }
 
@@ -77,7 +77,7 @@ impl InnerTube {
             .http
             .post(&url)
             .timeout(Duration::from_secs(timeout_secs))
-            .header(header::CONTENT_TYPE, "application/json");
+            .header("Content-Type", "application/json");
 
         if !mobile {
             req = self
@@ -94,6 +94,9 @@ impl InnerTube {
 
         let resp = req
             .json(&Value::Object(payload))
+            .map_err(|e| {
+                SwampboxError::new(ErrorCode::PageError, format!("InnerTube {endpoint}: {e}"))
+            })?
             .send()
             .await
             .map_err(|e| {
@@ -107,21 +110,19 @@ impl InnerTube {
                 }
             })?;
 
-        let status = resp.status();
+        let status = resp.status;
         if !mobile {
-            self.auth
-                .merge_set_cookies(".youtube.com", resp.headers())
-                .await;
+            self.auth.merge_set_cookies(".youtube.com", &resp).await;
         }
-        if !status.is_success() {
+        if !resp.is_success() {
             debug!("InnerTube {endpoint} returned HTTP {status}");
             return Err(SwampboxError::new(
                 ErrorCode::PageError,
-                format!("InnerTube HTTP {}", status.as_u16()),
+                format!("InnerTube HTTP {status}"),
             ));
         }
 
-        let val: Value = resp.json().await.map_err(|e| {
+        let val: Value = resp.json().map_err(|e| {
             SwampboxError::new(
                 ErrorCode::PageError,
                 format!("InnerTube {endpoint} json: {e}"),
@@ -157,15 +158,14 @@ impl InnerTube {
             .send()
             .await
             .map_err(|e| err(format!("getAccountSwitcherEndpoint: {e}")))?;
-        if !resp.status().is_success() {
+        if !resp.is_success() {
             return Err(err(format!(
                 "getAccountSwitcherEndpoint HTTP {}",
-                resp.status().as_u16()
+                resp.status
             )));
         }
         let raw = resp
             .text()
-            .await
             .map_err(|e| err(format!("getAccountSwitcherEndpoint body: {e}")))?;
         let cleaned = raw
             .strip_prefix(")]}'")

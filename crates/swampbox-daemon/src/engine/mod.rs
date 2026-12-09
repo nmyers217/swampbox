@@ -29,6 +29,7 @@ use crate::art::ArtCache;
 use crate::audio;
 use crate::auth::{self, AuthStore};
 use crate::ejs::EjsSolver;
+use crate::http::HttpClient;
 use crate::innertube::InnerTube;
 use crate::mpris::{MprisCommand, MprisHandle, MprisState};
 use crate::offline::OfflineStore;
@@ -97,7 +98,7 @@ struct EngineState {
 struct EngineInner {
     paths: Paths,
     signin_max_seconds: u64,
-    http: reqwest::Client,
+    http: HttpClient,
     art: ArtCache,
     events_tx: broadcast::Sender<ServerEvent>,
     auth: AuthStore,
@@ -117,7 +118,7 @@ impl EngineController {
     pub fn new(
         paths: Paths,
         tuning: &DaemonTuning,
-        http: reqwest::Client,
+        http: HttpClient,
         art: ArtCache,
         events_tx: broadcast::Sender<ServerEvent>,
     ) -> Self {

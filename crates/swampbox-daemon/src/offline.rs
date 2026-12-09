@@ -6,18 +6,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use log::{debug, info, warn};
-use reqwest::header;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::error::{Result, SwampboxError};
 use swampbox_core::model::Track;
 use swampbox_core::protocol::ServerEvent;
 use swampbox_core::{create_dir_0700, now_ms, write_json_0600};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinSet;
 
 use crate::art::ArtCache;
+use crate::http::HttpClient;
 use crate::stream::{ResolvedStream, StreamResolver};
 
 const INDEX_VERSION: u32 = 1;
@@ -172,7 +171,7 @@ struct OfflineStoreInner {
     index_path: PathBuf,
     max_bytes: AtomicU64,
     concurrency: usize,
-    http: reqwest::Client,
+    http: HttpClient,
     streams: StreamResolver,
     art: ArtCache,
     events_tx: broadcast::Sender<ServerEvent>,
@@ -185,7 +184,7 @@ impl OfflineStore {
         dir: &Path,
         max_bytes: u64,
         concurrency: usize,
-        http: reqwest::Client,
+        http: HttpClient,
         streams: StreamResolver,
         art: ArtCache,
         events_tx: broadcast::Sender<ServerEvent>,
@@ -713,75 +712,60 @@ impl OfflineStore {
 
         let mut req = self.inner.http.get(&resolved.url).timeout(DOWNLOAD_TIMEOUT);
         if !resolved.user_agent.is_empty() {
-            req = req.header(header::USER_AGENT, &resolved.user_agent);
+            req = req.header("User-Agent", &resolved.user_agent);
         }
 
-        let mut resp = req.send().await.map_err(|e| format!("http send: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
-        }
-
-        let expected_len = resp.content_length();
         let max_bytes = self.max_bytes();
-        if max_bytes > 0
-            && let Some(cl) = expected_len
-            && self
-                .inner
-                .state
-                .lock()
-                .await
-                .total_bytes()
-                .saturating_add(cl)
-                > max_bytes
-        {
-            return Err("Offline storage limit reached".to_string());
-        }
-
-        let write_res: std::result::Result<u64, String> = async {
-            let mut file = tokio::fs::File::create(&part_path)
-                .await
-                .map_err(|e| format!("create part file: {e}"))?;
-            let mut written: u64 = 0;
-
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| format!("read stream: {e}"))?
-            {
-                if self.inner.generation.load(Ordering::Acquire) != epoch {
-                    return Err("cancelled".to_string());
-                }
-                file.write_all(&chunk)
-                    .await
-                    .map_err(|e| format!("write part file: {e}"))?;
-                written = written.saturating_add(chunk.len() as u64);
+        let remaining_budget = if max_bytes > 0 {
+            let cur = self.inner.state.lock().await.total_bytes();
+            if cur >= max_bytes {
+                return Err("Offline storage limit reached".to_string());
             }
+            max_bytes - cur
+        } else {
+            0
+        };
 
-            file.flush()
-                .await
-                .map_err(|e| format!("flush part file: {e}"))?;
-            drop(file);
+        let inner_cancel = Arc::clone(&self.inner);
+        let dl = req
+            .download_to_file(part_path.clone(), remaining_budget, move || {
+                inner_cancel.generation.load(Ordering::Acquire) != epoch
+            })
+            .await;
 
-            if written == 0 {
+        let written = match dl {
+            Ok(out) if !(200..300).contains(&out.status) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!("HTTP {}", out.status));
+            }
+            Ok(out) if out.written == 0 => {
+                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err("empty audio stream".to_string());
             }
-            if let Some(cl) = expected_len
-                && written < cl
-            {
-                return Err(format!("truncated download ({written}/{cl} bytes)"));
+            Ok(out) if out.content_length.is_some_and(|cl| out.written < cl) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!(
+                    "truncated download ({}/{} bytes)",
+                    out.written,
+                    out.content_length.unwrap_or(0)
+                ));
             }
-            tokio::fs::rename(&part_path, &final_path)
-                .await
-                .map_err(|e| format!("rename offline file: {e}"))?;
-            Ok(written)
-        }
-        .await;
-
-        let written = match write_res {
-            Ok(n) => n,
+            Ok(out) => {
+                if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(format!("rename offline file: {e}"));
+                }
+                out.written
+            }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(e);
+                return Err(if e.limit_exceeded {
+                    "Offline storage limit reached".to_string()
+                } else if e.cancelled {
+                    "cancelled".to_string()
+                } else {
+                    format!("http download: {e}")
+                });
             }
         };
 
@@ -849,7 +833,7 @@ mod tests {
     use crate::innertube::InnerTube;
 
     async fn test_store(dir: &Path) -> (OfflineStore, tokio::task::JoinHandle<()>) {
-        let http = reqwest::Client::new();
+        let http = HttpClient::new();
         let (art, handle) = ArtCache::start(dir.join("art"), 10 * 1024 * 1024, 2, http.clone())
             .await
             .unwrap();
@@ -896,7 +880,7 @@ mod tests {
 
     #[tokio::test]
     async fn refcounted_unpin_and_gc_preserves_shared_tracks() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_util::TempDir::new();
         let (store, handle) = test_store(tmp.path()).await;
 
         let p1 = seed_cached_track(&store, "vid_shared1", true);
@@ -934,7 +918,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_playable_returns_file_url_and_prunes_missing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_util::TempDir::new();
         let (store, handle) = test_store(tmp.path()).await;
 
         let path = seed_cached_track(&store, "vid_local01", true);
@@ -951,7 +935,7 @@ mod tests {
 
     #[tokio::test]
     async fn clear_all_wipes_files_and_index() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_util::TempDir::new();
         let (store, handle) = test_store(tmp.path()).await;
 
         let path = seed_cached_track(&store, "vid_clear01", true);

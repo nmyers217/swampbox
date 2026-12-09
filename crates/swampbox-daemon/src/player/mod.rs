@@ -21,6 +21,7 @@ use self::dsp::{DspParams, loudness_norm_gain, mix_crossfade_frames};
 use self::http_source::{CancelToken, TrackErr};
 use self::pipewire::PipeWireOut;
 pub use self::visualizer::{VisualizerAnalyzer, VisualizerFrame, VisualizerTap};
+use crate::http::HttpClient;
 use crate::trim_heap;
 
 /// Release the PipeWire playback stream after this much continuous pause/idle time so the
@@ -86,7 +87,7 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    pub fn spawn(client: reqwest::Client) -> Result<(Self, mpsc::UnboundedReceiver<PlayerEvent>)> {
+    pub fn spawn(client: HttpClient) -> Result<(Self, mpsc::UnboundedReceiver<PlayerEvent>)> {
         let rt_handle = TokioHandle::current();
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<PlayerCmd>();
         let (evt_tx, evt_rx) = mpsc::unbounded_channel::<PlayerEvent>();
@@ -294,7 +295,7 @@ fn push_pending_pcm(track: &mut ActiveTrack, pw: &PipeWireOut) -> usize {
 }
 
 struct PlayerState {
-    client: reqwest::Client,
+    client: HttpClient,
     cmd_rx: std_mpsc::Receiver<PlayerCmd>,
     evt_tx: mpsc::UnboundedSender<PlayerEvent>,
     rt_handle: TokioHandle,
@@ -326,7 +327,7 @@ struct PlayerState {
 impl PlayerState {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        client: reqwest::Client,
+        client: HttpClient,
         cmd_rx: std_mpsc::Receiver<PlayerCmd>,
         evt_tx: mpsc::UnboundedSender<PlayerEvent>,
         rt_handle: TokioHandle,

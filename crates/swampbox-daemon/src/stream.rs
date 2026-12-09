@@ -3,15 +3,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use log::{debug, warn};
-use reqwest::header;
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::{Track, TrackRef};
 use tokio::sync::Mutex;
-use url::Url;
 
 use crate::auth::CHROME_UA;
 use crate::ejs::EjsSolver;
+use crate::http::{parse_form_urlencoded, query_param, set_or_append_query_param};
 use crate::innertube::InnerTube;
 
 const CACHE_TTL: Duration = Duration::from_mins(30);
@@ -200,14 +199,8 @@ impl StreamResolver {
             .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, e.message))?;
         let best = extract_best_format(&val, "web player", false)?;
 
-        let (raw_url, sig_val, sp_name) = extract_cipher_or_url(best)?;
-        let mut final_url = Url::parse(&raw_url).map_err(|e| {
-            SwampboxError::new(ErrorCode::AudioFailed, format!("invalid stream url: {e}"))
-        })?;
-        let n_val = final_url
-            .query_pairs()
-            .find(|(k, _)| k == "n")
-            .map(|(_, v)| v.into_owned());
+        let (mut final_url, sig_val, sp_name) = extract_cipher_or_url(best)?;
+        let n_val = query_param(&final_url, "n");
 
         let (solved_n, solved_sig) = self
             .ejs
@@ -215,23 +208,13 @@ impl StreamResolver {
             .await?;
 
         if let Some(new_n) = solved_n {
-            let pairs: Vec<(String, String)> = final_url
-                .query_pairs()
-                .map(|(k, v)| {
-                    if k == "n" {
-                        (k.into_owned(), new_n.clone())
-                    } else {
-                        (k.into_owned(), v.into_owned())
-                    }
-                })
-                .collect();
-            final_url.query_pairs_mut().clear().extend_pairs(pairs);
+            final_url = set_or_append_query_param(&final_url, "n", &new_n, true);
         }
         if let Some(new_sig) = solved_sig {
-            final_url.query_pairs_mut().append_pair(&sp_name, &new_sig);
+            final_url = set_or_append_query_param(&final_url, &sp_name, &new_sig, false);
         }
 
-        let stream = build_resolved_stream(&val, best, final_url.to_string(), CHROME_UA);
+        let stream = build_resolved_stream(&val, best, final_url, CHROME_UA);
         debug!(
             "resolved {video_id} via WEB_REMIX+EJS: itag={} mime={} loudness_db={:?}",
             stream.itag, stream.mime, stream.loudness_db
@@ -266,21 +249,21 @@ impl StreamResolver {
             .http
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .timeout(Duration::from_secs(12))
-            .header(header::USER_AGENT, p.ua)
-            .header(header::CONTENT_TYPE, "application/json")
+            .header("User-Agent", p.ua)
+            .header("Content-Type", "application/json")
             .json(&body)
+            .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("player http: {e}")))?
             .send()
             .await
             .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("player http: {e}")))?;
-        if !resp.status().is_success() {
+        if !resp.is_success() {
             return Err(SwampboxError::new(
                 ErrorCode::AudioFailed,
-                format!("player HTTP {}", resp.status().as_u16()),
+                format!("player HTTP {}", resp.status),
             ));
         }
         let val: Value = resp
             .json()
-            .await
             .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("player json: {e}")))?;
         let best = extract_best_format(&val, "player", true)?;
         let url = best["url"].as_str().unwrap_or("").to_string();
@@ -323,11 +306,11 @@ fn extract_cipher_or_url(fmt: &Value) -> Result<(String, Option<String>, String)
     }
     if let Some(cipher) = fmt["signatureCipher"].as_str() {
         let (mut raw_url, mut sig, mut sp) = (String::new(), None, "sig".to_string());
-        for (k, v) in url::form_urlencoded::parse(cipher.as_bytes()) {
-            match k.as_ref() {
-                "url" => raw_url = v.into_owned(),
-                "s" => sig = Some(v.into_owned()),
-                "sp" => sp = v.into_owned(),
+        for (k, v) in parse_form_urlencoded(cipher) {
+            match k.as_str() {
+                "url" => raw_url = v,
+                "s" => sig = Some(v),
+                "sp" => sp = v,
                 _ => {}
             }
         }

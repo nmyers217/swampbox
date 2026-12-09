@@ -33,13 +33,11 @@ doc_markdown = "allow"
 libc = "0.2"
 log = "0.4"
 percent-encoding = "2.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 rquickjs = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 symphonia = { version = "0.5", default-features = false, features = ["mkv", "isomp4", "aac"] }
 tokio = { version = "1.44", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
-url = "2.5"
 
 [profile.release]
 opt-level = "z"

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::http::{HttpClient, HttpRequest, HttpResponse};
 use log::{debug, info, warn};
-use reqwest::header::{self, HeaderMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
@@ -134,11 +134,10 @@ impl AuthStore {
     }
 
     /// Merge `Set-Cookie` headers from a response into the jar and persist if changed.
-    pub async fn merge_set_cookies(&self, default_domain: &str, headers: &HeaderMap) -> usize {
-        let updates: Vec<SavedCookie> = headers
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| parse_set_cookie(v.to_str().ok()?, default_domain))
+    pub async fn merge_set_cookies(&self, default_domain: &str, resp: &HttpResponse) -> usize {
+        let updates: Vec<SavedCookie> = resp
+            .headers_all("set-cookie")
+            .filter_map(|v| parse_set_cookie(v, default_domain))
             .collect();
         let count = updates.len();
         if count == 0 {
@@ -169,18 +168,18 @@ impl AuthStore {
     /// Attach standard YouTube Music browser headers, cookies, SAPISIDHASH, AuthUser, and optional PageId.
     pub async fn apply_ytm_headers(
         &self,
-        mut req: reqwest::RequestBuilder,
+        mut req: HttpRequest,
         include_page_id: bool,
-    ) -> reqwest::RequestBuilder {
+    ) -> HttpRequest {
         req = req
-            .header(header::USER_AGENT, CHROME_UA)
-            .header(header::ORIGIN, YTM_ORIGIN)
-            .header(header::REFERER, format!("{YTM_ORIGIN}/"));
+            .header("User-Agent", CHROME_UA)
+            .header("Origin", YTM_ORIGIN)
+            .header("Referer", format!("{YTM_ORIGIN}/"));
 
         let guard = self.inner.read().await;
         let cookies = build_cookie_header(&guard.cookies, "music.youtube.com");
         if !cookies.is_empty() {
-            req = req.header(header::COOKIE, cookies);
+            req = req.header("Cookie", cookies);
         }
         if let Some(sapisid) = find_sapisid(&guard.cookies) {
             let auth_user = if guard.auth_user.is_empty() {
@@ -190,7 +189,7 @@ impl AuthStore {
             };
             req = req
                 .header(
-                    header::AUTHORIZATION,
+                    "Authorization",
                     compute_sapisidhash(sapisid, YTM_ORIGIN, now_ms() / 1000),
                 )
                 .header("X-Goog-AuthUser", auth_user);
@@ -203,7 +202,7 @@ impl AuthStore {
 
     /// Refresh Google's short-lived rotating auth cookies (`__Secure-1PSIDTS` / `3PSIDTS`)
     /// without running a browser.
-    pub async fn rotate_cookies(&self, http: &reqwest::Client) -> Result<usize> {
+    pub async fn rotate_cookies(&self, http: &HttpClient) -> Result<usize> {
         if !self.is_signed_in().await {
             return Ok(0);
         }
@@ -214,18 +213,18 @@ impl AuthStore {
 
         let resp = http
             .post("https://accounts.google.com/RotateCookies")
-            .header(header::USER_AGENT, CHROME_UA)
-            .header(header::COOKIE, google_cookies)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ORIGIN, "https://accounts.google.com")
-            .header(header::REFERER, "https://accounts.google.com/")
+            .header("User-Agent", CHROME_UA)
+            .header("Cookie", google_cookies)
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://accounts.google.com")
+            .header("Referer", "https://accounts.google.com/")
             .body("[000,\"-0\"]")
             .send()
             .await
             .map_err(|e| SwampboxError::new(ErrorCode::Internal, format!("RotateCookies: {e}")))?;
 
-        let status = resp.status();
-        let updated = self.merge_set_cookies(".google.com", resp.headers()).await;
+        let status = resp.status;
+        let updated = self.merge_set_cookies(".google.com", &resp).await;
         debug!("RotateCookies -> HTTP {status}, updated {updated} cookies");
         Ok(updated)
     }

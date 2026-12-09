@@ -11,7 +11,8 @@ use swampbox_core::{ART_ALLOWED_HOSTS, sha1_hex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, watch};
-use url::Url;
+
+use crate::http::{HttpClient, extract_https_host};
 
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
@@ -28,7 +29,7 @@ pub struct ArtCache {
 struct ArtCacheInner {
     dir: PathBuf,
     max_bytes: u64,
-    client: reqwest::Client,
+    client: HttpClient,
     semaphore: Semaphore,
     in_flight: Mutex<HashMap<String, watch::Receiver<bool>>>,
     base_url: String,
@@ -40,7 +41,7 @@ impl ArtCache {
         dir: PathBuf,
         max_bytes: u64,
         max_concurrency: usize,
-        client: reqwest::Client,
+        client: HttpClient,
     ) -> Result<(Self, tokio::task::JoinHandle<()>)> {
         tokio::fs::create_dir_all(&dir).await?;
 
@@ -131,8 +132,8 @@ impl ArtCache {
     /// on disk, returning its local file path.
     pub async fn fetch_to_disk(&self, raw_url: &str) -> Result<PathBuf> {
         let candidate = Self::unwrap_proxy_url(raw_url);
-        let parsed = validate_art_url(&candidate)?;
-        let normalized = parsed.as_str();
+        validate_art_url(&candidate)?;
+        let normalized: &str = &candidate;
         let key = sha1_hex(normalized.as_bytes());
         let path = self.inner.dir.join(&key);
 
@@ -203,34 +204,21 @@ impl ArtCache {
             .client
             .get(url)
             .timeout(FETCH_TIMEOUT)
-            .header(
-                reqwest::header::USER_AGENT,
-                format!("Swampbox/{}", swampbox_core::VERSION),
-            )
+            .max_bytes(MAX_ART_BYTES)
+            .header("User-Agent", format!("Swampbox/{}", swampbox_core::VERSION))
             .send()
             .await
             .map_err(|e| err(format!("fetch failed: {e}")))?;
 
-        if !resp.status().is_success() {
-            return Err(err(format!("upstream HTTP {}", resp.status())));
+        if !resp.is_success() {
+            return Err(err(format!("upstream HTTP {}", resp.status)));
         }
-        if resp
-            .content_length()
-            .is_some_and(|len| len as usize > MAX_ART_BYTES)
-        {
-            return Err(err("artwork exceeds size limit".into()));
-        }
-
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| err(format!("read body: {e}")))?;
-        if bytes.is_empty() || bytes.len() > MAX_ART_BYTES {
+        if resp.body.is_empty() || resp.body.len() > MAX_ART_BYTES {
             return Err(err("artwork body invalid size".into()));
         }
 
         let tmp = path.with_extension("tmp");
-        tokio::fs::write(&tmp, &bytes).await?;
+        tokio::fs::write(&tmp, &resp.body).await?;
         tokio::fs::rename(&tmp, path).await?;
         Ok(())
     }
@@ -274,25 +262,19 @@ impl ArtCache {
     }
 }
 
-pub fn validate_art_url(raw: &str) -> Result<Url> {
-    let parsed =
-        Url::parse(raw).map_err(|_| SwampboxError::new(ErrorCode::ArtForbidden, "invalid url"))?;
-    if parsed.scheme() != "https" {
-        return Err(SwampboxError::new(
-            ErrorCode::ArtForbidden,
-            "artwork must use https",
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| SwampboxError::new(ErrorCode::ArtForbidden, "missing host"))?;
-    if !ART_ALLOWED_HOSTS.contains(&host) {
+pub fn validate_art_url(raw: &str) -> Result<()> {
+    let host = extract_https_host(raw)
+        .ok_or_else(|| SwampboxError::new(ErrorCode::ArtForbidden, "invalid or non-https url"))?;
+    if !ART_ALLOWED_HOSTS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
         return Err(SwampboxError::new(
             ErrorCode::ArtForbidden,
             format!("host not allowed: {host}"),
         ));
     }
-    Ok(parsed)
+    Ok(())
 }
 
 fn sniff_content_type(bytes: &[u8]) -> &'static str {
@@ -375,8 +357,8 @@ async fn write_http_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TempDir;
     use serde_json::json;
-    use tempfile::tempdir;
 
     #[test]
     fn rejects_non_https_and_untrusted_hosts() {
@@ -388,15 +370,12 @@ mod tests {
 
     #[tokio::test]
     async fn rewrites_allowed_thumbs_and_serves_cached_art() {
-        let tmp = tempdir().unwrap();
-        let (cache, handle) = ArtCache::start(
-            tmp.path().to_path_buf(),
-            1024 * 1024,
-            2,
-            reqwest::Client::new(),
-        )
-        .await
-        .unwrap();
+        let tmp = TempDir::new();
+        let client = HttpClient::new();
+        let (cache, handle) =
+            ArtCache::start(tmp.path().to_path_buf(), 1024 * 1024, 2, client.clone())
+                .await
+                .unwrap();
 
         let remote = "https://lh3.googleusercontent.com/test-cover=w240-h240";
         let key = sha1_hex(remote.as_bytes());
@@ -419,10 +398,10 @@ mod tests {
             "https://evil.example.com/x.png"
         );
 
-        let resp = reqwest::get(proxied).await.unwrap();
-        assert_eq!(resp.status(), 200);
-        assert_eq!(resp.headers()["content-type"], "image/png");
-        assert_eq!(resp.bytes().await.unwrap().as_ref(), &fake_png);
+        let resp = client.get(proxied).send().await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("content-type"), Some("image/png"));
+        assert_eq!(resp.body.as_slice(), &fake_png);
 
         let disk_path = cache.fetch_to_disk(proxied).await.unwrap();
         assert_eq!(disk_path, tmp.path().join(&key));
