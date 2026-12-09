@@ -2,6 +2,8 @@
 
 Fixing everything wrong with YouTube Music on the desktop of the future — native, lightweight, and built right into your [Omarchy](https://omarchy.org) bar.
 
+> **Swampbox v4.0:** *Now with 50% less memory — and 100% of the music.*
+
 <p align="center">
   <img src="docs/desktop-preview.jpg" alt="Swampbox on the Omarchy desktop" width="100%" />
 </p>

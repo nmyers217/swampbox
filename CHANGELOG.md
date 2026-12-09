@@ -13,6 +13,8 @@ Swampbox is built around four simple principles:
 
 ## v4.0.0 — Radical Slimming
 
+> *Now with 50% less memory — and 100% of the music.*
+
 Same exact Swampbox UX — zero features removed, embedded QuickJS (`rquickjs`) retained for bulletproof YouTube Music stream solving — rebuilt under the hood to cut live memory roughly in half, drop 67 crates, and trim over 10% of the codebase.
 
 ### Performance & Footprint (v3.4.0 → v4.0.0)
