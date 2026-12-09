@@ -28,7 +28,7 @@ Most third-party Youtube Music desktop music players wrap a full web browser in 
 
 ### What you need
 - 🖥️ **Omarchy 4.5+** (PipeWire and Opus are already included)
-- 🦀 **Rust (`cargo`)** to build Swampbox automatically on first launch (`mise use -g rust@stable`, `rustup`, or `pacman -S rust`)
+- 🦀 **Rust (`cargo`)** *(optional on `x86_64`)* — `bin/swampbox` downloads the matching prebuilt binary from GitHub Releases automatically, falling back to `cargo build` only if no matching release is available (`mise use -g rust@stable`, `rustup`, or `pacman -S rust`)
 - 🟢 **Node.js (`node`)** for resolving YouTube Music audio streams (`mise use -g node@lts` or `pacman -S nodejs`)
 - 🌐 **A Chromium-based browser** (`chromium`, `brave`, `chrome`, or `vivaldi`) — only opened once when you sign in to Google, then closed immediately
 
@@ -39,7 +39,7 @@ omarchy plugin install https://github.com/nmyers217/swampbox --enable
 omarchy restart shell
 ```
 
-The first time Swampbox starts, it builds itself automatically (takes ~20–30 seconds) and saves the binary outside the plugin folder so future updates stay clean.
+The first time Swampbox starts, it automatically downloads the matching prebuilt `x86_64` binary from GitHub Releases (verifying both source hash and `SHA256SUMS`, or falling back to a local `cargo build` if unavailable) and saves it outside the plugin folder so future updates stay clean. Set `SWAMPBOX_FORCE_BUILD=1` to always build locally from source.
 
 Once it's in your bar, click the Swampbox icon (or press `Super + Alt + M`) and click **Sign in**. If you keep your music on a YouTube Brand Account or sub-channel, open **Settings → Account** and pick your channel from the list.
 
@@ -150,10 +150,11 @@ swampbox uninstall           # stop daemon & remove all local data/caches
 - `crates/swampbox-daemon` — native audio player (`player/`, `pw_shim.c`), playback engine (`engine/`), InnerTube client, parsers (`parse.rs` + golden fixtures), bundled `yt-dlp/ejs`, auth, MPRIS2, art proxy, Unix socket server
 - `crates/swampbox-cli` — single `swampbox` daemon + CLI binary
 - `manifest.json`, `Service.qml`, `BarWidget.qml`, `ui/`, `player/`, `panel/`, `views/`, `theme/`, `lib/`, `i18n/` — Omarchy 4.5+ QML plugin with live `Commons.Translations` localization
-- `bin/swampbox` — auto-building launcher wrapper
+- `bin/swampbox` — launcher wrapper (downloads verified prebuilt `x86_64` releases with `cargo build` fallback)
 - `.github/workflows/ci.yml` — CI running `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and `node --test`
+- `.github/workflows/release.yml` — tagged `v*` release workflow publishing `swampbox-linux-x86_64.tar.gz`, `SHA256SUMS`, and `source.sha256`
 
-Run the full check suite (formatting, Clippy `-D warnings`, Rust tests, JS model tests, `qmllint`, `omarchy plugin validate`, and `omarchy agent look plugin`):
+Run the full check suite (formatting, Clippy `-D warnings`, Rust tests, JS model/i18n/launcher tests, `qmllint`, `omarchy plugin validate`, and `omarchy agent look plugin`):
 
 ```bash
 ./scripts/check.sh

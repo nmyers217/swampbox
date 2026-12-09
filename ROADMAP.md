@@ -4,7 +4,6 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 
 ## Distribution & Dependencies
 
-- [ ] **Prebuilt binaries via GitHub Releases** — Add a GitHub Actions workflow to publish `x86_64` binaries on tagged releases, with `bin/swampbox` downloading the matching binary and falling back to `cargo build` if unavailable.
 - [ ] **Drop the Node.js dependency** — Explore embedding QuickJS (`rquickjs`) to run `yt-dlp/ejs` directly inside the Rust binary, making Swampbox a single self-contained binary with faster cold starts.
 - [ ] **Runtime-updatable `yt-dlp/ejs` cache** — Optionally fetch and cache updated `yt-dlp/ejs` solver bundles on solve failure so Swampbox self-heals when YouTube changes `base.js`.
 
@@ -18,6 +17,7 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 
 ## Recently Shipped
 
+- [x] **Prebuilt binaries via GitHub Releases** — Added `.github/workflows/release.yml` to publish `swampbox-linux-x86_64.tar.gz`, `SHA256SUMS`, and `source.sha256` on `v*` tags, with `bin/swampbox` verifying source-hash parity, SHA-256 checksum, and `--version` compatibility before installing (and falling back cleanly to `cargo build`), plus automated launcher tests in `lib/tests/launcher.test.mjs`.
 - [x] **GitHub Actions CI** — Added `.github/workflows/ci.yml` running `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `node --test lib/tests/*.test.mjs` on push and PR.
 - [x] **Golden fixture tests (`parse.rs`) & queue unit tests (`engine/queue.rs`)** — Added InnerTube fixture tests (`search`, `album`, `playlist`, `artist`, `watch`, `lyrics`) and unit tests for queue `add`, `move`, `remove`, `shuffle`, and `next_track_target`.
 - [x] **Typed `Track` struct in `swampbox-core` & `engine`** — Replaced `Vec<serde_json::Value>` in `QueueState` and `PersistedPlayback` with typed `Track` / `TrackRef` structs while preserving exact JSON wire and disk compatibility.

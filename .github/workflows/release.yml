@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-linux-x86_64:
+    name: Build & Publish Linux x86_64 Binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package versions
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
+          MANIFEST_VER="$(awk -F'"' '/"version":/ {print $4; exit}' manifest.json)"
+          if [ "$TAG_VER" != "$CARGO_VER" ] || [ "$TAG_VER" != "$MANIFEST_VER" ]; then
+            echo "Version mismatch: tag=$TAG Cargo.toml=$CARGO_VER manifest.json=$MANIFEST_VER" >&2
+            exit 1
+          fi
+          echo "Verified release version: $TAG_VER"
+
+      - name: Install native audio dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libpipewire-0.3-dev libopus-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin swampbox
+
+      - name: Smoke-test binary and package release assets
+        run: |
+          ./target/release/swampbox --version
+          mkdir -p dist
+          ASSET="swampbox-linux-x86_64.tar.gz"
+          tar -C target/release -czf "dist/$ASSET" swampbox
+          (cd dist && sha256sum "$ASSET" > SHA256SUMS)
+          LC_ALL=C find crates Cargo.toml Cargo.lock -type f -print0 \
+            | LC_ALL=C sort -z \
+            | xargs -0 sha256sum \
+            | sha256sum \
+            | awk '{print $1}' > dist/source.sha256
+          ls -lh dist/
+          cat dist/SHA256SUMS
+          echo "source.sha256: $(cat dist/source.sha256)"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/swampbox-linux-x86_64.tar.gz \
+              dist/SHA256SUMS \
+              dist/source.sha256 \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/swampbox-linux-x86_64.tar.gz \
+              dist/SHA256SUMS \
+              dist/source.sha256 \
+              --title "$TAG" \
+              --generate-notes
+          fi
