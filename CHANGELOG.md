@@ -10,18 +10,19 @@ Measured live on Arch / Omarchy via `scripts/bench.sh` (signed in, track loaded,
 
 | Metric | v3.4.0 | **v4.0.0** | Delta |
 | :--- | :--- | :--- | :--- |
-| **Live Daemon RSS** | `19.22 MB` | **`10.58 MB`** | **-45.0%** |
-| **Live Daemon PSS** | `13.44 MB` | **`6.28 MB`** | **-53.3%** |
-| **PrivateDirty Heap** | `7.30 MB` | **`2.75 MB`** | **-62.3%** |
-| **Daemon Threads** | `7` | **`5`** | **-2 threads** |
+| **Live Daemon RSS** | `19.22 MB` | **`10.32 MB`** *(15.16 MB streaming)* | **-46.3%** |
+| **Live Daemon PSS** | `13.44 MB` | **`6.10 MB`** *(8.96 MB streaming)* | **-54.6%** |
+| **PrivateDirty Heap** | `7.30 MB` | **`2.52 MB`** *(4.75 MB streaming)* | **-65.5%** |
+| **Daemon Threads** | `7` | **`4`** *(5 streaming)* | **-3 threads** |
 | **Open File Descriptors** | `36` | **`17`** | **-52.8%** |
-| **Release Binary (stripped, fat LTO)** | `6.53 MB` | **`4.86 MB`** | **-25.6% (-1.67 MB)** |
+| **Release Binary (stripped, fat LTO)** | `6.53 MB` | **`4.85 MB`** | **-25.7% (-1.68 MB)** |
 | **Cargo Packages (`Cargo.lock`)** | `237` | **`181`** | **-56 crates (-23.6%)** |
-| **QML / JS LOC** | `10,194` | **`9,670`** | **-524 LOC** |
+| **QML / JS LOC** | `10,194` | **`9,538`** | **-656 LOC** |
+| **Total First-Party LOC** | `23,509` | **`23,142`** *(13,075 Rust + 529 C + 9,538 QML/JS)* | **-367 LOC** |
 
 ### What Changed Under the Hood
-- **Single shared HTTP/TLS client + `current_thread` Tokio:** Deduplicated 3 separate `reqwest::Client` instances (and their duplicate TLS root stores/connection pools) into 1 shared client using `rustls-tls-native-roots` over HTTP/1.1 keep-alive, and switched the daemon async runtime from `rt-multi-thread` to `current_thread` (audio decoding and PipeWire RT remain on their dedicated OS threads).
-- **Zero-thread `sd-bus` (`libsystemd.so.0`) MPRIS2 shim:** Replaced `zbus` (-28 crates, -0.74 MB binary) with a tiny C vtable shim (`crates/swampbox-daemon/src/mpris_shim.c`) driven directly via Tokio `AsyncFd` on the daemon's single async thread.
+- **Single shared HTTP/TLS client + `current_thread` Tokio (2-thread blocking cap):** Deduplicated 3 separate `reqwest::Client` instances (and their duplicate TLS root stores/connection pools) into 1 shared client using `rustls-tls-native-roots` over HTTP/1.1 keep-alive, switched the daemon async runtime from `rt-multi-thread` to `current_thread`, and capped the blocking pool to 2 short-lived threads (audio decoding and PipeWire RT remain on their dedicated OS threads).
+- **Zero-thread `sd-bus` (`libsystemd.so.0`) MPRIS2 shim:** Replaced `zbus` (-28 crates, -0.74 MB binary) with a compact C vtable shim (`crates/swampbox-daemon/src/mpris_shim.c`) driven directly via Tokio `AsyncFd` on the daemon's single async thread.
 - **Dropped `clap`, `tracing-subscriber`, `thiserror`, and `hex`:** Replaced heavy CLI/regex-filter/proc-macro crates (-28 more crates, -0.61 MB binary) with a zero-dependency CLI parser, lightweight `RUST_LOG`-aware stderr logger, and standard `Display`/`Error` impls.
-- **Parser & QML slimming:** Short-circuited InnerTube JSON `first()` traversal (avoiding full-tree `Vec` allocations), compacted `crates/swampbox-core/src/protocol.rs`, compacted `ui/CommandPalette.qml`, and eliminated redundant row-action signal relays across `views/`.
+- **Structural Rust & QML/JS slimming:** Removed dead legacy ops/types and unused `Model.js` helpers; zero-clone RPC argument parsing in `protocol.rs`; zero-allocation `best_thumb` & `parse_seconds` and short-circuited `first()` traversal in `parse.rs`; deduplicated `player/mod.rs` DSP/prefetch/prefill/error loops, `engine/mod.rs` session/playback helpers, and `offline.rs` snapshot/batch helpers; compacted `ui/CommandPalette.qml`, `Service.qml`, `player/Drawers.qml`, `player/AudioVisualizer.qml`, and `views/SettingsView.qml`; and eliminated redundant row-action signal relays across `views/`.
 - **Benchmarking:** Added `scripts/bench.sh` for repeatable live RAM, binary size, crate count, and LOC tracking.

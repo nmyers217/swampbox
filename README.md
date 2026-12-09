@@ -21,7 +21,7 @@ Fixing everything wrong with YouTube Music on the desktop of the future — nati
 
 ## ✨ What it does
 
-Most third-party Youtube Music desktop music players wrap a full web browser in the background, quietly eating half a gigabyte of memory all day. Swampbox runs natively instead — using about **10 MB of memory (`6.3 MB PSS`)** — so you can leave your music running without noticing it's there.
+Most third-party Youtube Music desktop music players wrap a full web browser in the background, quietly eating half a gigabyte of memory all day. Swampbox runs natively instead — using about **10 MB of memory (`6.1 MB PSS`)** idle and **~15 MB (`9.0 MB PSS`)** while actively streaming — so you can leave your music running without noticing it's there.
 
 - 🎛️ **Right in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
 - 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, cycle between a spinning CD wheel, Cover Flow, and a dedicated **live audio visualizer** showcase, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
@@ -115,13 +115,14 @@ Measured live on Arch / Omarchy (`scripts/bench.sh`, signed in with a track load
 
 | Metric | Browser / Electron wrapper | Swampbox v3.4.0 | **Swampbox v4.0** | v3.4 → v4.0 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Live Daemon RSS** | ~500–730 MB | 19.22 MB | **10.58 MB** | **-45.0%** |
-| **Live Daemon PSS** | ~450–650 MB | 13.44 MB | **6.28 MB** | **-53.3%** |
-| **PrivateDirty Heap** | ~400+ MB | 7.30 MB | **2.75 MB** | **-62.3%** |
-| **Threads / Open FDs** | 30+ / 200+ | 7 / 36 | **5 / 17** | **-2 threads · -53% FDs** |
-| **Release Binary** | ~150+ MB | 6.53 MB | **4.86 MB** *(with embedded QuickJS)* | **-25.6% (-1.67 MB)** |
+| **Live Daemon RSS (idle / streaming)** | ~500–730 MB | 19.22 MB | **10.32 MB** *(15.16 MB playing)* | **-46.3%** |
+| **Live Daemon PSS (idle / streaming)** | ~450–650 MB | 13.44 MB | **6.10 MB** *(8.96 MB playing)* | **-54.6%** |
+| **PrivateDirty Heap** | ~400+ MB | 7.30 MB | **2.52 MB** *(4.75 MB playing)* | **-65.5%** |
+| **Threads / Open FDs** | 30+ / 200+ | 7 / 36 | **4 / 17** *(5 threads playing)* | **-3 threads · -53% FDs** |
+| **Release Binary** | ~150+ MB | 6.53 MB | **4.85 MB** *(with embedded QuickJS)* | **-25.7% (-1.68 MB)** |
 | **Cargo Packages** | — | 237 crates | **181 crates** | **-56 crates (-23.6%)** |
-| **Shared libs (`ldd`)** | 200+ | 7 | **8** (`libpipewire-0.3`, `libopus`, `libsystemd`, `libc`, `libm`, `libgcc_s`, `ld-linux`, `vdso`) | +`libsystemd.so.0` (drops `zbus`) |
+| **First-Party LOC** | — | 23,509 | **23,142** *(13,075 Rust · 529 C · 9,538 QML/JS)* | **-367 LOC** *(-656 QML/JS)* |
+| **Shared libs (`ldd`)** | 200+ | 7 | **7** (`libpipewire-0.3`, `libopus`, `libsystemd`, `libc`, `libm`, `libgcc_s`, `ld-linux`) | +`libsystemd.so.0` (drops `zbus`) |
 | **Track start** | ~1–2 s | ~200–300 ms | **~200–300 ms** *(instant offline)* | — |
 
 ### 🏗️ Architecture
