@@ -9,8 +9,8 @@ use swampbox_core::protocol::{
     JsonObj, opt_bool, opt_id, opt_str, validate_browse_id, validate_list_id, validate_video_id,
 };
 
-use super::EngineController;
 use super::queue::shuffle_slice;
+use super::{EngineController, cache_track_likes_in};
 use crate::offline::PinnedCollection;
 use crate::parse;
 
@@ -135,28 +135,16 @@ impl EngineController {
         if section == LibrarySection::Songs
             && let Some(tracks) = out.get("tracks").and_then(Value::as_array)
         {
-            let mut pb = self.playback.write().await;
+            let mut st = self.state.write().await;
             for t in tracks {
                 if let Some(vid) = t.get("videoId").and_then(Value::as_str)
                     && !vid.is_empty()
                 {
-                    pb.like_cache.insert(vid.to_string(), "LIKE".to_string());
+                    st.pb.like_cache.insert(vid.to_string(), "LIKE".to_string());
                 }
             }
         }
         Ok(out)
-    }
-
-    pub(super) async fn cache_track_likes(&self, tracks: &[Track]) {
-        let mut pb = self.playback.write().await;
-        for t in tracks {
-            if !t.video_id.is_empty()
-                && let Some(ls) = t.like_status.as_deref()
-                && !ls.is_empty()
-            {
-                pb.like_cache.insert(t.video_id.clone(), ls.to_string());
-            }
-        }
     }
 
     pub(super) fn spawn_like_status_refresh(&self, video_id: String) {
@@ -165,17 +153,11 @@ impl EngineController {
         }
         let this = self.clone();
         tokio::spawn(async move {
-            if !this.account_snap.read().await.signed_in {
-                return;
-            }
-            if this
-                .playback
-                .read()
-                .await
-                .like_cache
-                .contains_key(&video_id)
             {
-                return;
+                let st = this.state.read().await;
+                if !st.account.signed_in || st.pb.like_cache.contains_key(&video_id) {
+                    return;
+                }
             }
             let Ok(data) = this
                 .innertube
@@ -189,7 +171,6 @@ impl EngineController {
                 return;
             };
             let watch = parse::parse_watch_info(&data);
-            this.cache_track_likes(&watch.queue).await;
             let status = watch
                 .queue
                 .iter()
@@ -197,15 +178,18 @@ impl EngineController {
                 .and_then(|t| t.like_status.clone())
                 .filter(|ls| !ls.is_empty())
                 .or_else(|| (!watch.like_status.is_empty()).then_some(watch.like_status));
-            if let Some(ls) = status {
-                this.playback
-                    .write()
-                    .await
-                    .like_cache
-                    .insert(video_id.clone(), ls);
-                if this.current_video_id().await.as_deref() == Some(video_id.as_str()) {
-                    this.broadcast_player().await;
+            let is_current = {
+                let mut st = this.state.write().await;
+                cache_track_likes_in(&mut st.pb.like_cache, &watch.queue);
+                if let Some(ls) = status {
+                    st.pb.like_cache.insert(video_id.clone(), ls);
+                    st.queue.current_video_id().as_deref() == Some(video_id.as_str())
+                } else {
+                    false
                 }
+            };
+            if is_current {
+                this.broadcast_player().await;
             }
         });
     }
@@ -220,9 +204,10 @@ impl EngineController {
         self.innertube
             .call(ep, json!({ "target": { "videoId": vid } }), 10)
             .await?;
-        self.playback
+        self.state
             .write()
             .await
+            .pb
             .like_cache
             .insert(vid.to_string(), status_str.to_string());
         self.broadcast_player().await;
@@ -438,9 +423,10 @@ impl EngineController {
                 t
             } else {
                 let from_q = self
-                    .queue
+                    .state
                     .read()
                     .await
+                    .queue
                     .items
                     .iter()
                     .find(|t| t.video_id == vid)
@@ -504,14 +490,14 @@ impl EngineController {
         };
 
         {
-            let mut q = self.queue.write().await;
-            q.items = tracks;
-            q.index = start_idx as i64;
-            q.continuation.clear();
-            q.playlist_id = collection_id.unwrap_or_else(|| "offline".to_string());
-            q.version += 1;
+            let mut st = self.state.write().await;
+            st.queue.items = tracks;
+            st.queue.index = start_idx as i64;
+            st.queue.continuation.clear();
+            st.queue.playlist_id = collection_id.unwrap_or_else(|| "offline".to_string());
+            st.queue.version += 1;
+            st.pb.shuffled = shuffle;
         }
-        self.playback.write().await.shuffled = shuffle;
         self.play_index(start_idx).await?;
         Ok(self.build_player_json().await)
     }

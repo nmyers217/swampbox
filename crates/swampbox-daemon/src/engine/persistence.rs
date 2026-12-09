@@ -27,114 +27,92 @@ impl EngineController {
         self.paths.data_dir.join("playback_state.json")
     }
 
-    async fn current_account_key(&self) -> String {
-        let acct = self.account_snap.read().await;
-        format!("{}:{}", acct.signed_in, acct.delegated_session_id)
-    }
-
     pub(super) fn clear_playback_state(&self) {
         let _ = std::fs::remove_file(self.playback_state_path());
     }
 
     pub(super) async fn save_playback_state(&self) {
-        let account_key = self.current_account_key().await;
-        let (queue_items, queue_index) = {
-            let q = self.queue.read().await;
-            (q.items.clone(), q.index)
-        };
-        let (position, duration, volume, muted, repeat, shuffled, eq) = {
-            let mut pb = self.playback.write().await;
-            pb.last_saved_ms = now_ms();
-            (
-                pb.position,
-                pb.duration,
-                pb.volume,
-                pb.muted,
-                pb.repeat,
-                pb.shuffled,
-                pb.eq.clone(),
-            )
-        };
-
-        let snap = PersistedPlayback {
-            account_key,
-            queue_items,
-            queue_index,
-            position,
-            duration,
-            volume,
-            muted,
-            repeat,
-            shuffled,
-            eq,
+        let snap = {
+            let mut st = self.state.write().await;
+            st.pb.last_saved_ms = now_ms();
+            PersistedPlayback {
+                account_key: format!(
+                    "{}:{}",
+                    st.account.signed_in, st.account.delegated_session_id
+                ),
+                queue_items: st.queue.items.clone(),
+                queue_index: st.queue.index,
+                position: st.pb.position,
+                duration: st.pb.duration,
+                volume: st.pb.volume,
+                muted: st.pb.muted,
+                repeat: st.pb.repeat,
+                shuffled: st.pb.shuffled,
+                eq: st.pb.eq.clone(),
+            }
         };
 
-        let path = self.playback_state_path();
-        let _ = write_json_0600(&path, &snap, false);
+        let _ = write_json_0600(&self.playback_state_path(), &snap, false);
     }
 
     pub(super) async fn restore_playback_state(&self) {
-        let path = self.playback_state_path();
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = std::fs::read(self.playback_state_path()) else {
             return;
         };
         let Ok(saved) = serde_json::from_slice::<PersistedPlayback>(&bytes) else {
             return;
         };
 
-        let cur_key = self.current_account_key().await;
-        if saved.account_key != cur_key {
-            return;
-        }
-
-        let _ = self.send_player(PlayerCmd::SetVolume(saved.volume)).await;
-        let _ = self.send_player(PlayerCmd::SetMuted(saved.muted)).await;
-        let _ = self.send_player(PlayerCmd::SetEq(saved.eq.clone())).await;
-
-        {
-            let mut pb = self.playback.write().await;
-            pb.volume = saved.volume;
-            pb.muted = saved.muted;
-            pb.repeat = saved.repeat;
-            pb.shuffled = saved.shuffled;
-            pb.eq = saved.eq;
-            pb.playing = false;
-            pb.buffering = false;
-            pb.track_loaded = false;
-            pb.ended = false;
-            pb.at_ms = now_ms();
-
-            if !saved.queue_items.is_empty()
-                && saved.queue_index >= 0
-                && (saved.queue_index as usize) < saved.queue_items.len()
-            {
-                pb.position = saved.position.max(0.0);
-                pb.duration = saved.duration.max(0.0);
-            }
-        }
-
-        if !saved.queue_items.is_empty()
-            && saved.queue_index >= 0
-            && (saved.queue_index as usize) < saved.queue_items.len()
-        {
-            let mut q = self.queue.write().await;
-            q.items = saved.queue_items;
-            q.index = saved.queue_index;
-            let restored_vid = q
-                .items
-                .get(saved.queue_index as usize)
-                .map(|t| t.video_id.clone())
-                .filter(|v| !v.is_empty());
-            q.version += 1;
-            info!(
-                "restored previous session ({} queued tracks, paused at {:.1}s)",
-                q.items.len(),
-                saved.position
+        let (vol, muted, eq, restored_vid) = {
+            let mut st = self.state.write().await;
+            let cur_key = format!(
+                "{}:{}",
+                st.account.signed_in, st.account.delegated_session_id
             );
-            drop(q);
-            if let Some(vid) = restored_vid {
-                self.spawn_like_status_refresh(vid);
+            if saved.account_key != cur_key {
+                return;
             }
+            st.pb.volume = saved.volume;
+            st.pb.muted = saved.muted;
+            st.pb.repeat = saved.repeat;
+            st.pb.shuffled = saved.shuffled;
+            st.pb.eq = saved.eq.clone();
+            st.pb.playing = false;
+            st.pb.buffering = false;
+            st.pb.track_loaded = false;
+            st.pb.ended = false;
+            st.pb.at_ms = now_ms();
+
+            let has_valid_q = !saved.queue_items.is_empty()
+                && saved.queue_index >= 0
+                && (saved.queue_index as usize) < saved.queue_items.len();
+            let restored_vid = if has_valid_q {
+                st.pb.position = saved.position.max(0.0);
+                st.pb.duration = saved.duration.max(0.0);
+                st.queue.items = saved.queue_items;
+                st.queue.index = saved.queue_index;
+                st.queue.version += 1;
+                info!(
+                    "restored previous session ({} queued tracks, paused at {:.1}s)",
+                    st.queue.items.len(),
+                    saved.position
+                );
+                st.queue
+                    .items
+                    .get(saved.queue_index as usize)
+                    .map(|t| t.video_id.clone())
+                    .filter(|v| !v.is_empty())
+            } else {
+                None
+            };
+            (saved.volume, saved.muted, saved.eq, restored_vid)
+        };
+
+        let _ = self.send_player(PlayerCmd::SetVolume(vol)).await;
+        let _ = self.send_player(PlayerCmd::SetMuted(muted)).await;
+        let _ = self.send_player(PlayerCmd::SetEq(eq)).await;
+        if let Some(vid) = restored_vid {
+            self.spawn_like_status_refresh(vid);
         }
     }
 }

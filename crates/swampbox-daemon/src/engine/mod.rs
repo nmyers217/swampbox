@@ -117,6 +117,16 @@ impl std::fmt::Debug for RuntimeHandles {
     }
 }
 
+#[derive(Debug)]
+struct EngineState {
+    engine: EngineSnapshot,
+    account: AccountSnapshot,
+    channels: Vec<AccountChannel>,
+    start_cfg: StartConfig,
+    queue: QueueState,
+    pb: PlaybackState,
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineController {
     paths: Paths,
@@ -128,12 +138,7 @@ pub struct EngineController {
     innertube: InnerTube,
     streams: StreamResolver,
     offline: OfflineStore,
-    engine_snap: Arc<RwLock<EngineSnapshot>>,
-    account_snap: Arc<RwLock<AccountSnapshot>>,
-    channels: Arc<RwLock<Vec<AccountChannel>>>,
-    start_cfg: Arc<RwLock<StartConfig>>,
-    queue: Arc<RwLock<QueueState>>,
-    playback: Arc<RwLock<PlaybackState>>,
+    state: Arc<RwLock<EngineState>>,
     runtime: Arc<Mutex<RuntimeHandles>>,
     viz_subscribers: Arc<AtomicUsize>,
     viz_notify: Arc<Notify>,
@@ -179,12 +184,14 @@ impl EngineController {
             innertube,
             streams,
             offline,
-            engine_snap: Arc::new(RwLock::new(engine_snap)),
-            account_snap: Arc::new(RwLock::new(AccountSnapshot::default())),
-            channels: Arc::new(RwLock::new(Vec::new())),
-            start_cfg: Arc::new(RwLock::new(StartConfig::default())),
-            queue: Arc::new(RwLock::new(QueueState::default())),
-            playback: Arc::new(RwLock::new(PlaybackState::default())),
+            state: Arc::new(RwLock::new(EngineState {
+                engine: engine_snap,
+                account: AccountSnapshot::default(),
+                channels: Vec::new(),
+                start_cfg: StartConfig::default(),
+                queue: QueueState::default(),
+                pb: PlaybackState::default(),
+            })),
             runtime: Arc::new(Mutex::new(RuntimeHandles::default())),
             viz_subscribers: Arc::new(AtomicUsize::new(0)),
             viz_notify: Arc::new(Notify::new()),
@@ -210,32 +217,45 @@ impl EngineController {
     }
 
     pub async fn set_start_config(&self, config: StartConfig) {
-        if let Some(vol) = config.start_volume.as_percent() {
-            let mut pb = self.playback.write().await;
-            pb.volume = vol;
-            drop(pb);
-            let _ = self.send_player(PlayerCmd::SetVolume(vol)).await;
+        let vol = config.start_volume.as_percent();
+        let (norm, xfade, trim, max_mb) = (
+            config.normalize_loudness,
+            config.crossfade_secs.min(12),
+            config.trim_silence,
+            config.offline_max_mb,
+        );
+        {
+            let mut st = self.state.write().await;
+            if let Some(v) = vol {
+                st.pb.volume = v;
+            }
+            st.start_cfg = config;
+        }
+        if let Some(v) = vol {
+            let _ = self.send_player(PlayerCmd::SetVolume(v)).await;
         }
         let _ = self
-            .send_player(PlayerCmd::SetNormalizeLoudness(config.normalize_loudness))
+            .send_player(PlayerCmd::SetNormalizeLoudness(norm))
             .await;
-        let _ = self
-            .send_player(PlayerCmd::SetCrossfade(config.crossfade_secs.min(12)))
-            .await;
-        let _ = self
-            .send_player(PlayerCmd::SetTrimSilence(config.trim_silence))
-            .await;
+        let _ = self.send_player(PlayerCmd::SetCrossfade(xfade)).await;
+        let _ = self.send_player(PlayerCmd::SetTrimSilence(trim)).await;
         self.offline
-            .set_max_bytes(config.offline_max_mb.saturating_mul(1024 * 1024));
-        *self.start_cfg.write().await = config;
+            .set_max_bytes(max_mb.saturating_mul(1024 * 1024));
     }
 
     pub async fn hello_payload(&self) -> Value {
-        let engine = self.engine_snap.read().await.clone();
-        let account = self.account_snap.read().await.clone();
-        let channels = self.channels.read().await.clone();
-        let player = self.build_player_json().await;
-        let queue = self.build_queue_json().await;
+        let (engine, account, channels, player, queue) = {
+            let st = self.state.read().await;
+            let (player, _) = self.format_player_and_mpris(&st);
+            let queue = self.format_queue(&st);
+            (
+                st.engine.clone(),
+                st.account.clone(),
+                st.channels.clone(),
+                player,
+                queue,
+            )
+        };
         let offline = self.offline.snapshot_json().await;
         json!({
             "artBaseUrl": self.art.base_url(),
@@ -271,23 +291,29 @@ impl EngineController {
         {
             let rt = self.runtime.lock().await;
             if rt.player.is_some() {
-                return Ok(self.engine_snap.read().await.clone());
+                return Ok(self.state.read().await.engine.clone());
             }
         }
 
         self.set_engine_status(EngineStatus::Starting, "").await;
 
         let (player, mut player_rx) = AudioPlayer::spawn(self.http.clone())?;
-        let (initial_vol, initial_muted, initial_eq) = {
-            let pb = self.playback.read().await;
-            (pb.volume, pb.muted, pb.eq.clone())
-        };
-        let (initial_normalize, initial_crossfade, initial_trim) = {
-            let cfg = self.start_cfg.read().await;
+        let (
+            initial_vol,
+            initial_muted,
+            initial_eq,
+            initial_normalize,
+            initial_crossfade,
+            initial_trim,
+        ) = {
+            let st = self.state.read().await;
             (
-                cfg.normalize_loudness,
-                cfg.crossfade_secs.min(12),
-                cfg.trim_silence,
+                st.pb.volume,
+                st.pb.muted,
+                st.pb.eq.clone(),
+                st.start_cfg.normalize_loudness,
+                st.start_cfg.crossfade_secs.min(12),
+                st.start_cfg.trim_silence,
             )
         };
         let _ = player.send(PlayerCmd::SetVolume(initial_vol));
@@ -313,7 +339,7 @@ impl EngineController {
         let viz_subs = Arc::clone(&self.viz_subscribers);
         let viz_notify = Arc::clone(&self.viz_notify);
         let viz_events = self.events_tx.clone();
-        let viz_playback = Arc::clone(&self.playback);
+        let viz_state = Arc::clone(&self.state);
         tasks.push(tokio::spawn(async move {
             let mut analyzer = VisualizerAnalyzer::new();
             let mut interval = tokio::time::interval(Duration::from_millis(33));
@@ -329,8 +355,8 @@ impl EngineController {
                 }
 
                 let playing = {
-                    let pb = viz_playback.read().await;
-                    pb.playing && !pb.buffering
+                    let st = viz_state.read().await;
+                    st.pb.playing && !st.pb.buffering
                 };
                 viz_tap.set_enabled(playing);
 
@@ -387,7 +413,7 @@ impl EngineController {
         self.broadcast_queue().await;
 
         info!("native Swampbox engine ready (pure-Rust audio + PipeWire + MPRIS2)");
-        Ok(self.engine_snap.read().await.clone())
+        Ok(self.state.read().await.engine.clone())
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -413,9 +439,9 @@ impl EngineController {
             t.abort();
         }
         {
-            let mut pb = self.playback.write().await;
-            pb.playing = false;
-            pb.buffering = false;
+            let mut st = self.state.write().await;
+            st.pb.playing = false;
+            st.pb.buffering = false;
         }
         self.set_engine_status(EngineStatus::Stopped, "").await;
         Ok(())
@@ -428,7 +454,7 @@ impl EngineController {
 
     /// Launch OAuth-like auto-closing login popup, capture isolated cookies, and refresh channels.
     pub async fn begin_signin(&self) -> Result<()> {
-        let configured = self.start_cfg.read().await.browser.clone();
+        let configured = self.state.read().await.start_cfg.browser.clone();
         let browser = pick_browser(if configured.is_empty() {
             None
         } else {
@@ -507,7 +533,7 @@ impl EngineController {
                 ch.avatar = proxied;
             }
         }
-        *self.channels.write().await = list.clone();
+        self.state.write().await.channels = list.clone();
         self.emit("channels", serde_json::to_value(&list).unwrap_or(json!([])));
         list
     }
@@ -516,16 +542,14 @@ impl EngineController {
         self.streams.clear_cache().await;
         self.clear_playback_state();
         let _ = self.send_player(PlayerCmd::Stop).await;
-        {
-            let mut pb = self.playback.write().await;
-            pb.track_loaded = false;
-            pb.playing = false;
-            pb.buffering = false;
-            pb.position = 0.0;
-            pb.duration = 0.0;
-            pb.like_cache.clear();
-        }
-        self.queue.write().await.clear();
+        let mut st = self.state.write().await;
+        st.pb.track_loaded = false;
+        st.pb.playing = false;
+        st.pb.buffering = false;
+        st.pb.position = 0.0;
+        st.pb.duration = 0.0;
+        st.pb.like_cache.clear();
+        st.queue.clear();
     }
 
     pub async fn list_accounts(&self) -> Result<Vec<AccountChannel>> {
@@ -544,14 +568,17 @@ impl EngineController {
         self.refresh_account_from_store(false).await;
         self.broadcast_queue().await;
         self.broadcast_player().await;
-        Ok(self.account_snap.read().await.clone())
+        Ok(self.state.read().await.account.clone())
     }
 
     pub async fn signout(&self) -> Result<()> {
         self.auth.clear().await?;
         self.reset_session_playback().await;
-        *self.account_snap.write().await = AccountSnapshot::default();
-        *self.channels.write().await = Vec::new();
+        {
+            let mut st = self.state.write().await;
+            st.account = AccountSnapshot::default();
+            st.channels.clear();
+        }
         self.emit(
             "account",
             serde_json::to_value(AccountSnapshot::default()).unwrap_or(json!({})),
@@ -569,8 +596,11 @@ impl EngineController {
     async fn refresh_account_from_store(&self, adopt_default: bool) {
         if !self.auth.is_signed_in().await {
             let empty = AccountSnapshot::default();
-            *self.account_snap.write().await = empty.clone();
-            *self.channels.write().await = Vec::new();
+            {
+                let mut st = self.state.write().await;
+                st.account = empty.clone();
+                st.channels.clear();
+            }
             self.emit("account", serde_json::to_value(&empty).unwrap_or(json!({})));
             self.emit("channels", json!([]));
             return;
@@ -626,7 +656,7 @@ impl EngineController {
             };
         }
 
-        *self.account_snap.write().await = snap.clone();
+        self.state.write().await.account = snap.clone();
         self.emit("account", serde_json::to_value(&snap).unwrap_or(json!({})));
     }
 
@@ -683,7 +713,7 @@ impl EngineController {
             }
             "eq.set" => {
                 let eq = parse_eq_config(obj)?;
-                self.playback.write().await.eq = eq.clone();
+                self.state.write().await.pb.eq = eq.clone();
                 let _ = self.send_player(PlayerCmd::SetEq(eq)).await;
                 self.save_playback_state().await;
                 return Ok(json!({ "applied": true, "built": true }));
@@ -696,13 +726,13 @@ impl EngineController {
             "seek" => {
                 let seconds = req_f64(obj, "seconds", 0.0, 86_400.0)?;
                 {
-                    let mut pb = self.playback.write().await;
-                    pb.position = if pb.duration > 0.0 {
-                        seconds.clamp(0.0, pb.duration)
+                    let mut st = self.state.write().await;
+                    st.pb.position = if st.pb.duration > 0.0 {
+                        seconds.clamp(0.0, st.pb.duration)
                     } else {
                         seconds.max(0.0)
                     };
-                    pb.at_ms = now_ms();
+                    st.pb.at_ms = now_ms();
                 }
                 self.send_player(PlayerCmd::Seek(seconds)).await?;
                 self.broadcast_player().await;
@@ -711,7 +741,7 @@ impl EngineController {
             }
             "volume" => {
                 let level = req_usize(obj, "level", 100)? as u8;
-                self.playback.write().await.volume = level;
+                self.state.write().await.pb.volume = level;
                 self.send_player(PlayerCmd::SetVolume(level)).await?;
                 self.broadcast_player().await;
                 self.save_playback_state().await;
@@ -719,7 +749,7 @@ impl EngineController {
             }
             "mute" => {
                 let muted = req_bool(obj, "muted")?;
-                self.playback.write().await.muted = muted;
+                self.state.write().await.pb.muted = muted;
                 self.send_player(PlayerCmd::SetMuted(muted)).await?;
                 self.broadcast_player().await;
                 self.save_playback_state().await;
@@ -727,7 +757,7 @@ impl EngineController {
             }
             "repeat" => {
                 let mode = parse_enum(obj, "mode")?;
-                self.playback.write().await.repeat = mode;
+                self.state.write().await.pb.repeat = mode;
                 self.invalidate_prefetch().await;
                 self.broadcast_player().await;
                 json!({ "repeat": mode })
@@ -836,16 +866,17 @@ impl EngineController {
     }
 
     async fn resume_or_unpause(&self) -> Result<()> {
-        let (loaded, ended, saved_pos) = {
-            let pb = self.playback.read().await;
-            (pb.track_loaded, pb.ended, pb.position)
-        };
-        if !loaded || ended {
-            let cur = self.queue.read().await.index;
-            if cur >= 0 {
-                let start_at = if ended { 0.0 } else { saved_pos };
-                return self.play_index_at(cur as usize, start_at).await;
+        let resume = {
+            let st = self.state.read().await;
+            if (!st.pb.track_loaded || st.pb.ended) && st.queue.index >= 0 {
+                let start_at = if st.pb.ended { 0.0 } else { st.pb.position };
+                Some((st.queue.index as usize, start_at))
+            } else {
+                None
             }
+        };
+        if let Some((idx, start_at)) = resume {
+            return self.play_index_at(idx, start_at).await;
         }
         self.send_player(PlayerCmd::SetPaused(false)).await
     }
@@ -858,7 +889,7 @@ impl EngineController {
                 self.save_playback_state().await;
             }
             TransportAction::Toggle => {
-                if self.playback.read().await.playing {
+                if self.state.read().await.pb.playing {
                     self.send_player(PlayerCmd::SetPaused(true)).await?;
                     self.save_playback_state().await;
                 } else {
@@ -869,7 +900,7 @@ impl EngineController {
                 self.advance_queue(1).await?;
             }
             TransportAction::Previous => {
-                let pos = self.playback.read().await.position;
+                let pos = self.state.read().await.pb.position;
                 if pos > 3.0 {
                     self.send_player(PlayerCmd::Seek(0.0)).await?;
                 } else {
@@ -881,13 +912,14 @@ impl EngineController {
     }
 
     async fn handle_shuffle(&self) -> Result<()> {
-        let mut q = self.queue.write().await;
-        if q.items.len() <= 2 {
-            return Ok(());
+        {
+            let mut st = self.state.write().await;
+            if st.queue.items.len() <= 2 {
+                return Ok(());
+            }
+            st.queue.shuffle_tail(now_ms());
+            st.pb.shuffled = true;
         }
-        q.shuffle_tail(now_ms());
-        drop(q);
-        self.playback.write().await.shuffled = true;
         self.broadcast_queue_changed().await;
         Ok(())
     }
@@ -965,23 +997,22 @@ impl EngineController {
                 .unwrap_or(0)
         };
 
-        self.cache_track_likes(&watch.queue).await;
-        if !watch.like_status.is_empty() && !watch.queue[start_idx].video_id.is_empty() {
-            self.playback.write().await.like_cache.insert(
-                watch.queue[start_idx].video_id.clone(),
-                watch.like_status.clone(),
-            );
-        }
-
         {
-            let mut q = self.queue.write().await;
-            q.items = watch.queue;
-            q.index = start_idx as i64;
-            q.continuation = watch.continuation;
-            q.playlist_id = playlist_id;
-            q.version += 1;
+            let mut st = self.state.write().await;
+            cache_track_likes_in(&mut st.pb.like_cache, &watch.queue);
+            if !watch.like_status.is_empty() && !watch.queue[start_idx].video_id.is_empty() {
+                st.pb.like_cache.insert(
+                    watch.queue[start_idx].video_id.clone(),
+                    watch.like_status.clone(),
+                );
+            }
+            st.queue.items = watch.queue;
+            st.queue.index = start_idx as i64;
+            st.queue.continuation = watch.continuation;
+            st.queue.playlist_id = playlist_id;
+            st.queue.version += 1;
+            st.pb.shuffled = shuffle;
         }
-        self.playback.write().await.shuffled = shuffle;
 
         self.play_index(start_idx).await?;
         Ok(self.build_player_json().await)
@@ -992,34 +1023,29 @@ impl EngineController {
     }
 
     async fn play_index_at(&self, index: usize, seek_secs: f64) -> Result<()> {
-        let (track, next_vid) = {
-            let mut q = self.queue.write().await;
-            if index >= q.items.len() {
+        let (video_id, next_vid) = {
+            let mut st = self.state.write().await;
+            if index >= st.queue.items.len() {
                 return Err(SwampboxError::bad_args("queue index out of range"));
             }
-            q.index = index as i64;
-            let track = q.items[index].clone();
-            let next_vid = q
+            let video_id = st.queue.items[index].video_id.clone();
+            if video_id.is_empty() {
+                return Err(SwampboxError::bad_args("track missing videoId"));
+            }
+            st.queue.index = index as i64;
+            let next_vid = st
+                .queue
                 .items
                 .get(index + 1)
                 .map(|t| t.video_id.clone())
                 .filter(|v| !v.is_empty());
-            (track, next_vid)
+            st.pb.buffering = true;
+            st.pb.ended = false;
+            st.pb.position = seek_secs.max(0.0);
+            st.pb.at_ms = now_ms();
+            st.pb.prefetched_next = None;
+            (video_id, next_vid)
         };
-
-        let video_id = track.video_id;
-        if video_id.is_empty() {
-            return Err(SwampboxError::bad_args("track missing videoId"));
-        }
-
-        {
-            let mut pb = self.playback.write().await;
-            pb.buffering = true;
-            pb.ended = false;
-            pb.position = seek_secs.max(0.0);
-            pb.at_ms = now_ms();
-            pb.prefetched_next = None;
-        }
         self.broadcast_queue().await;
         self.broadcast_player().await;
 
@@ -1030,8 +1056,8 @@ impl EngineController {
 
         // Fill in missing metadata from `/player` if track was played by raw videoId.
         {
-            let mut q = self.queue.write().await;
-            if let Some(slot) = q.items.get_mut(index) {
+            let mut st = self.state.write().await;
+            if let Some(slot) = st.queue.items.get_mut(index) {
                 if slot.title.is_empty() && !resolved.title.is_empty() {
                     slot.title.clone_from(&resolved.title);
                 }
@@ -1045,14 +1071,10 @@ impl EngineController {
                     slot.duration = resolved.duration_secs;
                 }
             }
-        }
-
-        {
-            let mut pb = self.playback.write().await;
-            pb.audio_itag = resolved.itag.to_string();
-            pb.offline_playing = is_offline;
+            st.pb.audio_itag = resolved.itag.to_string();
+            st.pb.offline_playing = is_offline;
             if resolved.duration_secs > 0.0 {
-                pb.duration = resolved.duration_secs;
+                st.pb.duration = resolved.duration_secs;
             }
         }
 
@@ -1065,7 +1087,7 @@ impl EngineController {
             loudness_db: resolved.loudness_db,
         })
         .await?;
-        self.playback.write().await.track_loaded = true;
+        self.state.write().await.pb.track_loaded = true;
         self.save_playback_state().await;
         if !is_offline {
             self.spawn_like_status_refresh(video_id);
@@ -1088,21 +1110,20 @@ impl EngineController {
 
     async fn advance_queue(&self, delta: i64) -> Result<()> {
         let (target_idx, need_more) = {
-            let q = self.queue.read().await;
-            let len = q.items.len() as i64;
+            let st = self.state.read().await;
+            let len = st.queue.items.len() as i64;
             if len == 0 {
                 return Ok(());
             }
-            let repeat = self.playback.read().await.repeat;
-            let next = q.index + delta;
+            let next = st.queue.index + delta;
             let resolved = if next >= 0 && next < len {
                 Some(next as usize)
-            } else if repeat == RepeatMode::All {
+            } else if st.pb.repeat == RepeatMode::All {
                 Some(((next % len) + len) as usize % (len as usize))
             } else {
                 None
             };
-            let near_end = next >= len - 2 && !q.continuation.is_empty();
+            let near_end = next >= len - 2 && !st.queue.continuation.is_empty();
             (resolved, near_end)
         };
 
@@ -1116,9 +1137,9 @@ impl EngineController {
             }
         } else if delta > 0 {
             {
-                let mut pb = self.playback.write().await;
-                pb.ended = true;
-                pb.playing = false;
+                let mut st = self.state.write().await;
+                st.pb.ended = true;
+                st.pb.playing = false;
             }
             self.broadcast_player().await;
         }
@@ -1126,7 +1147,7 @@ impl EngineController {
     }
 
     async fn invalidate_prefetch(&self) {
-        self.playback.write().await.prefetched_next = None;
+        self.state.write().await.pb.prefetched_next = None;
         let _ = self.send_player(PlayerCmd::ClearPrefetch).await;
     }
 
@@ -1138,35 +1159,35 @@ impl EngineController {
 
     async fn mark_playback_stopped(&self) {
         {
-            let mut pb = self.playback.write().await;
-            pb.track_loaded = false;
-            pb.playing = false;
-            pb.buffering = false;
+            let mut st = self.state.write().await;
+            st.pb.track_loaded = false;
+            st.pb.playing = false;
+            st.pb.buffering = false;
         }
         self.broadcast_player().await;
     }
 
     async fn maybe_prefetch_next(&self, position: f64, duration: f64) {
-        let xfade = self.start_cfg.read().await.crossfade_secs.min(12);
-        let lead_secs = PREFETCH_LEAD_SECS.max(f64::from(xfade) + 8.0);
-        if duration <= 0.0 || (duration - position) > lead_secs {
+        if duration <= 0.0 {
             return;
         }
-        let target = {
-            let q = self.queue.read().await;
-            let repeat = self.playback.read().await.repeat;
-            q.next_track_target(repeat)
-        };
-        let Some((next_idx, next_vid)) = target else {
-            return;
-        };
-        {
-            let mut pb = self.playback.write().await;
-            if pb.prefetched_next.as_ref() == Some(&(next_idx, next_vid.clone())) {
-                return;
+        let Some((next_idx, next_vid)) = ({
+            let mut st = self.state.write().await;
+            let xfade = st.start_cfg.crossfade_secs.min(12);
+            let lead_secs = PREFETCH_LEAD_SECS.max(f64::from(xfade) + 8.0);
+            if (duration - position) > lead_secs {
+                None
+            } else if let Some((idx, vid)) = st.queue.next_track_target(st.pb.repeat)
+                && st.pb.prefetched_next.as_ref() != Some(&(idx, vid.clone()))
+            {
+                st.pb.prefetched_next = Some((idx, vid.clone()));
+                Some((idx, vid))
+            } else {
+                None
             }
-            pb.prefetched_next = Some((next_idx, next_vid.clone()));
-        }
+        }) else {
+            return;
+        };
 
         let this = self.clone();
         tokio::spawn(async move {
@@ -1176,7 +1197,7 @@ impl EngineController {
             };
             match resolved_res {
                 Ok(resolved) => {
-                    let still_target = this.playback.read().await.prefetched_next.as_ref()
+                    let still_target = this.state.read().await.pb.prefetched_next.as_ref()
                         == Some(&(next_idx, next_vid.clone()));
                     if still_target {
                         let _ = this
@@ -1191,9 +1212,9 @@ impl EngineController {
                 }
                 Err(e) => {
                     warn!("stream prefetch resolve failed for {next_vid}: {e}");
-                    let mut pb = this.playback.write().await;
-                    if pb.prefetched_next.as_ref() == Some(&(next_idx, next_vid)) {
-                        pb.prefetched_next = None;
+                    let mut st = this.state.write().await;
+                    if st.pb.prefetched_next.as_ref() == Some(&(next_idx, next_vid)) {
+                        st.pb.prefetched_next = None;
                     }
                 }
             }
@@ -1209,24 +1230,24 @@ impl EngineController {
                 duration,
             } => {
                 let (should_save, effective_dur) = {
-                    let mut pb = self.playback.write().await;
+                    let mut st = self.state.write().await;
                     let now = now_ms();
-                    pb.playing = playing;
-                    pb.buffering = buffering;
-                    pb.position = position;
+                    st.pb.playing = playing;
+                    st.pb.buffering = buffering;
+                    st.pb.position = position;
                     if duration > 0.0 {
-                        pb.duration = duration;
+                        st.pb.duration = duration;
                     }
-                    pb.at_ms = now;
+                    st.pb.at_ms = now;
                     let save = if playing
-                        && now.saturating_sub(pb.last_saved_ms) >= STATE_SAVE_INTERVAL_MS
+                        && now.saturating_sub(st.pb.last_saved_ms) >= STATE_SAVE_INTERVAL_MS
                     {
-                        pb.last_saved_ms = now;
+                        st.pb.last_saved_ms = now;
                         true
                     } else {
                         false
                     };
-                    (save, pb.duration)
+                    (save, st.pb.duration)
                 };
                 if playing && !buffering {
                     self.maybe_prefetch_next(position, effective_dur).await;
@@ -1237,46 +1258,43 @@ impl EngineController {
                 }
             }
             PlayerEvent::GaplessTransition { video_id, duration } => {
+                let is_offline = self.offline.is_cached(&video_id).await;
                 let (next_idx, need_more, following_vid) = {
-                    let mut q = self.queue.write().await;
-                    let repeat = self.playback.read().await.repeat;
-                    let expected = q.next_track_target(repeat);
+                    let mut st = self.state.write().await;
+                    let repeat = st.pb.repeat;
+                    let expected = st.queue.next_track_target(repeat);
                     let target_idx = match expected {
                         Some((idx, vid)) if vid == video_id => Some(idx),
-                        _ => q.items.iter().position(|t| t.video_id == video_id),
+                        _ => st.queue.items.iter().position(|t| t.video_id == video_id),
                     };
+                    st.pb.position = 0.0;
+                    if duration > 0.0 {
+                        st.pb.duration = duration;
+                    }
+                    st.pb.playing = true;
+                    st.pb.buffering = false;
+                    st.pb.ended = false;
+                    st.pb.track_loaded = true;
+                    st.pb.offline_playing = is_offline;
+                    st.pb.at_ms = now_ms();
+                    st.pb.prefetched_next = None;
                     if let Some(idx) = target_idx {
-                        q.index = idx as i64;
-                        if let Some(slot) = q.items.get_mut(idx)
+                        st.queue.index = idx as i64;
+                        if let Some(slot) = st.queue.items.get_mut(idx)
                             && slot.duration <= 0.0
                             && duration > 0.0
                         {
                             slot.duration = duration;
                         }
-                        let len = q.items.len() as i64;
-                        let near_end = (idx as i64 + 1) >= len - 2 && !q.continuation.is_empty();
-                        let next_after = q.next_track_target(repeat).map(|(_, v)| v);
+                        let len = st.queue.items.len() as i64;
+                        let near_end =
+                            (idx as i64 + 1) >= len - 2 && !st.queue.continuation.is_empty();
+                        let next_after = st.queue.next_track_target(repeat).map(|(_, v)| v);
                         (Some(idx), near_end, next_after)
                     } else {
                         (None, false, None)
                     }
                 };
-
-                let is_offline = self.offline.is_cached(&video_id).await;
-                {
-                    let mut pb = self.playback.write().await;
-                    pb.position = 0.0;
-                    if duration > 0.0 {
-                        pb.duration = duration;
-                    }
-                    pb.playing = true;
-                    pb.buffering = false;
-                    pb.ended = false;
-                    pb.track_loaded = true;
-                    pb.offline_playing = is_offline;
-                    pb.at_ms = now_ms();
-                    pb.prefetched_next = None;
-                }
 
                 if next_idx.is_some() {
                     self.save_playback_state().await;
@@ -1301,39 +1319,42 @@ impl EngineController {
                 }
             }
             PlayerEvent::Ended => {
-                let repeat = self.playback.read().await.repeat;
-                if repeat == RepeatMode::One {
-                    let cur = self.queue.read().await.index;
-                    if cur >= 0 {
-                        let _ = self.play_index(cur as usize).await;
+                let repeat_one_idx = {
+                    let st = self.state.read().await;
+                    if st.pb.repeat == RepeatMode::One && st.queue.index >= 0 {
+                        Some(st.queue.index as usize)
+                    } else {
+                        None
                     }
+                };
+                if let Some(idx) = repeat_one_idx {
+                    let _ = self.play_index(idx).await;
                 } else {
                     let _ = self.advance_queue(1).await;
                 }
             }
             PlayerEvent::StreamExpired { position, reason } => {
                 warn!("stream URL expired at {position:.1}s ({reason}); attempting auto-heal");
-                let (cur_idx, vid) = {
-                    let q = self.queue.read().await;
-                    let idx = usize::try_from(q.index).ok();
-                    let vid = q.current_video_id();
-                    (idx, vid)
+                let heal = {
+                    let mut st = self.state.write().await;
+                    let idx = usize::try_from(st.queue.index).ok();
+                    let vid = st.queue.current_video_id();
+                    if let (Some(idx), Some(vid)) = (idx, vid) {
+                        let now = now_ms();
+                        let allowed = st.pb.last_heal_vid != vid
+                            || now.saturating_sub(st.pb.last_heal_ms) >= STREAM_HEAL_COOLDOWN_MS;
+                        if allowed {
+                            st.pb.last_heal_vid.clone_from(&vid);
+                            st.pb.last_heal_ms = now;
+                        }
+                        Some((idx, vid, allowed))
+                    } else {
+                        None
+                    }
                 };
 
-                if let (Some(idx), Some(vid)) = (cur_idx, vid) {
+                if let Some((idx, vid, can_heal)) = heal {
                     self.streams.invalidate(&vid).await;
-                    let now = now_ms();
-                    let can_heal = {
-                        let mut pb = self.playback.write().await;
-                        let allowed = pb.last_heal_vid != vid
-                            || now.saturating_sub(pb.last_heal_ms) >= STREAM_HEAL_COOLDOWN_MS;
-                        if allowed {
-                            pb.last_heal_vid.clone_from(&vid);
-                            pb.last_heal_ms = now;
-                        }
-                        allowed
-                    };
-
                     if can_heal {
                         info!(
                             "re-resolving expired stream for {vid} and resuming at {position:.1}s"
@@ -1351,7 +1372,6 @@ impl EngineController {
             }
             PlayerEvent::Error(msg) => {
                 warn!("audio playback error: {msg}");
-                // Invalidate cached URL in case it expired and advance or report.
                 if let Some(vid) = self.current_video_id().await {
                     self.streams.invalidate(&vid).await;
                 }
@@ -1381,7 +1401,7 @@ impl EngineController {
                 let _ = self.handle_transport(TransportAction::Previous).await;
             }
             MprisCommand::SeekRelativeSecs(delta) => {
-                let cur = self.playback.read().await.position;
+                let cur = self.state.read().await.pb.position;
                 let _ = self
                     .send_player(PlayerCmd::Seek((cur + delta).max(0.0)))
                     .await;
@@ -1390,7 +1410,7 @@ impl EngineController {
                 let _ = self.send_player(PlayerCmd::Seek(secs.max(0.0))).await;
             }
             MprisCommand::SetVolume(vol) => {
-                self.playback.write().await.volume = vol;
+                self.state.write().await.pb.volume = vol;
                 let _ = self.send_player(PlayerCmd::SetVolume(vol)).await;
                 self.broadcast_player().await;
             }
@@ -1423,8 +1443,11 @@ impl EngineController {
             .call("music/get_queue", Value::Object(body), 15)
             .await?;
         let entries = parse::parse_queue_entries(&res);
-        self.cache_track_likes(&entries).await;
-        let added = self.queue.write().await.add(entries, mode);
+        let added = {
+            let mut st = self.state.write().await;
+            cache_track_likes_in(&mut st.pb.like_cache, &entries);
+            st.queue.add(entries, mode)
+        };
         if added > 0 {
             self.broadcast_queue_changed().await;
         }
@@ -1432,7 +1455,7 @@ impl EngineController {
     }
 
     async fn handle_queue_move(&self, from: usize, to: usize) -> Result<Value> {
-        let moved = self.queue.write().await.move_item(from, to)?;
+        let moved = self.state.write().await.queue.move_item(from, to)?;
         if moved {
             self.broadcast_queue_changed().await;
         }
@@ -1440,13 +1463,13 @@ impl EngineController {
     }
 
     async fn handle_queue_remove(&self, index: usize) -> Result<Value> {
-        self.queue.write().await.remove(index)?;
+        self.state.write().await.queue.remove(index)?;
         self.broadcast_queue_changed().await;
         Ok(json!({ "removed": true }))
     }
 
     async fn handle_queue_more(&self) -> Result<Value> {
-        let cont = self.queue.read().await.continuation.clone();
+        let cont = self.state.read().await.queue.continuation.clone();
         if cont.is_empty() {
             return Ok(json!({ "added": 0 }));
         }
@@ -1459,13 +1482,13 @@ impl EngineController {
             )
             .await?;
         let (entries, next_cont) = parse::parse_queue_page(&data);
-        self.cache_track_likes(&entries).await;
         let added = entries.len();
         {
-            let mut q = self.queue.write().await;
-            q.items.extend(entries);
-            q.continuation = next_cont;
-            q.version += 1;
+            let mut st = self.state.write().await;
+            cache_track_likes_in(&mut st.pb.like_cache, &entries);
+            st.queue.items.extend(entries);
+            st.queue.continuation = next_cont;
+            st.queue.version += 1;
         }
         self.broadcast_queue().await;
         self.broadcast_player().await;
@@ -1484,16 +1507,16 @@ impl EngineController {
     }
 
     async fn current_video_id(&self) -> Option<String> {
-        self.queue.read().await.current_video_id()
+        self.state.read().await.queue.current_video_id()
     }
 
     async fn build_player_json(&self) -> Value {
-        self.build_player_and_mpris().await.0
+        let st = self.state.read().await;
+        self.format_player_and_mpris(&st).0
     }
 
-    async fn build_player_and_mpris(&self) -> (Value, MprisState) {
-        let q = self.queue.read().await;
-        let pb = self.playback.read().await;
+    fn format_player_and_mpris(&self, st: &EngineState) -> (Value, MprisState) {
+        let (q, pb) = (&st.queue, &st.pb);
         let cur = q.current_track();
         let video_id = cur.map_or("", |t| t.video_id.as_str());
         let title = cur.map_or("", |t| t.title.as_str());
@@ -1584,21 +1607,28 @@ impl EngineController {
         (payload, mpris)
     }
 
-    async fn build_queue_json(&self) -> Value {
-        let q = self.queue.read().await;
+    fn format_queue(&self, st: &EngineState) -> Value {
         let mut raw = json!({
-            "items": q.items,
+            "items": st.queue.items,
             "automix": [],
-            "index": q.index,
-            "more": !q.continuation.is_empty(),
-            "version": q.version,
+            "index": st.queue.index,
+            "more": !st.queue.continuation.is_empty(),
+            "version": st.queue.version,
         });
         self.art.rewrite_json(&mut raw);
         raw
     }
 
+    async fn build_queue_json(&self) -> Value {
+        let st = self.state.read().await;
+        self.format_queue(&st)
+    }
+
     async fn broadcast_player(&self) {
-        let (payload, mpris_state) = self.build_player_and_mpris().await;
+        let (payload, mpris_state) = {
+            let st = self.state.read().await;
+            self.format_player_and_mpris(&st)
+        };
         self.emit("player", payload);
         if let Some(handle) = self.runtime.lock().await.mpris.clone() {
             handle.update(mpris_state);
@@ -1612,10 +1642,10 @@ impl EngineController {
 
     async fn set_engine_status(&self, status: EngineStatus, error: &str) {
         let snap = {
-            let mut guard = self.engine_snap.write().await;
-            guard.status = status;
-            guard.error = error.to_string();
-            guard.clone()
+            let mut st = self.state.write().await;
+            st.engine.status = status;
+            st.engine.error = error.to_string();
+            st.engine.clone()
         };
         self.emit("engine", serde_json::to_value(&snap).unwrap_or(json!({})));
     }
@@ -1625,5 +1655,16 @@ impl EngineController {
             event: event.to_string(),
             data,
         });
+    }
+}
+
+pub(super) fn cache_track_likes_in(like_cache: &mut HashMap<String, String>, tracks: &[Track]) {
+    for t in tracks {
+        if !t.video_id.is_empty()
+            && let Some(ls) = t.like_status.as_deref()
+            && !ls.is_empty()
+        {
+            like_cache.insert(t.video_id.clone(), ls.to_string());
+        }
     }
 }
