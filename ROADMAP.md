@@ -8,7 +8,6 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 
 ## Desktop Polish & Power-User Features
 
-- [ ] **Crossfade & silence trimming** — Optional Settings toggles for configurable track crossfade (e.g. 1–12 s overlap) and start/end silence trimming (skipping near-zero PCM below a threshold), kept off by default to preserve album pacing.
 - [ ] **Live audio visualizer** — Subtle spectrum/waveform bar in the mini-player fed directly from `player/`'s PCM stream.
 - [ ] **ListenBrainz / Last.fm scrobbling** — Optional toggle in Settings for lightweight native scrobbling.
 - [ ] **Discord Rich Presence** — Optional toggle over local Discord IPC.
@@ -16,6 +15,7 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 
 ## Recently Shipped
 
+- [x] **Crossfade & silence trimming** — Added optional equal-power track crossfade (`Off`, `2s`, `4s`, `6s`, `8s`, `12s`, loudness-matched across track boundaries) and leading/trailing silence trimming (`-50 dBFS` threshold with 5 ms de-click fade-in and safety caps) in `player/` and Settings (off by default to preserve album pacing).
 - [x] **Drop the Node.js dependency (`rquickjs`)** — Replaced the Node.js subprocess worker in `ejs.rs` with an embedded, idle-exiting QuickJS (`rquickjs`) worker thread running the bundled `yt-dlp/ejs` solver directly inside the Rust binary (`0 MB` steady-state JS heap after 30s idle, `6.6 MB` single binary, zero runtime dependency on Node.js).
 - [x] **Prebuilt binaries via GitHub Releases** — Added `.github/workflows/release.yml` to publish `swampbox-linux-x86_64.tar.gz`, `SHA256SUMS`, and `source.sha256` on `v*` tags, with `bin/swampbox` verifying source-hash parity, SHA-256 checksum, and `--version` compatibility before installing (and falling back cleanly to `cargo build`), plus automated launcher tests in `lib/tests/launcher.test.mjs`.
 - [x] **GitHub Actions CI** — Added `.github/workflows/ci.yml` running `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `node --test lib/tests/*.test.mjs` on push and PR.

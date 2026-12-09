@@ -210,6 +210,10 @@ pub struct StartConfig {
     pub idle_stop_minutes: Option<u64>,
     #[serde(default = "default_true")]
     pub normalize_loudness: bool,
+    #[serde(default)]
+    pub crossfade_secs: u8,
+    #[serde(default)]
+    pub trim_silence: bool,
 }
 
 impl Default for StartConfig {
@@ -220,6 +224,8 @@ impl Default for StartConfig {
             browser: String::new(),
             idle_stop_minutes: None,
             normalize_loudness: true,
+            crossfade_secs: 0,
+            trim_silence: false,
         }
     }
 }

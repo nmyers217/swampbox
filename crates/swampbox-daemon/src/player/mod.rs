@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use self::decoder::ActiveTrack;
-use self::dsp::DspParams;
+use self::dsp::{DspParams, loudness_norm_gain, mix_crossfade_frames};
 use self::http_source::{CancelToken, TrackErr};
 use self::pipewire::PipeWireOut;
 
@@ -62,6 +62,8 @@ pub enum PlayerCmd {
     SetMuted(bool),
     SetEq(EqConfig),
     SetNormalizeLoudness(bool),
+    SetCrossfade(u8),
+    SetTrimSilence(bool),
     Stop,
     Shutdown,
 }
@@ -176,6 +178,13 @@ struct PendingTransition {
     new_duration: f64,
 }
 
+struct ActiveCrossfade {
+    outgoing: ActiveTrack,
+    total_frames: u64,
+    mixed_frames: u64,
+    out_rel_gain: f32,
+}
+
 fn track_pos_dur(t: &ActiveTrack, pw: &PipeWireOut) -> (f64, f64) {
     let played = pw.shared.played_frames.load(Ordering::Relaxed) as f64 / f64::from(t.sample_rate);
     let p = t.seek_base_secs + played;
@@ -241,7 +250,11 @@ fn run_player_thread(
     let mut muted = false;
     let mut eq = EqConfig::default();
     let mut normalize_loudness = true;
+    let mut crossfade_secs: u8 = 0;
+    let mut trim_silence = false;
     let mut track_loudness_db: Option<f64> = None;
+    let mut active_crossfade: Option<ActiveCrossfade> = None;
+    let mut mix_buf: Vec<f32> = Vec::new();
     let mut last_state_emit = Instant::now();
     let mut applied_seek_epoch: u64 = 0;
 
@@ -379,6 +392,7 @@ fn run_player_thread(
                     let my_load_gen = load_gen.load(Ordering::Acquire);
                     applied_seek_epoch = seek_epoch.load(Ordering::Acquire);
                     pending_transition = None;
+                    active_crossfade = None;
                     if let Some(pw) = &pw_out {
                         pw.clear_ring();
                     }
@@ -474,12 +488,17 @@ fn run_player_thread(
                                             .ring
                                             .push(&track.pending_pcm[track.pending_offset..]);
                                         track.pending_offset += pushed;
+                                        track.decoded_frames = track
+                                            .decoded_frames
+                                            .saturating_add((pushed / 2) as u64);
                                         if pushed == 0 {
                                             break;
                                         }
                                     } else {
                                         match track.decode_next_packet() {
-                                            Ok(true) => {}
+                                            Ok(true) => {
+                                                track.apply_silence_trim(trim_silence);
+                                            }
                                             Ok(false) => break,
                                             Err(e) => {
                                                 prefill_err = Some(e);
@@ -555,6 +574,7 @@ fn run_player_thread(
                 PlayerCmd::Seek(secs) => {
                     applied_seek_epoch = seek_epoch.load(Ordering::Acquire);
                     pending_transition = None;
+                    active_crossfade = None;
                     if let (Some(track), Some(pw)) = (&mut active, &pw_out) {
                         pw.clear_ring();
                         match track.seek(secs) {
@@ -641,6 +661,12 @@ fn run_player_thread(
                         ));
                     }
                 }
+                PlayerCmd::SetCrossfade(secs) => {
+                    crossfade_secs = secs.min(12);
+                }
+                PlayerCmd::SetTrimSilence(enabled) => {
+                    trim_silence = enabled;
+                }
                 PlayerCmd::Stop => {
                     if let Some(tok) = prefetch_cancel.take() {
                         tok.cancel();
@@ -649,6 +675,7 @@ fn run_player_thread(
                     prefetch_in_flight_vid = None;
                     prefetched = None;
                     pending_transition = None;
+                    active_crossfade = None;
                     if let Some(pw) = &pw_out {
                         pw.clear_ring();
                         pw.shared.played_frames.store(0, Ordering::Relaxed);
@@ -669,56 +696,239 @@ fn run_player_thread(
         }
 
         // 2. Decode & feed ring buffer while active and playing
-        if let (Some(track), Some(pw)) = (&mut active, &pw_out)
-            && !paused
-        {
+        if active.is_some() && pw_out.is_some() && !paused {
             let mut decoded_any = false;
 
-            while pw.shared.ring.available_write() >= 4096 {
-                if track.pending_offset < track.pending_pcm.len() {
-                    let pushed = pw
+            // 2-pre. Trigger equal-power crossfade into prefetched same-rate track when entering
+            // the configured overlap window at the end of the active track.
+            if crossfade_secs > 0
+                && active_crossfade.is_none()
+                && pending_transition.is_none()
+                && let (Some(track), Some(pw)) = (&active, &pw_out)
+                && !track.decoder_eof
+                && track.duration_secs > 4.0
+                && prefetched
+                    .as_ref()
+                    .is_some_and(|p| p.track.sample_rate == pw.sample_rate)
+            {
+                let effective_fade = f64::from(crossfade_secs).min(track.duration_secs * 0.35);
+                let remaining = (track.duration_secs - track.decoded_position_secs()).max(0.0);
+                if remaining <= effective_fade {
+                    let next = prefetched.take().unwrap();
+                    prefetch_cancel = None;
+                    let old_track = active.take().unwrap();
+                    let buffered_frames = (pw.shared.ring.available_read() / 2) as u64;
+                    let boundary_frames = pw
                         .shared
-                        .ring
-                        .push(&track.pending_pcm[track.pending_offset..]);
-                    track.pending_offset += pushed;
-                    decoded_any = true;
-                    if pushed == 0 {
-                        break;
-                    }
-                    continue;
+                        .played_frames
+                        .load(Ordering::Relaxed)
+                        .saturating_add(buffered_frames);
+                    let total_frames =
+                        (remaining.max(0.5) * f64::from(pw.sample_rate)).round() as u64;
+                    let out_norm = loudness_norm_gain(track_loudness_db, normalize_loudness);
+                    let in_norm = loudness_norm_gain(next.loudness_db, normalize_loudness);
+                    let out_rel_gain = if in_norm > 1e-4 {
+                        (out_norm / in_norm).clamp(0.1, 4.0)
+                    } else {
+                        1.0
+                    };
+                    info!(
+                        "starting {:.1}s equal-power crossfade -> {} ({:.1}s)",
+                        remaining.max(0.5),
+                        next.video_id,
+                        next.track.duration_secs
+                    );
+                    pending_transition = Some(PendingTransition {
+                        boundary_frames,
+                        old_duration: old_track.duration_secs,
+                        old_seek_base: old_track.seek_base_secs,
+                        old_sample_rate: old_track.sample_rate,
+                        new_video_id: next.video_id,
+                        new_loudness_db: next.loudness_db,
+                        new_duration: next.track.duration_secs,
+                    });
+                    cur_cancel = next.cancel;
+                    install_active_cancel(active_cancel, &cur_cancel);
+                    active = Some(next.track);
+                    active_crossfade = Some(ActiveCrossfade {
+                        outgoing: old_track,
+                        total_frames: total_frames.max(1),
+                        mixed_frames: 0,
+                        out_rel_gain,
+                    });
                 }
+            }
 
-                if track.decoder_eof {
-                    break;
-                }
-
-                match track.decode_next_packet() {
-                    Ok(true) => {
-                        decoded_any = true;
-                    }
-                    Ok(false) => {
-                        break;
-                    }
-                    Err(err) => {
-                        let (pos, _) = track_pos_dur(track, pw);
-                        if !cur_cancel.is_cancelled() {
-                            match err {
-                                TrackErr::Expired(reason) => {
-                                    let _ = evt_tx.send(PlayerEvent::StreamExpired {
-                                        position: pos,
-                                        reason,
-                                    });
+            if let (Some(track), Some(pw)) = (&mut active, &pw_out) {
+                while pw.shared.ring.available_write() >= 4096 {
+                    if let Some(xf) = active_crossfade.as_mut() {
+                        // Ensure incoming track has decoded PCM (with optional leading silence trim).
+                        if track.pending_offset >= track.pending_pcm.len() {
+                            if track.decoder_eof {
+                                active_crossfade = None;
+                                break;
+                            }
+                            match track.decode_next_packet() {
+                                Ok(true) => {
+                                    track.apply_silence_trim(trim_silence);
+                                    decoded_any = true;
+                                    continue;
                                 }
-                                TrackErr::Failed(e) => {
-                                    let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                Ok(false) => {
+                                    active_crossfade = None;
+                                    break;
+                                }
+                                Err(err) => {
+                                    let (pos, _) = track_pos_dur(track, pw);
+                                    if !cur_cancel.is_cancelled() {
+                                        match err {
+                                            TrackErr::Expired(reason) => {
+                                                let _ = evt_tx.send(PlayerEvent::StreamExpired {
+                                                    position: pos,
+                                                    reason,
+                                                });
+                                            }
+                                            TrackErr::Failed(e) => {
+                                                let _ =
+                                                    evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                            }
+                                        }
+                                    }
+                                    pw.clear_ring();
+                                    active = None;
+                                    active_crossfade = None;
+                                    pending_transition = None;
+                                    paused = true;
+                                    break;
                                 }
                             }
                         }
-                        pw.clear_ring();
-                        active = None;
-                        pending_transition = None;
-                        paused = true;
+
+                        // Ensure outgoing track has PCM if it hasn't hit EOF yet.
+                        if xf.outgoing.pending_offset >= xf.outgoing.pending_pcm.len()
+                            && !xf.outgoing.decoder_eof
+                        {
+                            match xf.outgoing.decode_next_packet() {
+                                Ok(true) => {
+                                    xf.outgoing.apply_silence_trim(trim_silence);
+                                    if xf.outgoing.pending_offset >= xf.outgoing.pending_pcm.len() {
+                                        continue;
+                                    }
+                                }
+                                Ok(false) | Err(_) => {
+                                    xf.outgoing.decoder_eof = true;
+                                }
+                            }
+                        }
+
+                        let ring_frames = pw.shared.ring.available_write() / 2;
+                        let in_frames = (track.pending_pcm.len() - track.pending_offset) / 2;
+                        let rem_fade = xf.total_frames.saturating_sub(xf.mixed_frames) as usize;
+                        let mut frames = ring_frames.min(in_frames).min(rem_fade);
+                        let out_avail =
+                            (xf.outgoing.pending_pcm.len() - xf.outgoing.pending_offset) / 2;
+                        if out_avail > 0 {
+                            frames = frames.min(out_avail);
+                        }
+                        if frames == 0 {
+                            if rem_fade == 0 {
+                                active_crossfade = None;
+                                trim_heap();
+                            }
+                            break;
+                        }
+
+                        let in_slice = &track.pending_pcm
+                            [track.pending_offset..track.pending_offset + frames * 2];
+                        let out_slice = if out_avail >= frames {
+                            &xf.outgoing.pending_pcm[xf.outgoing.pending_offset
+                                ..xf.outgoing.pending_offset + frames * 2]
+                        } else {
+                            &[]
+                        };
+
+                        let mixed = mix_crossfade_frames(
+                            out_slice,
+                            in_slice,
+                            &mut mix_buf,
+                            xf.mixed_frames,
+                            xf.total_frames,
+                            xf.out_rel_gain,
+                        );
+                        let pushed = pw.shared.ring.push(&mix_buf[..mixed * 2]);
+                        let pushed_frames = pushed / 2;
+                        track.pending_offset += pushed;
+                        track.decoded_frames =
+                            track.decoded_frames.saturating_add(pushed_frames as u64);
+                        if out_avail >= frames {
+                            xf.outgoing.pending_offset += pushed;
+                            xf.outgoing.decoded_frames = xf
+                                .outgoing
+                                .decoded_frames
+                                .saturating_add(pushed_frames as u64);
+                        }
+                        xf.mixed_frames = xf.mixed_frames.saturating_add(pushed_frames as u64);
+                        decoded_any = true;
+
+                        if xf.mixed_frames >= xf.total_frames {
+                            active_crossfade = None;
+                            trim_heap();
+                        }
+                        if pushed == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if track.pending_offset < track.pending_pcm.len() {
+                        let pushed = pw
+                            .shared
+                            .ring
+                            .push(&track.pending_pcm[track.pending_offset..]);
+                        track.pending_offset += pushed;
+                        track.decoded_frames =
+                            track.decoded_frames.saturating_add((pushed / 2) as u64);
+                        decoded_any = true;
+                        if pushed == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if track.decoder_eof {
                         break;
+                    }
+
+                    match track.decode_next_packet() {
+                        Ok(true) => {
+                            track.apply_silence_trim(trim_silence);
+                            decoded_any = true;
+                        }
+                        Ok(false) => {
+                            break;
+                        }
+                        Err(err) => {
+                            let (pos, _) = track_pos_dur(track, pw);
+                            if !cur_cancel.is_cancelled() {
+                                match err {
+                                    TrackErr::Expired(reason) => {
+                                        let _ = evt_tx.send(PlayerEvent::StreamExpired {
+                                            position: pos,
+                                            reason,
+                                        });
+                                    }
+                                    TrackErr::Failed(e) => {
+                                        let _ = evt_tx.send(PlayerEvent::Error(e.to_string()));
+                                    }
+                                }
+                            }
+                            pw.clear_ring();
+                            active = None;
+                            active_crossfade = None;
+                            pending_transition = None;
+                            paused = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -818,10 +1028,16 @@ fn run_player_thread(
                                             &next.track.pending_pcm[next.track.pending_offset..],
                                         );
                                         next.track.pending_offset += pushed;
+                                        next.track.decoded_frames = next
+                                            .track
+                                            .decoded_frames
+                                            .saturating_add((pushed / 2) as u64);
                                         if pushed == 0 {
                                             break;
                                         }
-                                    } else if !matches!(next.track.decode_next_packet(), Ok(true)) {
+                                    } else if matches!(next.track.decode_next_packet(), Ok(true)) {
+                                        next.track.apply_silence_trim(trim_silence);
+                                    } else {
                                         break;
                                     }
                                 }

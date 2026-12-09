@@ -18,7 +18,7 @@ Most third-party Youtube Music desktop music players wrap a full web browser in 
 
 - 🎛️ **Right in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
 - 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, toggle between a spinning CD wheel and Cover Flow, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
-- 🎶 **Gapless & balanced sound:** Pre-resolves and buffers the next track ~15 seconds early for seamless gapless transitions and instant skips, normalizes per-track loudness to YouTube's `-14 LUFS` target (`loudnessDb`, toggleable in Settings), and automatically heals expired stream URLs after long pauses.
+- 🎶 **Gapless, crossfade & balanced sound:** Pre-resolves and buffers the next track early for seamless gapless transitions and instant skips, with optional **equal-power track crossfade** (2–12 s) and **leading/trailing silence trimming** in Settings, per-track `-14 LUFS` loudness normalization (`loudnessDb`), and automatic healing of expired stream URLs after long pauses.
 - 📚 **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with full `Tab` / arrow-key navigation across every control, synced lyrics, and save-to-playlist support.
 - 🎧 **Picks up where you left off:** Remembers your song, queue, timestamp, volume, and equalizer settings across restarts. Works naturally with media keys, Bluetooth headphones, and YouTube Brand Accounts / channels.
 

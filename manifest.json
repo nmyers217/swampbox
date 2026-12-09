@@ -91,6 +91,18 @@
         "defaultValue": true
       },
       {
+        "key": "crossfadeSecs",
+        "type": "string",
+        "label": "Crossfade duration (seconds, 0 = off)",
+        "defaultValue": "0"
+      },
+      {
+        "key": "trimSilence",
+        "type": "bool",
+        "label": "Trim leading & trailing silence",
+        "defaultValue": false
+      },
+      {
         "key": "startPaused",
         "type": "bool",
         "label": "Resume paused on startup",

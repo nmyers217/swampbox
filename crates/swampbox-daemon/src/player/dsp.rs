@@ -282,6 +282,94 @@ fn soft_clip(x: f32) -> f32 {
     }
 }
 
+/// Linear amplitude threshold for silence trimming (~`-50 dBFS`).
+pub(crate) const SILENCE_THRESHOLD: f32 = 0.003_162_3;
+
+/// Equal-power crossfade gains `(outgoing_gain, incoming_gain)` for normalized progress `t in [0, 1]`.
+#[inline]
+pub(crate) fn equal_power_gains(progress: f32) -> (f32, f32) {
+    let t = progress.clamp(0.0, 1.0);
+    let angle = t * std::f32::consts::FRAC_PI_2;
+    (angle.cos(), angle.sin())
+}
+
+/// Return the frame index of the first stereo frame exceeding `threshold`, or `None` if all silent.
+pub(crate) fn find_first_non_silent_frame(interleaved: &[f32], threshold: f32) -> Option<usize> {
+    interleaved
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|lr| lr[0].abs().max(lr[1].abs()) >= threshold)
+}
+
+/// Apply a short linear fade-in over `[0, total_fade_frames)` to avoid clicks after trimming.
+pub(crate) fn apply_fade_in(interleaved: &mut [f32], fade_offset: usize, total_fade_frames: usize) {
+    if total_fade_frames == 0 || fade_offset >= total_fade_frames {
+        return;
+    }
+    let denom = total_fade_frames as f32;
+    for (idx, lr) in interleaved.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let frame = fade_offset + idx;
+        if frame >= total_fade_frames {
+            break;
+        }
+        let g = (frame as f32) / denom;
+        lr[0] *= g;
+        lr[1] *= g;
+    }
+}
+
+/// Update the running count of consecutive silent stereo frames across `interleaved`.
+pub(crate) fn update_trailing_silence(
+    interleaved: &[f32],
+    threshold: f32,
+    mut consecutive_silent: u64,
+) -> u64 {
+    for lr in interleaved.as_chunks::<2>().0 {
+        if lr[0].abs().max(lr[1].abs()) < threshold {
+            consecutive_silent = consecutive_silent.saturating_add(1);
+        } else {
+            consecutive_silent = 0;
+        }
+    }
+    consecutive_silent
+}
+
+/// Mix `n_frames` of outgoing + incoming stereo PCM into `dest` using an equal-power curve.
+/// `out_pcm` may be shorter than `in_pcm` (e.g. if the outgoing track ended early); missing
+/// outgoing samples are treated as silence (`0.0`).
+pub(crate) fn mix_crossfade_frames(
+    out_pcm: &[f32],
+    in_pcm: &[f32],
+    dest: &mut Vec<f32>,
+    mixed_frames: u64,
+    total_frames: u64,
+    out_rel_gain: f32,
+) -> usize {
+    let n_frames = in_pcm.len() / 2;
+    dest.clear();
+    dest.reserve(n_frames * 2);
+    let denom = total_frames.max(1) as f32;
+    let out_frames = out_pcm.len() / 2;
+
+    for i in 0..n_frames {
+        let progress = ((mixed_frames + i as u64) as f32) / denom;
+        let (g_out, g_in) = equal_power_gains(progress);
+        let (ol, or) = if i < out_frames {
+            (out_pcm[i * 2], out_pcm[i * 2 + 1])
+        } else {
+            (0.0, 0.0)
+        };
+        let il = in_pcm[i * 2];
+        let ir = in_pcm[i * 2 + 1];
+        let ml = (ol * g_out * out_rel_gain + il * g_in).clamp(-1.0, 1.0);
+        let mr = (or * g_out * out_rel_gain + ir * g_in).clamp(-1.0, 1.0);
+        dest.push(ml);
+        dest.push(mr);
+    }
+    n_frames
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +429,50 @@ mod tests {
         let mut buf = vec![0.25f32; 2048];
         rt.process_interleaved(&mut buf);
         assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn equal_power_crossfade_preserves_energy_and_endpoints() {
+        let (o0, i0) = equal_power_gains(0.0);
+        assert!((o0 - 1.0).abs() < 1e-6 && i0.abs() < 1e-6);
+
+        let (om, im) = equal_power_gains(0.5);
+        assert!((om * om + im * im - 1.0).abs() < 1e-5);
+
+        let (o1, i1) = equal_power_gains(1.0);
+        assert!(o1.abs() < 1e-5 && (i1 - 1.0).abs() < 1e-6);
+
+        let out_pcm = vec![0.5f32; 8];
+        let in_pcm = vec![0.25f32; 8];
+        let mut mixed = Vec::new();
+        let n = mix_crossfade_frames(&out_pcm, &in_pcm, &mut mixed, 0, 4, 1.0);
+        assert_eq!(n, 4);
+        assert_eq!(mixed.len(), 8);
+        // Frame 0 is 100% outgoing (0.5)
+        assert!((mixed[0] - 0.5).abs() < 1e-5);
+        assert!(mixed.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn silence_detection_and_fade_in_behave_accurately() {
+        let mut pcm = vec![0.0, 0.0, 0.001, -0.002, 0.2, -0.1, 0.0, 0.0];
+        assert_eq!(
+            find_first_non_silent_frame(&pcm, SILENCE_THRESHOLD),
+            Some(2)
+        );
+
+        let silent_only = vec![0.0005f32; 10];
+        assert_eq!(
+            find_first_non_silent_frame(&silent_only, SILENCE_THRESHOLD),
+            None
+        );
+        assert_eq!(
+            update_trailing_silence(&silent_only, SILENCE_THRESHOLD, 3),
+            8
+        );
+        assert_eq!(update_trailing_silence(&pcm, SILENCE_THRESHOLD, 10), 1);
+
+        apply_fade_in(&mut pcm[4..], 0, 2);
+        assert!(pcm[4].abs() < 1e-6 && pcm[5].abs() < 1e-6);
     }
 }

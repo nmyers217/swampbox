@@ -185,6 +185,12 @@ impl EngineController {
         let _ = self
             .send_player(PlayerCmd::SetNormalizeLoudness(config.normalize_loudness))
             .await;
+        let _ = self
+            .send_player(PlayerCmd::SetCrossfade(config.crossfade_secs.min(12)))
+            .await;
+        let _ = self
+            .send_player(PlayerCmd::SetTrimSilence(config.trim_silence))
+            .await;
         *self.start_cfg.write().await = config;
     }
 
@@ -245,11 +251,20 @@ impl EngineController {
         let initial_vol = self.playback.read().await.volume;
         let initial_muted = self.playback.read().await.muted;
         let initial_eq = self.playback.read().await.eq.clone();
-        let initial_normalize = self.start_cfg.read().await.normalize_loudness;
+        let (initial_normalize, initial_crossfade, initial_trim) = {
+            let cfg = self.start_cfg.read().await;
+            (
+                cfg.normalize_loudness,
+                cfg.crossfade_secs.min(12),
+                cfg.trim_silence,
+            )
+        };
         let _ = player.send(PlayerCmd::SetVolume(initial_vol));
         let _ = player.send(PlayerCmd::SetMuted(initial_muted));
         let _ = player.send(PlayerCmd::SetEq(initial_eq));
         let _ = player.send(PlayerCmd::SetNormalizeLoudness(initial_normalize));
+        let _ = player.send(PlayerCmd::SetCrossfade(initial_crossfade));
+        let _ = player.send(PlayerCmd::SetTrimSilence(initial_trim));
 
         let mpris_pair = MprisHandle::start().await;
         let mut tasks = Vec::new();
@@ -937,7 +952,9 @@ impl EngineController {
     }
 
     async fn maybe_prefetch_next(&self, position: f64, duration: f64) {
-        if duration <= 0.0 || (duration - position) > PREFETCH_LEAD_SECS {
+        let xfade = self.start_cfg.read().await.crossfade_secs.min(12);
+        let lead_secs = PREFETCH_LEAD_SECS.max(f64::from(xfade) + 8.0);
+        if duration <= 0.0 || (duration - position) > lead_secs {
             return;
         }
         let target = {

@@ -18,6 +18,9 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::Notify;
 use tracing::debug;
 
+use super::dsp::{
+    SILENCE_THRESHOLD, apply_fade_in, find_first_non_silent_frame, update_trailing_silence,
+};
 use super::http_source::{HttpRangeSource, TrackErr};
 
 /// Maximum Opus frame size (120 ms @ 48 kHz).
@@ -132,6 +135,12 @@ pub(crate) struct ActiveTrack {
     pub(crate) sample_rate: u32,
     pub(crate) duration_secs: f64,
     pub(crate) seek_base_secs: f64,
+    pub(crate) decoded_frames: u64,
+    pub(crate) leading_trimmed: bool,
+    pub(crate) leading_skipped_frames: u64,
+    pub(crate) fade_in_offset: usize,
+    pub(crate) fade_in_total: usize,
+    pub(crate) trailing_silent_frames: u64,
     pub(crate) decoder_eof: bool,
     pub(crate) ended_emitted: bool,
     pub(crate) pending_pcm: Vec<f32>,
@@ -226,6 +235,12 @@ impl ActiveTrack {
             sample_rate,
             duration_secs,
             seek_base_secs: 0.0,
+            decoded_frames: 0,
+            leading_trimmed: seek_secs > 0.25,
+            leading_skipped_frames: 0,
+            fade_in_offset: 0,
+            fade_in_total: 0,
+            trailing_silent_frames: 0,
             decoder_eof: false,
             ended_emitted: false,
             pending_pcm: Vec::new(),
@@ -265,6 +280,12 @@ impl ActiveTrack {
         }
         self.pending_pcm.clear();
         self.pending_offset = 0;
+        self.decoded_frames = 0;
+        self.leading_trimmed = true;
+        self.leading_skipped_frames = 0;
+        self.fade_in_offset = 0;
+        self.fade_in_total = 0;
+        self.trailing_silent_frames = 0;
         self.decoder_eof = false;
         self.ended_emitted = false;
 
@@ -281,6 +302,89 @@ impl ActiveTrack {
 
         self.seek_base_secs = actual;
         Ok(actual)
+    }
+
+    pub(crate) fn decoded_position_secs(&self) -> f64 {
+        self.seek_base_secs + (self.decoded_frames as f64 / f64::from(self.sample_rate.max(1)))
+    }
+
+    pub(crate) fn apply_silence_trim(&mut self, trim_enabled: bool) {
+        if !trim_enabled {
+            self.leading_trimmed = true;
+            self.trailing_silent_frames = 0;
+            return;
+        }
+        if self.pending_offset >= self.pending_pcm.len() {
+            return;
+        }
+
+        if !self.leading_trimmed {
+            let max_skip = u64::from(self.sample_rate) * 15;
+            match find_first_non_silent_frame(
+                &self.pending_pcm[self.pending_offset..],
+                SILENCE_THRESHOLD,
+            ) {
+                None => {
+                    let pkt_frames = ((self.pending_pcm.len() - self.pending_offset) / 2) as u64;
+                    if self.leading_skipped_frames.saturating_add(pkt_frames) <= max_skip {
+                        self.leading_skipped_frames =
+                            self.leading_skipped_frames.saturating_add(pkt_frames);
+                        self.pending_offset = self.pending_pcm.len();
+                        return;
+                    }
+                    self.leading_trimmed = true;
+                    if self.leading_skipped_frames > 0 {
+                        self.seek_base_secs +=
+                            self.leading_skipped_frames as f64 / f64::from(self.sample_rate.max(1));
+                    }
+                }
+                Some(first_frame) => {
+                    self.leading_skipped_frames = self
+                        .leading_skipped_frames
+                        .saturating_add(first_frame as u64);
+                    self.pending_offset += first_frame * 2;
+                    self.leading_trimmed = true;
+                    if self.leading_skipped_frames > 0 {
+                        self.seek_base_secs +=
+                            self.leading_skipped_frames as f64 / f64::from(self.sample_rate.max(1));
+                        self.fade_in_total = (self.sample_rate as usize / 200).max(1);
+                        self.fade_in_offset = 0;
+                    }
+                }
+            }
+        }
+
+        if self.fade_in_offset < self.fade_in_total && self.pending_offset < self.pending_pcm.len()
+        {
+            let slice = &mut self.pending_pcm[self.pending_offset..];
+            apply_fade_in(slice, self.fade_in_offset, self.fade_in_total);
+            self.fade_in_offset = self.fade_in_offset.saturating_add(slice.len() / 2);
+        }
+
+        if self.leading_trimmed
+            && self.duration_secs > 10.0
+            && self.pending_offset < self.pending_pcm.len()
+        {
+            let pos = self.decoded_position_secs();
+            if pos >= self.duration_secs - 15.0 {
+                self.trailing_silent_frames = update_trailing_silence(
+                    &self.pending_pcm[self.pending_offset..],
+                    SILENCE_THRESHOLD,
+                    self.trailing_silent_frames,
+                );
+                let trigger_frames = (u64::from(self.sample_rate) * 2) / 5;
+                if self.trailing_silent_frames >= trigger_frames {
+                    debug!(
+                        "trimming trailing silence at {:.2}s / {:.2}s",
+                        pos, self.duration_secs
+                    );
+                    self.decoder_eof = true;
+                    self.pending_offset = self.pending_pcm.len();
+                }
+            } else {
+                self.trailing_silent_frames = 0;
+            }
+        }
     }
 
     /// Decode the next audio packet into `self.pending_pcm`. Returns `Ok(false)` on EOF.

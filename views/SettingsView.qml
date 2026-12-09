@@ -460,8 +460,20 @@ Item {
               { key: "notify", label: SwampTheme.Strings.t("settings.sound.notify"), def: true },
               { key: "startPaused", label: SwampTheme.Strings.t("settings.sound.startPaused"), def: false },
               { key: "normalizeLoudness", label: SwampTheme.Strings.t("settings.sound.normalizeLoudness"), def: true },
+              { key: "trimSilence", label: SwampTheme.Strings.t("settings.sound.trimSilence"), def: false },
               { key: "eqEnabled", label: SwampTheme.Strings.t("settings.sound.eqEnabled"), def: false },
               { key: "eqLoudness", label: SwampTheme.Strings.t("settings.sound.eqLoudness"), def: false }
+            ]
+          }
+
+          ChoiceGroup {
+            heading: SwampTheme.Strings.t("settings.sound.crossfade")
+            settingKey: "crossfadeSecs"
+            fallback: "0"
+            options: [
+              { k: "0", l: SwampTheme.Strings.t("settings.sound.crossfadeOff") },
+              { k: "2", l: "2s" }, { k: "4", l: "4s" }, { k: "6", l: "6s" },
+              { k: "8", l: "8s" }, { k: "12", l: "12s" }
             ]
           }
 
