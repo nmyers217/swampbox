@@ -23,7 +23,7 @@ pub fn library_browse_id(section: LibrarySection) -> &'static str {
     }
 }
 
-pub fn is_radio_id(id: &str) -> bool {
+fn is_radio_id(id: &str) -> bool {
     id.starts_with("RD")
 }
 
@@ -37,35 +37,24 @@ fn arr<'a>(v: Option<&'a Value>, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-fn dig<'a>(mut cur: &'a Value, path: &[&str]) -> Option<&'a Value> {
-    for key in path {
-        cur = cur.get(*key)?;
-    }
-    Some(cur)
-}
-
-pub fn text(node: Option<&Value>) -> String {
+fn text(node: Option<&Value>) -> String {
     let Some(node) = node else {
         return String::new();
     };
     if let Some(v) = node
         .as_str()
-        .or_else(|| node.get("simpleText").and_then(Value::as_str))
-        .or_else(|| node.get("content").and_then(Value::as_str))
+        .or_else(|| node["simpleText"].as_str())
+        .or_else(|| node["content"].as_str())
     {
         return v.to_string();
     }
     arr(Some(node), "runs")
         .iter()
-        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .filter_map(|r| r["text"].as_str())
         .collect()
 }
 
-fn runs(node: Option<&Value>) -> &[Value] {
-    arr(node, "runs")
-}
-
-pub fn collect<'a>(obj: &'a Value, key: &str) -> Vec<&'a Value> {
+fn collect<'a>(obj: &'a Value, key: &str) -> Vec<&'a Value> {
     fn rec<'a>(obj: &'a Value, key: &str, out: &mut Vec<&'a Value>, depth: usize) {
         if depth > 18 {
             return;
@@ -115,36 +104,12 @@ fn first<'a>(obj: &'a Value, key: &str) -> Option<&'a Value> {
     rec(obj, key, 0)
 }
 
-fn page_type(be: &Value) -> &str {
-    dig(
-        be,
-        &[
-            "browseEndpointContextSupportedConfigs",
-            "browseEndpointContextMusicConfig",
-            "pageType",
-        ],
-    )
-    .and_then(Value::as_str)
-    .unwrap_or("")
-}
-
-fn video_type(we: Option<&Value>) -> &str {
-    we.and_then(|w| {
-        dig(
-            w,
-            &[
-                "watchEndpointMusicSupportedConfigs",
-                "watchEndpointMusicConfig",
-                "musicVideoType",
-            ],
-        )
-    })
-    .and_then(Value::as_str)
-    .unwrap_or("")
-}
-
-fn kind_of_page(pt: &str) -> &'static str {
-    match pt {
+fn page_kind(be: &Value) -> &'static str {
+    match be
+        .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+    {
         "MUSIC_PAGE_TYPE_ALBUM" => "album",
         "MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL" => "artist",
         "MUSIC_PAGE_TYPE_PLAYLIST" => "playlist",
@@ -153,8 +118,14 @@ fn kind_of_page(pt: &str) -> &'static str {
     }
 }
 
-fn kind_of_video(vt: &str) -> &'static str {
-    match vt {
+fn video_kind(we: Option<&Value>) -> &'static str {
+    match we
+        .and_then(|w| {
+            w.pointer("/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("")
+    {
         "MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC" => "video",
         "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" => "episode",
         _ => "song",
@@ -167,6 +138,11 @@ pub fn sized_image(raw_url: &str, px: u32) -> String {
     {
         return raw_url.to_string();
     }
+    let suffix_from = |tail: usize| {
+        raw_url[tail..]
+            .find('&')
+            .map_or("", |i| &raw_url[tail + i..])
+    };
     if let Some(pos) = raw_url.find("=w") {
         let rest = &raw_url[pos + 2..];
         let dw = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -176,11 +152,11 @@ pub fn sized_image(raw_url: &str, px: u32) -> String {
                 .take_while(u8::is_ascii_digit)
                 .count();
             if dh > 0 {
-                let tail = pos + 2 + dw + 2 + dh;
-                let end = raw_url[tail..]
-                    .find('&')
-                    .map_or(raw_url.len(), |i| tail + i);
-                return format!("{}=w{px}-h{px}-l90-rj{}", &raw_url[..pos], &raw_url[end..]);
+                return format!(
+                    "{}=w{px}-h{px}-l90-rj{}",
+                    &raw_url[..pos],
+                    suffix_from(pos + 2 + dw + 2 + dh)
+                );
             }
         }
     }
@@ -190,21 +166,17 @@ pub fn sized_image(raw_url: &str, px: u32) -> String {
             .take_while(u8::is_ascii_digit)
             .count();
         if d > 0 {
-            let tail = pos + 2 + d;
-            let end = raw_url[tail..]
-                .find('&')
-                .map_or(raw_url.len(), |i| tail + i);
             return format!(
                 "{}=s{px}-c-k-c0x00ffffff-no-rj{}",
                 &raw_url[..pos],
-                &raw_url[end..]
+                suffix_from(pos + 2 + d)
             );
         }
     }
     raw_url.to_string()
 }
 
-pub fn best_thumb(thumbs: &[Value], px: u32) -> String {
+fn best_thumb(thumbs: &[Value], px: u32) -> String {
     let mut best_ge: Option<(&str, u32)> = None;
     let mut largest: Option<(&str, u32)> = None;
     for t in thumbs {
@@ -212,7 +184,7 @@ pub fn best_thumb(thumbs: &[Value], px: u32) -> String {
         if url.is_empty() {
             continue;
         }
-        let w = t.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let w = t["width"].as_u64().unwrap_or(0) as u32;
         if w >= px && best_ge.is_none_or(|(_, bw)| w < bw) {
             best_ge = Some((url, w));
         }
@@ -220,29 +192,23 @@ pub fn best_thumb(thumbs: &[Value], px: u32) -> String {
             largest = Some((url, w));
         }
     }
-    let Some((chosen, _)) = best_ge.or(largest) else {
-        return String::new();
-    };
-    sized_image(chosen, px)
+    best_ge
+        .or(largest)
+        .map_or_else(String::new, |(u, _)| sized_image(u, px))
 }
 
 fn thumbs_of(holder: Option<&Value>) -> &[Value] {
     let Some(h) = holder else {
         return &[];
     };
-    dig(h, &["musicThumbnailRenderer", "thumbnail", "thumbnails"])
-        .or_else(|| {
-            dig(
-                h,
-                &["croppedSquareThumbnailRenderer", "thumbnail", "thumbnails"],
-            )
-        })
+    h.pointer("/musicThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| h.pointer("/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
         .or_else(|| h.get("thumbnails"))
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
 
-pub fn parse_seconds(raw: &str) -> u64 {
+fn parse_seconds(raw: &str) -> u64 {
     let mut count = 0usize;
     let mut acc = 0u64;
     for p in raw.trim().split(':') {
@@ -262,54 +228,45 @@ pub fn parse_seconds(raw: &str) -> u64 {
     if count >= 2 { acc } else { 0 }
 }
 
-fn segments(run_list: &[Value]) -> Vec<Vec<&Value>> {
+fn segment_texts(run_list: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = Vec::new();
+    let mut cur = String::new();
     for r in run_list {
-        let t = s(r, "text").trim();
-        if t == "•" || t == "·" {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+        let raw = s(r, "text");
+        let trimmed = raw.trim();
+        if trimmed == "•" || trimmed == "·" {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
             }
+            cur.clear();
         } else {
-            cur.push(r);
+            cur.push_str(raw);
         }
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
     }
     out
 }
 
-fn seg_text(seg: &[&Value]) -> String {
-    seg.iter()
-        .filter_map(|r| r.get("text").and_then(Value::as_str))
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
 fn join_segments(run_list: &[Value]) -> String {
-    segments(run_list)
-        .iter()
-        .map(|seg| seg_text(seg))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+    segment_texts(run_list).join(" · ")
 }
 
 fn linked(run_list: &[Value], want_kind: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for r in run_list {
-        let Some(be) = dig(r, &["navigationEndpoint", "browseEndpoint"]) else {
+        let Some(be) = r.pointer("/navigationEndpoint/browseEndpoint") else {
             continue;
         };
         let id = s(be, "browseId");
         let name = s(r, "text").trim();
         if id.is_empty()
             || name.is_empty()
-            || kind_of_page(page_type(be)) != want_kind
+            || page_kind(be) != want_kind
             || !seen.insert(id.to_string())
         {
             continue;
@@ -343,7 +300,7 @@ fn first_playlist_play(obj: Option<&Value>) -> Option<&Value> {
     radio_fallback
 }
 
-pub fn resolve_playlist_id(kind: &str, browse_id: &str, play_ep: Option<&Value>) -> String {
+fn resolve_playlist_id(kind: &str, browse_id: &str, play_ep: Option<&Value>) -> String {
     let pl = play_ep.map_or("", |e| s(e, "playlistId"));
     if !pl.is_empty() && !is_radio_id(pl) {
         return pl.to_string();
@@ -396,7 +353,7 @@ fn make_browse_item(
     if bid.is_empty() {
         return None;
     }
-    let pt = kind_of_page(page_type(be));
+    let pt = page_kind(be);
     let kind = if pt.is_empty() { "playlist" } else { pt };
     Some(json!({
         "kind": kind,
@@ -421,7 +378,7 @@ fn make_track(
     radio: Value,
 ) -> Value {
     json!({
-        "kind": kind_of_video(video_type(we)),
+        "kind": video_kind(we),
         "videoId": video_id,
         "title": title,
         "artists": artists,
@@ -437,10 +394,7 @@ fn make_track(
 fn fallback_first_artist(run_list: &[Value]) -> Vec<Value> {
     let mut artists = linked(run_list, "artist");
     if artists.is_empty()
-        && let Some(first_seg) = segments(run_list)
-            .iter()
-            .map(|seg| seg_text(seg))
-            .find(|t| !t.is_empty())
+        && let Some(first_seg) = segment_texts(run_list).into_iter().next()
     {
         artists.push(json!({ "name": first_seg, "id": "" }));
     }
@@ -454,11 +408,11 @@ fn first_album(run_list: &[Value]) -> Value {
         .unwrap_or(Value::Null)
 }
 
-pub fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
+fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
     let flex = r.get("flexColumns").and_then(Value::as_array)?;
     let cols: Vec<Option<&Value>> = flex
         .iter()
-        .map(|c| dig(c, &["musicResponsiveListItemFlexColumnRenderer", "text"]))
+        .map(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
         .collect();
     let title = text(cols.first().copied().flatten());
     if title.is_empty() {
@@ -467,7 +421,7 @@ pub fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
 
     let mut rest = Vec::new();
     for col in cols.iter().skip(1) {
-        let col_runs = runs(*col);
+        let col_runs = arr(*col, "runs");
         if !rest.is_empty() && !col_runs.is_empty() {
             rest.push(json!({ "text": " • " }));
         }
@@ -475,7 +429,7 @@ pub fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
     }
 
     let thumb = best_thumb(thumbs_of(r.get("thumbnail")), thumb_px);
-    if let Some(be) = dig(r, &["navigationEndpoint", "browseEndpoint"])
+    if let Some(be) = r.pointer("/navigationEndpoint/browseEndpoint")
         && let Some(item) = make_browse_item(
             be,
             &title,
@@ -489,7 +443,8 @@ pub fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
 
     let we = first_watch_endpoint(cols.first().copied().flatten())
         .or_else(|| first_watch_endpoint(r.get("overlay")));
-    let video_id = dig(r, &["playlistItemData", "videoId"])
+    let video_id = r
+        .pointer("/playlistItemData/videoId")
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .or_else(|| we.map(|w| s(w, "videoId")).filter(|v| !v.is_empty()))?;
@@ -498,30 +453,25 @@ pub fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
     let mut dur = arr(Some(r), "fixedColumns")
         .iter()
         .map(|fc| {
-            parse_seconds(&text(dig(
-                fc,
-                &["musicResponsiveListItemFixedColumnRenderer", "text"],
-            )))
+            parse_seconds(&text(
+                fc.pointer("/musicResponsiveListItemFixedColumnRenderer/text"),
+            ))
         })
         .find(|&d| d > 0)
         .unwrap_or(0);
     if dur == 0 {
-        dur = segments(&rest)
+        dur = segment_texts(&rest)
             .iter()
-            .map(|seg| parse_seconds(&seg_text(seg)))
+            .map(|seg| parse_seconds(seg))
             .find(|&d| d > 0)
             .unwrap_or(0);
     }
 
     if artists.is_empty() {
-        let line = segments(runs(cols.get(1).copied().flatten()));
+        let line = segment_texts(arr(cols.get(1).copied().flatten(), "runs"));
         let start = usize::from(flat && line.len() > 1);
-        for seg in line.iter().skip(start) {
-            let txt = seg_text(seg);
-            if !txt.is_empty()
-                && parse_seconds(&txt) == 0
-                && !txt.bytes().any(|b| b.is_ascii_digit())
-            {
+        for txt in line.into_iter().skip(start) {
+            if parse_seconds(&txt) == 0 && !txt.bytes().any(|b| b.is_ascii_digit()) {
                 artists.push(json!({ "name": txt, "id": "" }));
                 break;
             }
@@ -540,12 +490,12 @@ pub fn list_item(r: &Value, thumb_px: u32, flat: bool) -> Option<Value> {
     ))
 }
 
-pub fn two_row(r: &Value, thumb_px: u32) -> Option<Value> {
+fn two_row(r: &Value, thumb_px: u32) -> Option<Value> {
     let title = text(r.get("title"));
     if title.is_empty() {
         return None;
     }
-    let sub_runs = runs(r.get("subtitle"));
+    let sub_runs = arr(r.get("subtitle"), "runs");
     let thumb = best_thumb(thumbs_of(r.get("thumbnailRenderer")), thumb_px);
     let nav = r.get("navigationEndpoint");
 
@@ -562,10 +512,10 @@ pub fn two_row(r: &Value, thumb_px: u32) -> Option<Value> {
         return Some(item);
     }
 
-    let we = nav
+    if let Some(we) = nav
         .and_then(|n| n.get("watchEndpoint"))
-        .or_else(|| first_watch_endpoint(r.get("thumbnailOverlay")));
-    if let Some(we) = we {
+        .or_else(|| first_watch_endpoint(r.get("thumbnailOverlay")))
+    {
         let vid = s(we, "videoId");
         if !vid.is_empty() {
             return Some(make_track(
@@ -598,17 +548,12 @@ pub fn two_row(r: &Value, thumb_px: u32) -> Option<Value> {
     None
 }
 
-pub fn panel_video(raw: &Value, thumb_px: u32) -> Option<Value> {
+fn panel_video(raw: &Value, thumb_px: u32) -> Option<Value> {
     let r = raw
         .get("playlistPanelVideoRenderer")
         .or_else(|| {
-            dig(
-                raw,
-                &[
-                    "playlistPanelVideoWrapperRenderer",
-                    "primaryRenderer",
-                    "playlistPanelVideoRenderer",
-                ],
+            raw.pointer(
+                "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
             )
         })
         .or_else(|| raw.get("videoId").map(|_| raw))?;
@@ -617,15 +562,14 @@ pub fn panel_video(raw: &Value, thumb_px: u32) -> Option<Value> {
         return None;
     }
 
-    let long_by = runs(r.get("longBylineText"));
+    let long_by = arr(r.get("longBylineText"), "runs");
     let by = if long_by.is_empty() {
-        runs(r.get("shortBylineText"))
+        arr(r.get("shortBylineText"), "runs")
     } else {
         long_by
     };
-    let we = dig(r, &["navigationEndpoint", "watchEndpoint"]);
     let mut track = make_track(
-        we,
+        r.pointer("/navigationEndpoint/watchEndpoint"),
         vid,
         text(r.get("title")),
         fallback_first_artist(by),
@@ -640,7 +584,7 @@ pub fn panel_video(raw: &Value, thumb_px: u32) -> Option<Value> {
     Some(track)
 }
 
-pub fn extract_like_status(node: &Value) -> Option<String> {
+fn extract_like_status(node: &Value) -> Option<String> {
     first(node, "likeButtonRenderer")
         .map(|l| s(l, "likeStatus"))
         .filter(|v| matches!(*v, "LIKE" | "DISLIKE" | "INDIFFERENT"))
@@ -652,7 +596,7 @@ pub fn extract_like_status(node: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn items(raw_list: &[Value], thumb_px: u32, flat: bool) -> Vec<Value> {
+fn items(raw_list: &[Value], thumb_px: u32, flat: bool) -> Vec<Value> {
     raw_list
         .iter()
         .filter_map(|row| {
@@ -671,7 +615,7 @@ pub fn items(raw_list: &[Value], thumb_px: u32, flat: bool) -> Vec<Value> {
         .collect()
 }
 
-pub fn continuation_of(obj: &Value) -> String {
+fn continuation_of(obj: &Value) -> String {
     first(obj, "nextContinuationData")
         .map(|v| s(v, "continuation"))
         .filter(|c| !c.is_empty())
@@ -693,8 +637,9 @@ pub fn grid_token(data: &Value) -> String {
 }
 
 pub fn grid_page(data: &Value, thumb_px: u32) -> (Vec<Value>, String) {
-    let g = dig(data, &["continuationContents", "gridContinuation"])
-        .or_else(|| dig(data, &["continuationContents", "sectionListContinuation"]));
+    let g = data
+        .pointer("/continuationContents/gridContinuation")
+        .or_else(|| data.pointer("/continuationContents/sectionListContinuation"));
     let raw = g
         .and_then(|v| v.get("contents").or_else(|| v.get("items")))
         .and_then(Value::as_array)
@@ -707,7 +652,7 @@ pub fn grid_page(data: &Value, thumb_px: u32) -> (Vec<Value>, String) {
 }
 
 fn top_card(card: &Value) -> Option<Value> {
-    let sub = runs(card.get("subtitle"));
+    let sub = arr(card.get("subtitle"), "runs");
     let thumb = best_thumb(thumbs_of(card.get("thumbnail")), 240);
     let nav = card
         .get("onTap")
@@ -823,7 +768,8 @@ pub fn parse_suggestions(data: &Value) -> Vec<String> {
     for item in collect(data, "searchSuggestionRenderer") {
         let mut q = text(item.get("suggestion"));
         if q.is_empty() {
-            q = dig(item, &["navigationEndpoint", "searchEndpoint", "query"])
+            q = item
+                .pointer("/navigationEndpoint/searchEndpoint/query")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -836,29 +782,14 @@ pub fn parse_suggestions(data: &Value) -> Vec<String> {
 }
 
 fn more_endpoint(obj: &Value) -> Value {
-    let be = dig(
-        obj,
-        &[
-            "moreContentButton",
-            "buttonRenderer",
-            "navigationEndpoint",
-            "browseEndpoint",
-        ],
-    )
-    .or_else(|| dig(obj, &["bottomEndpoint", "browseEndpoint"]))
-    .or_else(|| {
-        dig(
-            obj,
-            &[
-                "header",
-                "musicCarouselShelfBasicHeaderRenderer",
-                "moreContentButton",
-                "buttonRenderer",
-                "navigationEndpoint",
-                "browseEndpoint",
-            ],
-        )
-    });
+    let be = obj
+        .pointer("/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint")
+        .or_else(|| obj.pointer("/bottomEndpoint/browseEndpoint"))
+        .or_else(|| {
+            obj.pointer(
+                "/header/musicCarouselShelfBasicHeaderRenderer/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint",
+            )
+        });
     be.map(|b| s(b, "browseId"))
         .filter(|bid| !bid.is_empty())
         .map_or(
@@ -867,17 +798,14 @@ fn more_endpoint(obj: &Value) -> Value {
         )
 }
 
-pub fn sections(data: &Value, thumb_px: u32) -> Vec<Value> {
+fn sections(data: &Value, thumb_px: u32) -> Vec<Value> {
     let list = first(data, "sectionListRenderer")
-        .or_else(|| dig(data, &["continuationContents", "sectionListContinuation"]));
+        .or_else(|| data.pointer("/continuationContents/sectionListContinuation"));
     let mut out = Vec::new();
     for c in arr(list, "contents") {
         let (title, raw, more) = if let Some(sh) = c.get("musicCarouselShelfRenderer") {
             (
-                text(dig(
-                    sh,
-                    &["header", "musicCarouselShelfBasicHeaderRenderer", "title"],
-                )),
+                text(sh.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")),
                 arr(Some(sh), "contents"),
                 more_endpoint(sh),
             )
@@ -889,7 +817,7 @@ pub fn sections(data: &Value, thumb_px: u32) -> Vec<Value> {
             )
         } else if let Some(g) = c.get("gridRenderer") {
             (
-                text(dig(g, &["header", "gridHeaderRenderer", "title"])),
+                text(g.pointer("/header/gridHeaderRenderer/title")),
                 arr(Some(g), "items"),
                 Value::Null,
             )
@@ -908,14 +836,18 @@ fn responsive_header(data: &Value) -> Option<&Value> {
     first(data, "musicResponsiveHeaderRenderer")
         .or_else(|| {
             first(data, "musicEditablePlaylistDetailHeaderRenderer")
-                .and_then(|e| dig(e, &["header", "musicResponsiveHeaderRenderer"]))
+                .and_then(|e| e.pointer("/header/musicResponsiveHeaderRenderer"))
         })
         .or_else(|| first(data, "musicDetailHeaderRenderer"))
 }
 
-pub fn parse_album(data: &Value) -> Value {
+fn non_radio(cand: Option<&str>) -> Option<&str> {
+    cand.filter(|p| !p.is_empty() && !is_radio_id(p))
+}
+
+fn parse_album(data: &Value) -> Value {
     let h = responsive_header(data);
-    let strap = runs(h.and_then(|v| v.get("straplineTextOne")));
+    let strap = arr(h.and_then(|v| v.get("straplineTextOne")), "runs");
     let mut artists = linked(strap, "artist");
     if artists.is_empty() && !strap.is_empty() {
         artists.push(json!({ "name": text(h.and_then(|v| v.get("straplineTextOne"))), "id": "" }));
@@ -925,11 +857,6 @@ pub fn parse_album(data: &Value) -> Value {
     let shelf =
         first(data, "musicShelfRenderer").or_else(|| first(data, "musicPlaylistShelfRenderer"));
     let mut tracks = items(arr(shelf, "contents"), 120, false);
-    let mut playlist_id = play
-        .map(|p| s(p, "playlistId"))
-        .filter(|pl| !is_radio_id(pl))
-        .unwrap_or("")
-        .to_string();
     let title = text(h.and_then(|v| v.get("title")));
 
     for t in &mut tracks {
@@ -942,21 +869,21 @@ pub fn parse_album(data: &Value) -> Value {
         if t.get("album").is_none_or(Value::is_null) {
             t["album"] = json!({ "name": title, "id": "" });
         }
-        if playlist_id.is_empty() {
-            let pl = s(t, "playlistId");
-            if !pl.is_empty() && !is_radio_id(pl) {
-                playlist_id = pl.to_string();
-            }
-        }
     }
-    if playlist_id.is_empty() {
-        playlist_id = play.map_or("", |p| s(p, "playlistId")).to_string();
-    }
+    let playlist_id = non_radio(play.map(|p| s(p, "playlistId")))
+        .or_else(|| {
+            tracks
+                .iter()
+                .find_map(|t| non_radio(Some(s(t, "playlistId"))))
+        })
+        .or_else(|| play.map(|p| s(p, "playlistId")).filter(|p| !p.is_empty()))
+        .unwrap_or("")
+        .to_string();
 
     json!({
         "kind": "album",
         "title": title,
-        "subtitle": join_segments(runs(h.and_then(|v| v.get("subtitle")))),
+        "subtitle": join_segments(arr(h.and_then(|v| v.get("subtitle")), "runs")),
         "artists": artists,
         "thumb": thumb,
         "playlistId": playlist_id,
@@ -964,11 +891,7 @@ pub fn parse_album(data: &Value) -> Value {
     })
 }
 
-fn non_radio(cand: Option<&str>) -> Option<&str> {
-    cand.filter(|p| !p.is_empty() && !is_radio_id(p))
-}
-
-pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
+fn parse_playlist(data: &Value, browse_id: &str) -> Value {
     let h = responsive_header(data);
     let shelf =
         first(data, "musicPlaylistShelfRenderer").or_else(|| first(data, "musicShelfRenderer"));
@@ -977,14 +900,7 @@ pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
     } else {
         first(data, "continuationItems")
             .or_else(|| {
-                dig(
-                    data,
-                    &[
-                        "continuationContents",
-                        "musicPlaylistShelfContinuation",
-                        "contents",
-                    ],
-                )
+                data.pointer("/continuationContents/musicPlaylistShelfContinuation/contents")
             })
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice)
@@ -1017,7 +933,7 @@ pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
     let mut author = text(h.and_then(|v| v.get("straplineTextOne")));
     if author.is_empty() {
         author = h
-            .and_then(|v| dig(v, &["facepile", "avatarStackViewModel", "text", "content"]))
+            .and_then(|v| v.pointer("/facepile/avatarStackViewModel/text/content"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
@@ -1026,7 +942,7 @@ pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
     json!({
         "kind": "playlist",
         "title": text(h.and_then(|v| v.get("title"))),
-        "subtitle": join_segments(runs(h.and_then(|v| v.get("secondSubtitle").or_else(|| v.get("subtitle"))))),
+        "subtitle": join_segments(arr(h.and_then(|v| v.get("secondSubtitle").or_else(|| v.get("subtitle"))), "runs")),
         "author": author,
         "thumb": best_thumb(thumbs_of(h.and_then(|v| v.get("thumbnail"))), 544),
         "playlistId": playlist_id,
@@ -1036,33 +952,26 @@ pub fn parse_playlist(data: &Value, browse_id: &str) -> Value {
     })
 }
 
-pub fn parse_artist(data: &Value) -> Value {
+fn parse_artist(data: &Value) -> Value {
     let h = first(data, "musicImmersiveHeaderRenderer")
         .or_else(|| first(data, "musicVisualHeaderRenderer"))
         .or_else(|| responsive_header(data));
 
-    let btn_ep = |btn: &str, key: &str| {
-        h.and_then(|v| dig(v, &[btn, "buttonRenderer", "navigationEndpoint", key]))
-    };
-    let shuffle = btn_ep("playButton", "watchEndpoint")
+    let btn_ep = |ptr: &str| h.and_then(|v| v.pointer(ptr));
+    let shuffle = btn_ep("/playButton/buttonRenderer/navigationEndpoint/watchEndpoint")
         .and_then(endpoint_ref)
         .unwrap_or(Value::Null);
-    let radio = btn_ep("startRadioButton", "watchEndpoint")
-        .or_else(|| btn_ep("startRadioButton", "watchPlaylistEndpoint"))
+    let radio = btn_ep("/startRadioButton/buttonRenderer/navigationEndpoint/watchEndpoint")
+        .or_else(|| {
+            btn_ep("/startRadioButton/buttonRenderer/navigationEndpoint/watchPlaylistEndpoint")
+        })
         .and_then(endpoint_ref)
         .unwrap_or(Value::Null);
 
     let mut subtitle = text(h.and_then(|v| v.get("monthlyListenerCount")));
     if subtitle.is_empty() {
         subtitle = text(h.and_then(|v| {
-            dig(
-                v,
-                &[
-                    "subscriptionButton",
-                    "subscribeButtonRenderer",
-                    "subscriberCountText",
-                ],
-            )
+            v.pointer("/subscriptionButton/subscribeButtonRenderer/subscriberCountText")
         }));
     }
 
@@ -1109,10 +1018,8 @@ fn parse_tracks(raw_list: &[Value], thumb_px: u32) -> Vec<Track> {
 pub fn parse_watch_info(data: &Value) -> WatchInfo {
     let lyrics_id = collect(data, "tabRenderer")
         .into_iter()
-        .filter(|tab| tab.get("unselectable").and_then(Value::as_bool) != Some(true))
-        .filter_map(|tab| {
-            dig(tab, &["endpoint", "browseEndpoint", "browseId"]).and_then(Value::as_str)
-        })
+        .filter(|tab| tab["unselectable"].as_bool() != Some(true))
+        .filter_map(|tab| tab.pointer("/endpoint/browseEndpoint/browseId")?.as_str())
         .find(|bid| bid.starts_with("MPLYt"))
         .unwrap_or("")
         .to_string();
@@ -1127,7 +1034,7 @@ pub fn parse_watch_info(data: &Value) -> WatchInfo {
 }
 
 pub fn parse_queue_page(data: &Value) -> (Vec<Track>, String) {
-    let c = dig(data, &["continuationContents", "playlistPanelContinuation"]);
+    let c = data.pointer("/continuationContents/playlistPanelContinuation");
     (
         parse_tracks(arr(c, "contents"), 120),
         c.map_or_default(continuation_of),
@@ -1146,8 +1053,8 @@ pub fn parse_lyrics(timed_data: Option<&Value>, plain_data: Option<&Value>) -> V
     if let Some(timed) = timed_data.and_then(|td| first(td, "timedLyricsData")) {
         let rows = arr(Some(timed), "timedLyricsData");
         if !rows.is_empty() {
-            let ms = |row: &Value, key: &str| {
-                dig(row, &["cueRange", key])
+            let ms = |row: &Value, ptr: &str| {
+                row.pointer(ptr)
                     .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
                     .unwrap_or(0)
             };
@@ -1155,8 +1062,8 @@ pub fn parse_lyrics(timed_data: Option<&Value>, plain_data: Option<&Value>) -> V
                 .iter()
                 .map(|row| {
                     (
-                        ms(row, "startTimeMilliseconds"),
-                        ms(row, "endTimeMilliseconds"),
+                        ms(row, "/cueRange/startTimeMilliseconds"),
+                        ms(row, "/cueRange/endTimeMilliseconds"),
                         s(row, "lyricLine"),
                     )
                 })
@@ -1210,32 +1117,23 @@ pub fn parse_account_channels(data: &Value) -> Vec<AccountChannel> {
         if name.is_empty() {
             continue;
         }
-        let page_id = dig(
-            item,
-            &[
-                "serviceEndpoint",
-                "selectActiveIdentityEndpoint",
-                "supportedTokens",
-            ],
-        )
-        .and_then(Value::as_array)
-        .and_then(|tokens| {
-            tokens
-                .iter()
-                .find_map(|tok| dig(tok, &["pageIdToken", "pageId"]).and_then(Value::as_str))
-        })
-        .unwrap_or("")
-        .to_string();
+        let page_id = item
+            .pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")
+            .and_then(Value::as_array)
+            .and_then(|tokens| {
+                tokens
+                    .iter()
+                    .find_map(|tok| tok.pointer("/pageIdToken/pageId")?.as_str())
+            })
+            .unwrap_or("")
+            .to_string();
         if seen.insert(format!("{name}:{page_id}")) {
             out.push(AccountChannel {
                 name,
                 handle: text(item.get("channelHandle")),
                 avatar: best_thumb(thumbs_of(item.get("accountPhoto")), 64),
                 page_id,
-                selected: item
-                    .get("isSelected")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                selected: item["isSelected"].as_bool().unwrap_or(false),
             });
         }
     }

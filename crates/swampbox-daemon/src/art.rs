@@ -6,11 +6,11 @@ use std::time::{Duration, SystemTime};
 use log::{debug, warn};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
-use swampbox_core::ART_ALLOWED_HOSTS;
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
+use swampbox_core::{ART_ALLOWED_HOSTS, sha1_hex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Semaphore, watch};
 use url::Url;
 
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
@@ -29,8 +29,8 @@ struct ArtCacheInner {
     dir: PathBuf,
     max_bytes: u64,
     client: reqwest::Client,
-    semaphore: Arc<Semaphore>,
-    in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    semaphore: Semaphore,
+    in_flight: Mutex<HashMap<String, watch::Receiver<bool>>>,
     base_url: String,
 }
 
@@ -45,15 +45,14 @@ impl ArtCache {
         tokio::fs::create_dir_all(&dir).await?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let base_url = format!("http://{addr}");
+        let base_url = format!("http://{}", listener.local_addr()?);
 
         let cache = Self {
             inner: Arc::new(ArtCacheInner {
                 dir,
                 max_bytes,
                 client,
-                semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
+                semaphore: Semaphore::new(max_concurrency.max(1)),
                 in_flight: Mutex::new(HashMap::new()),
                 base_url,
             }),
@@ -97,7 +96,6 @@ impl ArtCache {
     }
 
     /// Build a loopback proxy URL for an allowlisted remote HTTPS artwork URL.
-    /// Also re-proxies loopback `/art?u=` URLs from previous daemon runs (different ephemeral port).
     pub fn proxy_url(&self, remote: &str) -> Option<String> {
         let unwrapped = Self::unwrap_proxy_url(remote);
         validate_art_url(&unwrapped).ok()?;
@@ -105,8 +103,7 @@ impl ArtCache {
         Some(format!("{}/art?u={encoded}", self.inner.base_url))
     }
 
-    /// Recursively rewrite allowlisted remote image URLs in JSON payloads (`thumb`, `avatar`, etc.)
-    /// so QML `Image` loads exclusively from our loopback cache.
+    /// Recursively rewrite allowlisted remote image URLs in JSON payloads (`thumb`, `avatar`, etc.).
     pub fn rewrite_json(&self, value: &mut Value) {
         match value {
             Value::Object(map) => {
@@ -136,42 +133,39 @@ impl ArtCache {
         let candidate = Self::unwrap_proxy_url(raw_url);
         let parsed = validate_art_url(&candidate)?;
         let normalized = parsed.as_str();
-        let key = cache_key(normalized);
+        let key = sha1_hex(normalized.as_bytes());
         let path = self.inner.dir.join(&key);
 
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Ok(path);
         }
 
-        // Singleflight: if another task is already fetching this exact key, wait for it.
-        loop {
+        // Singleflight using watch::channel so waiters never miss completion signals.
+        let done_tx = loop {
             let existing = {
                 let mut map = self.inner.in_flight.lock().await;
-                if let Some(notify) = map.get(&key) {
-                    Some(Arc::clone(notify))
+                if let Some(rx) = map.get(&key) {
+                    Err(rx.clone())
                 } else {
-                    map.insert(key.clone(), Arc::new(Notify::new()));
-                    None
+                    let (tx, rx) = watch::channel(false);
+                    map.insert(key.clone(), rx);
+                    Ok(tx)
                 }
             };
-
-            if let Some(notify) = existing {
-                notify.notified().await;
-                if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                    return Ok(path);
+            match existing {
+                Ok(tx) => break tx,
+                Err(mut rx) => {
+                    let _ = rx.wait_for(|&done| done).await;
+                    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                        return Ok(path);
+                    }
                 }
-                // Previous attempt failed; retry once as leader.
-                continue;
             }
-            break;
-        }
+        };
 
         let fetch_result = self.download_and_store(normalized, &path).await;
-
-        // Wake any waiters regardless of success/failure.
-        if let Some(notify) = self.inner.in_flight.lock().await.remove(&key) {
-            notify.notify_waiters();
-        }
+        self.inner.in_flight.lock().await.remove(&key);
+        let _ = done_tx.send(true);
 
         fetch_result?;
         let cache_clone = self.clone();
@@ -196,16 +190,13 @@ impl ArtCache {
     }
 
     async fn download_and_store(&self, url: &str, path: &Path) -> Result<()> {
+        let err = |msg: String| SwampboxError::new(ErrorCode::ArtFailed, msg);
         let _permit = self
             .inner
             .semaphore
             .acquire()
             .await
-            .map_err(|_| SwampboxError::new(ErrorCode::ArtFailed, "semaphore closed"))?;
-
-        if tokio::fs::try_exists(path).await.unwrap_or(false) {
-            return Ok(());
-        }
+            .map_err(|_| err("semaphore closed".into()))?;
 
         let resp = self
             .inner
@@ -218,34 +209,24 @@ impl ArtCache {
             )
             .send()
             .await
-            .map_err(|e| SwampboxError::new(ErrorCode::ArtFailed, format!("fetch failed: {e}")))?;
+            .map_err(|e| err(format!("fetch failed: {e}")))?;
 
         if !resp.status().is_success() {
-            return Err(SwampboxError::new(
-                ErrorCode::ArtFailed,
-                format!("upstream HTTP {}", resp.status()),
-            ));
+            return Err(err(format!("upstream HTTP {}", resp.status())));
         }
-
-        if let Some(len) = resp.content_length()
-            && len as usize > MAX_ART_BYTES
+        if resp
+            .content_length()
+            .is_some_and(|len| len as usize > MAX_ART_BYTES)
         {
-            return Err(SwampboxError::new(
-                ErrorCode::ArtFailed,
-                "artwork exceeds size limit",
-            ));
+            return Err(err("artwork exceeds size limit".into()));
         }
 
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| SwampboxError::new(ErrorCode::ArtFailed, format!("read body: {e}")))?;
-
+            .map_err(|e| err(format!("read body: {e}")))?;
         if bytes.is_empty() || bytes.len() > MAX_ART_BYTES {
-            return Err(SwampboxError::new(
-                ErrorCode::ArtFailed,
-                "artwork body invalid size",
-            ));
+            return Err(err("artwork body invalid size".into()));
         }
 
         let tmp = path.with_extension("tmp");
@@ -260,14 +241,19 @@ impl ArtCache {
 
         let mut entries = tokio::fs::read_dir(&self.inner.dir).await?;
         while let Some(entry) = entries.next_entry().await? {
-            let meta = match entry.metadata().await {
-                Ok(m) if m.is_file() => m,
-                _ => continue,
+            let Ok(meta) = entry.metadata().await else {
+                continue;
             };
+            if !meta.is_file() {
+                continue;
+            }
             let len = meta.len();
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             total = total.saturating_add(len);
-            files.push((entry.path(), len, modified));
+            files.push((
+                entry.path(),
+                len,
+                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            ));
         }
 
         if total <= self.inner.max_bytes {
@@ -309,10 +295,6 @@ pub fn validate_art_url(raw: &str) -> Result<Url> {
     Ok(parsed)
 }
 
-fn cache_key(url: &str) -> String {
-    swampbox_core::sha1_hex(url.as_bytes())
-}
-
 fn sniff_content_type(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         "image/png"
@@ -332,7 +314,6 @@ async fn handle_http_connection(mut stream: TcpStream, cache: ArtCache) -> std::
         return Ok(());
     }
 
-    // Drain remaining request headers (capped to avoid abuse).
     let mut header_line = String::new();
     for _ in 0..64 {
         header_line.clear();
@@ -342,23 +323,21 @@ async fn handle_http_connection(mut stream: TcpStream, cache: ArtCache) -> std::
         }
     }
 
+    let socket = reader.into_inner();
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
 
     if method != "GET" && method != "HEAD" {
-        return write_http_error(reader.into_inner(), 405, "Method Not Allowed").await;
+        return write_http_error(socket, 405, "Method Not Allowed").await;
     }
-
     let Some(raw_query) = target.strip_prefix("/art?u=") else {
-        return write_http_error(reader.into_inner(), 404, "Not Found").await;
+        return write_http_error(socket, 404, "Not Found").await;
     };
-
     let Ok(decoded_url) = percent_decode_str(raw_query).decode_utf8() else {
-        return write_http_error(reader.into_inner(), 400, "Bad Request").await;
+        return write_http_error(socket, 400, "Bad Request").await;
     };
 
-    let socket = reader.into_inner();
     match cache.fetch_to_disk(&decoded_url).await {
         Ok(path) => match tokio::fs::read(&path).await {
             Ok(bytes) => {
@@ -420,7 +399,7 @@ mod tests {
         .unwrap();
 
         let remote = "https://lh3.googleusercontent.com/test-cover=w240-h240";
-        let key = cache_key(remote);
+        let key = sha1_hex(remote.as_bytes());
         let fake_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         tokio::fs::write(tmp.path().join(&key), fake_png)
             .await
@@ -445,7 +424,6 @@ mod tests {
         assert_eq!(resp.headers()["content-type"], "image/png");
         assert_eq!(resp.bytes().await.unwrap().as_ref(), &fake_png);
 
-        // Unwrapping our own loopback proxy URL resolves directly to the local disk file.
         let disk_path = cache.fetch_to_disk(proxied).await.unwrap();
         assert_eq!(disk_path, tmp.path().join(&key));
 

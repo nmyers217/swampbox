@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use log::{debug, info, warn};
 use reqwest::header;
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use tokio::sync::{Mutex, oneshot};
@@ -36,9 +35,7 @@ if (typeof globalThis.structuredClone === 'undefined') {
     if (val instanceof RegExp) return new RegExp(val.source, val.flags);
     if (val instanceof Date) return new Date(val.getTime());
     const out = {};
-    for (const k of Object.keys(val)) {
-      out[k] = structuredClone(val[k]);
-    }
+    for (const k of Object.keys(val)) out[k] = structuredClone(val[k]);
     return out;
   };
 }
@@ -53,29 +50,21 @@ globalThis.require = (m) => __l[m];
 const BOOTSTRAP_HANDLER_JS: &str = r"
 const __jsc = jsc.default || jsc;
 let __preprocessed = '';
-let __loadedKey = '';
 
 globalThis.__swampbox_handle = function(rawReq) {
   try {
     const req = JSON.parse(rawReq);
     if (req.op === 'preprocess') {
-      const res = __jsc({
-        type: 'player',
-        player: req.player,
-        requests: [],
-        output_preprocessed: true,
-      });
+      const res = __jsc({ type: 'player', player: req.player, requests: [], output_preprocessed: true });
       if (res.type !== 'result' || !res.preprocessed_player) {
         return JSON.stringify({ ok: false, error: res.error || 'preprocess failed' });
       }
       __preprocessed = res.preprocessed_player;
-      __loadedKey = req.cache_key || '';
       return JSON.stringify({ ok: true, preprocessed: __preprocessed });
     }
     if (req.op === 'solve') {
       if (typeof req.preprocessed === 'string' && req.preprocessed.length > 0) {
         __preprocessed = req.preprocessed;
-        __loadedKey = req.cache_key || '';
       }
       if (!__preprocessed) {
         return JSON.stringify({ ok: false, error: 'no preprocessed player loaded' });
@@ -83,16 +72,11 @@ globalThis.__swampbox_handle = function(rawReq) {
       const requests = [];
       if (req.n) requests.push({ type: 'n', challenges: [req.n] });
       if (req.sig) requests.push({ type: 'sig', challenges: [req.sig] });
-      const res = __jsc({
-        type: 'preprocessed',
-        preprocessed_player: __preprocessed,
-        requests,
-      });
+      const res = __jsc({ type: 'preprocessed', preprocessed_player: __preprocessed, requests });
       if (res.type !== 'result') {
         return JSON.stringify({ ok: false, error: res.error || 'solve failed' });
       }
-      let outN = null;
-      let outSig = null;
+      let outN = null, outSig = null;
       for (const item of (res.responses || [])) {
         if (item.type === 'result' && item.data) {
           if (req.n && item.data[req.n]) outN = item.data[req.n];
@@ -105,19 +89,19 @@ globalThis.__swampbox_handle = function(rawReq) {
     }
     return JSON.stringify({ ok: false, error: 'unknown op' });
   } catch (err) {
-    const msg = err && err.message ? err.message : String(err);
-    return JSON.stringify({ ok: false, error: msg });
+    return JSON.stringify({ ok: false, error: err && err.message ? err.message : String(err) });
   }
 };
 ";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PlayerMeta {
     pub js_hash: String,
     pub sts: u64,
     pub preprocessed_path: PathBuf,
 }
 
+#[derive(Debug)]
 struct CachedMeta {
     meta: PlayerMeta,
     checked_at: Instant,
@@ -138,6 +122,20 @@ enum WorkerJob {
     },
 }
 
+impl WorkerJob {
+    fn fail(self, msg: String) {
+        let err = SwampboxError::new(ErrorCode::AudioFailed, msg);
+        match self {
+            Self::Preprocess { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::Solve { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+}
+
 /// Official `yt-dlp/ejs` solver driven by an embedded, idle-exiting QuickJS (`rquickjs`) thread.
 /// Zero Node.js, zero Python, zero `yt-dlp` CLI, and 0 MB JS heap 30s after the last track solve.
 #[derive(Debug, Clone)]
@@ -145,15 +143,6 @@ pub struct EjsSolver {
     cache_dir: PathBuf,
     meta: Arc<Mutex<Option<CachedMeta>>>,
     worker_tx: Arc<StdMutex<Option<mpsc::Sender<WorkerJob>>>>,
-}
-
-impl std::fmt::Debug for CachedMeta {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CachedMeta")
-            .field("js_hash", &self.meta.js_hash)
-            .field("sts", &self.meta.sts)
-            .finish_non_exhaustive()
-    }
 }
 
 impl EjsSolver {
@@ -208,17 +197,18 @@ impl EjsSolver {
         })?;
         let js_hash = extract_player_hash(&js_path);
         let pre_path = self.cache_dir.join(format!("{js_hash}.pre.js"));
-        let meta_path = self.cache_dir.join(format!("{js_hash}.meta.json"));
+        let sts_path = self.cache_dir.join(format!("{js_hash}.sts"));
 
-        // Fast path: already preprocessed this exact base.js version on disk!
         if pre_path.is_file()
-            && let Ok(raw_meta) = fs::read_to_string(&meta_path)
-            && let Ok(saved) = serde_json::from_str::<PlayerMeta>(&raw_meta)
+            && let Ok(raw_sts) = fs::read_to_string(&sts_path)
+            && let Ok(sts) = raw_sts.trim().parse::<u64>()
         {
-            debug!(
-                "reusing disk-cached preprocessed player {js_hash} (sts={})",
-                saved.sts
-            );
+            debug!("reusing disk-cached preprocessed player {js_hash} (sts={sts})");
+            let saved = PlayerMeta {
+                js_hash,
+                sts,
+                preprocessed_path: pre_path,
+            };
             *self.meta.lock().await = Some(CachedMeta {
                 meta: saved.clone(),
                 checked_at: Instant::now(),
@@ -246,35 +236,28 @@ impl EjsSolver {
             })?;
 
         let sts = extract_sts(&base_js).unwrap_or(20000);
-        let preprocessed = self.preprocess_player(js_hash.clone(), base_js).await?;
+        let preprocessed = self
+            .run_job(Duration::from_secs(45), "preprocess", |reply| {
+                WorkerJob::Preprocess {
+                    cache_key: js_hash.clone(),
+                    player_js: base_js,
+                    reply,
+                }
+            })
+            .await?;
         fs::write(&pre_path, &preprocessed)?;
+        let _ = fs::write(&sts_path, sts.to_string());
 
         let meta = PlayerMeta {
             js_hash,
             sts,
             preprocessed_path: pre_path,
         };
-        let _ = fs::write(&meta_path, serde_json::to_vec(&meta)?);
         *self.meta.lock().await = Some(CachedMeta {
             meta: meta.clone(),
             checked_at: Instant::now(),
         });
         Ok(meta)
-    }
-
-    async fn preprocess_player(&self, cache_key: String, player_js: String) -> Result<String> {
-        let (tx, rx) = oneshot::channel();
-        self.dispatch(WorkerJob::Preprocess {
-            cache_key,
-            player_js,
-            reply: tx,
-        })?;
-        tokio::time::timeout(Duration::from_secs(45), rx)
-            .await
-            .map_err(|_| SwampboxError::new(ErrorCode::AudioFailed, "ejs preprocess timed out"))?
-            .map_err(|_| {
-                SwampboxError::new(ErrorCode::AudioFailed, "ejs worker exited unexpectedly")
-            })?
     }
 
     /// Solve `n` and/or `sig` challenges using the embedded QuickJS worker.
@@ -287,17 +270,27 @@ impl EjsSolver {
         if n_val.is_none() && sig_val.is_none() {
             return Ok((None, None));
         }
-        let (tx, rx) = oneshot::channel();
-        self.dispatch(WorkerJob::Solve {
+        self.run_job(Duration::from_secs(20), "solve", |reply| WorkerJob::Solve {
             cache_key: meta.js_hash.clone(),
             preprocessed_path: meta.preprocessed_path.clone(),
             n_val: n_val.map(str::to_string),
             sig_val: sig_val.map(str::to_string),
-            reply: tx,
-        })?;
-        tokio::time::timeout(Duration::from_secs(20), rx)
+            reply,
+        })
+        .await
+    }
+
+    async fn run_job<T>(
+        &self,
+        limit: Duration,
+        op: &str,
+        make: impl FnOnce(oneshot::Sender<Result<T>>) -> WorkerJob,
+    ) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.dispatch(make(tx))?;
+        tokio::time::timeout(limit, rx)
             .await
-            .map_err(|_| SwampboxError::new(ErrorCode::AudioFailed, "ejs solve timed out"))?
+            .map_err(|_| SwampboxError::new(ErrorCode::AudioFailed, format!("ejs {op} timed out")))?
             .map_err(|_| {
                 SwampboxError::new(ErrorCode::AudioFailed, "ejs worker exited unexpectedly")
             })?
@@ -309,23 +302,15 @@ impl EjsSolver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let Some(tx) = guard.as_ref() {
-            match tx.send(job) {
+        let unsent = match guard.as_ref() {
+            Some(tx) => match tx.send(job) {
                 Ok(()) => return Ok(()),
-                Err(mpsc::SendError(unsent)) => {
-                    *guard = None;
-                    let new_tx = spawn_quickjs_worker()?;
-                    new_tx.send(unsent).map_err(|_| {
-                        SwampboxError::new(ErrorCode::AudioFailed, "ejs worker failed to start")
-                    })?;
-                    *guard = Some(new_tx);
-                    return Ok(());
-                }
-            }
-        }
-
+                Err(mpsc::SendError(j)) => j,
+            },
+            None => job,
+        };
         let new_tx = spawn_quickjs_worker()?;
-        new_tx.send(job).map_err(|_| {
+        new_tx.send(unsent).map_err(|_| {
             SwampboxError::new(ErrorCode::AudioFailed, "ejs worker failed to start")
         })?;
         *guard = Some(new_tx);
@@ -355,19 +340,8 @@ fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
             Ok(engine) => engine,
             Err(err) => {
                 warn!("failed to initialize embedded QuickJS EJS engine: {err}");
-                // Drain any already-queued job so callers receive the real error immediately.
                 while let Ok(job) = rx.try_recv() {
-                    let msg = err.to_string();
-                    match job {
-                        WorkerJob::Preprocess { reply, .. } => {
-                            let _ =
-                                reply.send(Err(SwampboxError::new(ErrorCode::AudioFailed, msg)));
-                        }
-                        WorkerJob::Solve { reply, .. } => {
-                            let _ =
-                                reply.send(Err(SwampboxError::new(ErrorCode::AudioFailed, msg)));
-                        }
-                    }
+                    job.fail(err.to_string());
                 }
                 return;
             }
@@ -382,9 +356,9 @@ fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
                     reply,
                 }) => {
                     let started = Instant::now();
-                    let res = engine.preprocess(&cache_key, &player_js);
+                    let res = engine.preprocess(&player_js);
                     drop(player_js);
-                    engine.gc();
+                    engine.runtime.run_gc();
                     trim_heap();
                     if res.is_ok() {
                         loaded_key = cache_key;
@@ -418,13 +392,12 @@ fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
                         }
                     };
                     let res = engine.solve(
-                        &cache_key,
                         preprocessed.as_deref(),
                         n_val.as_deref(),
                         sig_val.as_deref(),
                     );
                     drop(preprocessed);
-                    engine.gc();
+                    engine.runtime.run_gc();
                     trim_heap();
                     if res.is_ok() {
                         loaded_key = cache_key;
@@ -442,7 +415,6 @@ fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
             }
         }
     }
-    // Explicitly return freed QuickJS heap pages to the OS after Runtime/Context drop.
     trim_heap();
 }
 
@@ -452,10 +424,6 @@ struct QuickJsEngine {
 }
 
 impl QuickJsEngine {
-    fn gc(&self) {
-        self.runtime.run_gc();
-    }
-
     fn new() -> Result<Self> {
         let runtime = Runtime::new().map_err(|e| {
             SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs runtime: {e}"))
@@ -509,24 +477,19 @@ impl QuickJsEngine {
         let val: Value = serde_json::from_str(&raw_resp).map_err(|e| {
             SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs json: {e}"))
         })?;
-        if val.get("ok").and_then(Value::as_bool) == Some(true) {
+        if val["ok"].as_bool() == Some(true) {
             return Ok(val);
         }
-        let err_msg = val
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("ejs solve failed");
-        Err(SwampboxError::new(ErrorCode::AudioFailed, err_msg))
+        Err(SwampboxError::new(
+            ErrorCode::AudioFailed,
+            val["error"].as_str().unwrap_or("ejs solve failed"),
+        ))
     }
 
-    fn preprocess(&self, cache_key: &str, player_js: &str) -> Result<String> {
-        let resp = self.call_handler(&json!({
-            "op": "preprocess",
-            "cache_key": cache_key,
-            "player": player_js,
-        }))?;
-        resp.get("preprocessed")
-            .and_then(Value::as_str)
+    fn preprocess(&self, player_js: &str) -> Result<String> {
+        let resp = self.call_handler(&json!({ "op": "preprocess", "player": player_js }))?;
+        resp["preprocessed"]
+            .as_str()
             .map(str::to_string)
             .ok_or_else(|| {
                 SwampboxError::new(
@@ -538,21 +501,20 @@ impl QuickJsEngine {
 
     fn solve(
         &self,
-        cache_key: &str,
         preprocessed: Option<&str>,
         n_val: Option<&str>,
         sig_val: Option<&str>,
     ) -> Result<(Option<String>, Option<String>)> {
         let resp = self.call_handler(&json!({
             "op": "solve",
-            "cache_key": cache_key,
             "preprocessed": preprocessed,
             "n": n_val,
             "sig": sig_val,
         }))?;
-        let out_n = resp.get("n").and_then(Value::as_str).map(str::to_string);
-        let out_sig = resp.get("sig").and_then(Value::as_str).map(str::to_string);
-        Ok((out_n, out_sig))
+        Ok((
+            resp["n"].as_str().map(str::to_string),
+            resp["sig"].as_str().map(str::to_string),
+        ))
     }
 }
 
@@ -614,19 +576,13 @@ mod tests {
             _result.sig = (val) => val.split('').reverse().join('');
         ";
         let (out_n, out_sig) = engine
-            .solve(
-                "test-key",
-                Some(mock_preprocessed),
-                Some("abc123"),
-                Some("xyz"),
-            )
+            .solve(Some(mock_preprocessed), Some("abc123"), Some("xyz"))
             .expect("QuickJS should solve n and sig challenges");
         assert_eq!(out_n.as_deref(), Some("solved_n_abc123"));
         assert_eq!(out_sig.as_deref(), Some("zyx"));
 
-        // Second call reuses cached preprocessed player inside QuickJS without re-sending it.
         let (out_n2, out_sig2) = engine
-            .solve("test-key", None, Some("second"), None)
+            .solve(None, Some("second"), None)
             .expect("QuickJS should reuse cached preprocessed player");
         assert_eq!(out_n2.as_deref(), Some("solved_n_second"));
         assert_eq!(out_sig2, None);

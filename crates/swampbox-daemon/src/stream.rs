@@ -6,27 +6,44 @@ use log::{debug, warn};
 use reqwest::header;
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
+use swampbox_core::model::{Track, TrackRef};
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::auth::{AuthStore, CHROME_UA, YTM_ORIGIN};
+use crate::auth::CHROME_UA;
 use crate::ejs::EjsSolver;
+use crate::innertube::InnerTube;
 
 const CACHE_TTL: Duration = Duration::from_mins(30);
 const MAX_CACHE_ENTRIES: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
-    pub video_id: String,
     pub url: String,
     pub user_agent: String,
     pub itag: u32,
-    pub bitrate: u64,
     pub mime: String,
     pub duration_secs: f64,
     pub loudness_db: Option<f64>,
     pub title: String,
     pub author: String,
+}
+
+impl ResolvedStream {
+    pub fn backfill_track(&self, track: &mut Track) {
+        if track.title.is_empty() && !self.title.is_empty() {
+            track.title.clone_from(&self.title);
+        }
+        if track.artists.is_empty() && !self.author.is_empty() {
+            track.artists.push(TrackRef {
+                name: self.author.clone(),
+                id: String::new(),
+            });
+        }
+        if track.duration <= 0.0 && self.duration_secs > 0.0 {
+            track.duration = self.duration_secs;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,68 +52,52 @@ struct CachedStream {
     fetched_at: Instant,
 }
 
+struct FallbackProfile {
+    name: &'static str,
+    version: &'static str,
+    make: &'static str,
+    model: &'static str,
+    os: &'static str,
+    os_ver: &'static str,
+    ua: &'static str,
+}
+
+const FALLBACK_PROFILES: &[FallbackProfile] = &[
+    FallbackProfile {
+        name: "IOS",
+        version: "20.10.4",
+        make: "Apple",
+        model: "iPhone16,2",
+        os: "iPhone",
+        os_ver: "18.3.0.22D63",
+        ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_0 like Mac OS X)",
+    },
+    FallbackProfile {
+        name: "ANDROID_VR",
+        version: "1.60.19",
+        make: "Oculus",
+        model: "Quest 3",
+        os: "Android",
+        os_ver: "12L",
+        ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    },
+];
+
 /// YouTube Music audio stream resolver:
 /// - Primary: authenticated `WEB_REMIX` + official `yt-dlp/ejs` (`n` + `sig` solver) → full Premium
-///   Opus (`itag=774`) / AAC (`itag=141`), ~200–250 ms, zero 403s, zero Python.
+///   Opus (`itag=774`) / AAC (`itag=141`).
 /// - Fallback: unauthenticated `IOS` / `ANDROID_VR` direct-URL profiles.
 #[derive(Debug, Clone)]
 pub struct StreamResolver {
-    http: reqwest::Client,
-    auth: AuthStore,
+    innertube: InnerTube,
     ejs: EjsSolver,
     cache: Arc<Mutex<HashMap<String, CachedStream>>>,
 }
 
-struct ClientProfile {
-    label: &'static str,
-    user_agent: &'static str,
-    client_json: fn() -> Value,
-}
-
-fn ios_client() -> Value {
-    json!({
-        "clientName": "IOS",
-        "clientVersion": "20.10.4",
-        "deviceMake": "Apple",
-        "deviceModel": "iPhone16,2",
-        "osName": "iPhone",
-        "osVersion": "18.3.0.22D63",
-        "hl": "en",
-        "gl": "US"
-    })
-}
-
-fn android_vr_client() -> Value {
-    json!({
-        "clientName": "ANDROID_VR",
-        "clientVersion": "1.60.19",
-        "deviceMake": "Oculus",
-        "deviceModel": "Quest 3",
-        "osName": "Android",
-        "osVersion": "12L",
-        "hl": "en",
-        "gl": "US"
-    })
-}
-
-const FALLBACK_PROFILES: &[ClientProfile] = &[
-    ClientProfile {
-        label: "IOS",
-        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_0 like Mac OS X)",
-        client_json: ios_client,
-    },
-    ClientProfile {
-        label: "ANDROID_VR",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        client_json: android_vr_client,
-    },
-];
-
 impl StreamResolver {
-    pub fn new(http: reqwest::Client, auth: AuthStore, ejs: EjsSolver) -> Self {
+    pub fn new(innertube: InnerTube, ejs: EjsSolver) -> Self {
         Self {
-            http,
-            auth,
+            innertube,
             ejs,
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -121,46 +122,43 @@ impl StreamResolver {
             }
         }
 
-        // Primary path: authenticated WEB_REMIX + yt-dlp/ejs solver (gives full Premium Opus/AAC)
-        let mut last_err = match self.fetch_web_remix_ejs(video_id).await {
-            Ok(stream) => {
-                self.insert_cache(video_id, &stream).await;
-                return Ok(stream);
-            }
+        let mut last_err = String::new();
+        let resolved = match self.fetch_web_remix_ejs(video_id).await {
+            Ok(s) => Some(s),
             Err(e) => {
                 warn!("WEB_REMIX+EJS resolve failed for {video_id}: {e}");
-                e.message
+                last_err = e.message;
+                let mut found = None;
+                for profile in FALLBACK_PROFILES {
+                    match self.fetch_from_profile(video_id, profile).await {
+                        Ok(s) => {
+                            found = Some(s);
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "stream resolve ({}) failed for {video_id}: {err}",
+                                profile.name
+                            );
+                            last_err = err.message;
+                        }
+                    }
+                }
+                found
             }
         };
 
-        // Fallback path: unauthenticated direct-URL profiles
-        for profile in FALLBACK_PROFILES {
-            match self.fetch_from_profile(video_id, profile).await {
-                Ok(stream) => {
-                    self.insert_cache(video_id, &stream).await;
-                    return Ok(stream);
-                }
-                Err(e) => {
-                    warn!(
-                        "stream resolve ({}) failed for {video_id}: {e}",
-                        profile.label
-                    );
-                    last_err = e.message;
-                }
-            }
-        }
+        let Some(stream) = resolved else {
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                if last_err.is_empty() {
+                    format!("no playable audio stream for {video_id}")
+                } else {
+                    last_err
+                },
+            ));
+        };
 
-        Err(SwampboxError::new(
-            ErrorCode::AudioFailed,
-            if last_err.is_empty() {
-                format!("no playable audio stream for {video_id}")
-            } else {
-                last_err
-            },
-        ))
-    }
-
-    async fn insert_cache(&self, video_id: &str, stream: &ResolvedStream) {
         let mut guard = self.cache.lock().await;
         if guard.len() >= MAX_CACHE_ENTRIES {
             guard.retain(|_, v| v.fetched_at.elapsed() < CACHE_TTL);
@@ -175,80 +173,32 @@ impl StreamResolver {
                 fetched_at: Instant::now(),
             },
         );
-    }
-
-    async fn send_player_request(
-        &self,
-        req: reqwest::RequestBuilder,
-        body: &Value,
-        label: &str,
-    ) -> Result<Value> {
-        let resp = req.json(body).send().await.map_err(|e| {
-            SwampboxError::new(ErrorCode::AudioFailed, format!("{label} http: {e}"))
-        })?;
-        if !resp.status().is_success() {
-            return Err(SwampboxError::new(
-                ErrorCode::AudioFailed,
-                format!("{label} HTTP {}", resp.status().as_u16()),
-            ));
-        }
-        let val: Value = resp.json().await.map_err(|e| {
-            SwampboxError::new(ErrorCode::AudioFailed, format!("{label} json: {e}"))
-        })?;
-        let status = val
-            .pointer("/playabilityStatus/status")
-            .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN");
-        if status != "OK" {
-            let reason = val
-                .pointer("/playabilityStatus/reason")
-                .and_then(Value::as_str)
-                .unwrap_or(status);
-            return Err(SwampboxError::new(
-                ErrorCode::AudioFailed,
-                format!("{label} unplayable ({status}): {reason}"),
-            ));
-        }
-        Ok(val)
+        Ok(stream)
     }
 
     async fn fetch_web_remix_ejs(&self, video_id: &str) -> Result<ResolvedStream> {
-        let cookies = self.auth.cookie_header_for("music.youtube.com").await;
-        let meta = self.ejs.ensure_player(&self.http, &cookies).await?;
-
-        let req = self
+        let cookies = self
+            .innertube
             .auth
-            .apply_ytm_headers(
-                self.http
-                    .post(format!("{YTM_ORIGIN}/youtubei/v1/player?prettyPrint=false"))
-                    .timeout(Duration::from_secs(12))
-                    .header(header::CONTENT_TYPE, "application/json"),
-                true,
-            )
+            .cookie_header_for("music.youtube.com")
             .await;
+        let meta = self
+            .ejs
+            .ensure_player(&self.innertube.http, &cookies)
+            .await?;
 
         let body = json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB_REMIX",
-                    "clientVersion": "1.20250401.01.00",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
             "videoId": video_id,
             "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": meta.sts } },
             "contentCheckOk": true,
             "racyCheckOk": true
         });
-
-        let val = self.send_player_request(req, &body, "web player").await?;
-        let formats = val
-            .pointer("/streamingData/adaptiveFormats")
-            .and_then(Value::as_array)
-            .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "missing adaptiveFormats"))?;
-        let best = pick_best_audio_format(formats, false)
-            .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "no audio formats"))?;
+        let val = self
+            .innertube
+            .call("player", body, 12)
+            .await
+            .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, e.message))?;
+        let best = extract_best_format(&val, "web player", false)?;
 
         let (raw_url, sig_val, sp_name) = extract_cipher_or_url(best)?;
         let mut final_url = Url::parse(&raw_url).map_err(|e| {
@@ -281,10 +231,10 @@ impl StreamResolver {
             final_url.query_pairs_mut().append_pair(&sp_name, &new_sig);
         }
 
-        let stream = build_resolved_stream(video_id, &val, best, final_url.to_string(), CHROME_UA);
+        let stream = build_resolved_stream(&val, best, final_url.to_string(), CHROME_UA);
         debug!(
-            "resolved {video_id} via WEB_REMIX+EJS: itag={} bitrate={} mime={} loudness_db={:?}",
-            stream.itag, stream.bitrate, stream.mime, stream.loudness_db
+            "resolved {video_id} via WEB_REMIX+EJS: itag={} mime={} loudness_db={:?}",
+            stream.itag, stream.mime, stream.loudness_db
         );
         Ok(stream)
     }
@@ -292,55 +242,87 @@ impl StreamResolver {
     async fn fetch_from_profile(
         &self,
         video_id: &str,
-        profile: &ClientProfile,
+        p: &FallbackProfile,
     ) -> Result<ResolvedStream> {
         let body = json!({
-            "context": { "client": (profile.client_json)() },
+            "context": {
+                "client": {
+                    "clientName": p.name,
+                    "clientVersion": p.version,
+                    "deviceMake": p.make,
+                    "deviceModel": p.model,
+                    "osName": p.os,
+                    "osVersion": p.os_ver,
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true,
         });
-        let req = self
+        let resp = self
+            .innertube
             .http
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .timeout(Duration::from_secs(12))
-            .header(header::USER_AGENT, profile.user_agent)
-            .header(header::CONTENT_TYPE, "application/json");
+            .header(header::USER_AGENT, p.ua)
+            .header(header::CONTENT_TYPE, "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("player http: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("player HTTP {}", resp.status().as_u16()),
+            ));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("player json: {e}")))?;
+        let best = extract_best_format(&val, "player", true)?;
+        let url = best["url"].as_str().unwrap_or("").to_string();
 
-        let val = self.send_player_request(req, &body, "player").await?;
-        let formats = val
-            .pointer("/streamingData/adaptiveFormats")
-            .and_then(Value::as_array)
-            .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "missing adaptiveFormats"))?;
-        let best = pick_best_audio_format(formats, true)
-            .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "no direct audio URL"))?;
-        let url = best
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let stream = build_resolved_stream(video_id, &val, best, url, profile.user_agent);
+        let stream = build_resolved_stream(&val, best, url, p.ua);
         debug!(
-            "resolved {video_id} via {}: itag={} bitrate={} mime={} loudness_db={:?}",
-            profile.label, stream.itag, stream.bitrate, stream.mime, stream.loudness_db
+            "resolved {video_id} via {}: itag={} mime={} loudness_db={:?}",
+            p.name, stream.itag, stream.mime, stream.loudness_db
         );
         Ok(stream)
     }
 }
 
-fn extract_cipher_or_url(fmt: &Value) -> Result<(String, Option<String>, String)> {
-    if let Some(u) = fmt
-        .get("url")
+fn extract_best_format<'a>(val: &'a Value, label: &str, require_direct: bool) -> Result<&'a Value> {
+    let status = val
+        .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
-        .filter(|u| u.starts_with("https://"))
-    {
+        .unwrap_or("UNKNOWN");
+    if status != "OK" {
+        let reason = val
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or(status);
+        return Err(SwampboxError::new(
+            ErrorCode::AudioFailed,
+            format!("{label} unplayable ({status}): {reason}"),
+        ));
+    }
+    let formats = val
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "missing adaptiveFormats"))?;
+    pick_best_audio_format(formats, require_direct)
+        .ok_or_else(|| SwampboxError::new(ErrorCode::AudioFailed, "no audio formats"))
+}
+
+fn extract_cipher_or_url(fmt: &Value) -> Result<(String, Option<String>, String)> {
+    if let Some(u) = fmt["url"].as_str().filter(|u| u.starts_with("https://")) {
         return Ok((u.to_string(), None, "sig".to_string()));
     }
-    if let Some(cipher) = fmt.get("signatureCipher").and_then(Value::as_str) {
-        let mut raw_url = String::new();
-        let mut sig = None;
-        let mut sp = "sig".to_string();
+    if let Some(cipher) = fmt["signatureCipher"].as_str() {
+        let (mut raw_url, mut sig, mut sp) = (String::new(), None, "sig".to_string());
         for (k, v) in url::form_urlencoded::parse(cipher.as_bytes()) {
             match k.as_ref() {
                 "url" => raw_url = v.into_owned(),
@@ -360,60 +342,50 @@ fn extract_cipher_or_url(fmt: &Value) -> Result<(String, Option<String>, String)
 }
 
 fn build_resolved_stream(
-    video_id: &str,
     player: &Value,
     best: &Value,
     url: String,
     user_agent: &str,
 ) -> ResolvedStream {
-    let itag = best.get("itag").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let bitrate = best.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-    let mime = best
-        .get("mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("audio/webm")
-        .to_string();
     let duration_secs = player
         .pointer("/videoDetails/lengthSeconds")
         .and_then(|v| v.as_str()?.parse::<f64>().ok())
         .or_else(|| {
-            best.get("approxDurationMs")
-                .and_then(|v| v.as_str()?.parse::<f64>().ok())
+            best["approxDurationMs"]
+                .as_str()?
+                .parse::<f64>()
+                .ok()
                 .map(|ms| ms / 1000.0)
         })
         .unwrap_or(0.0);
-    let loudness_db = extract_loudness_db(player, best);
-    let title = player
-        .pointer("/videoDetails/title")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let author = player
-        .pointer("/videoDetails/author")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
 
     ResolvedStream {
-        video_id: video_id.to_string(),
         url,
         user_agent: user_agent.to_string(),
-        itag,
-        bitrate,
-        mime,
+        itag: best["itag"].as_u64().unwrap_or(0) as u32,
+        mime: best["mimeType"]
+            .as_str()
+            .unwrap_or("audio/webm")
+            .to_string(),
         duration_secs,
-        loudness_db,
-        title,
-        author,
+        loudness_db: extract_loudness_db(player, best),
+        title: player
+            .pointer("/videoDetails/title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        author: player
+            .pointer("/videoDetails/author")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
 /// Extract track loudness offset in dB relative to YouTube's target (-14 LUFS).
-/// Positive values indicate tracks louder than target (requiring attenuation);
-/// negative values indicate quieter tracks.
 fn extract_loudness_db(player: &Value, best: &Value) -> Option<f64> {
-    best.get("loudnessDb")
-        .and_then(Value::as_f64)
+    best["loudnessDb"]
+        .as_f64()
         .or_else(|| {
             player
                 .pointer("/playerConfig/audioConfig/loudnessDb")
@@ -439,23 +411,23 @@ fn pick_best_audio_format(formats: &[Value], require_direct_url: bool) -> Option
         .iter()
         .filter(|f| {
             let has_source = if require_direct_url {
-                f.get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(|u| u.starts_with("https://"))
+                f["url"].as_str().is_some_and(|u| u.starts_with("https://"))
             } else {
-                f.get("url").and_then(Value::as_str).is_some()
-                    || f.get("signatureCipher").and_then(Value::as_str).is_some()
+                f["url"].is_string() || f["signatureCipher"].is_string()
             };
             has_source
-                && f.get("mimeType")
-                    .and_then(Value::as_str)
+                && f["mimeType"]
+                    .as_str()
                     .is_some_and(|m| m.starts_with("audio/"))
         })
         .max_by_key(|f| {
-            let bitrate = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-            let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("");
-            let codec_bonus: u64 = if mime.contains("opus") { 20_000 } else { 0 };
-            bitrate.saturating_add(codec_bonus)
+            let bitrate = f["bitrate"].as_u64().unwrap_or(0);
+            let bonus = if f["mimeType"].as_str().unwrap_or("").contains("opus") {
+                20_000
+            } else {
+                0
+            };
+            bitrate.saturating_add(bonus)
         })
 }
 
@@ -470,11 +442,11 @@ mod tests {
             json!({"itag": 251, "bitrate": 135_000, "mimeType": "audio/webm; codecs=\"opus\"", "url": "https://example.com/opus"}),
             json!({"itag": 774, "bitrate": 395_000, "mimeType": "audio/webm; codecs=\"opus\"", "signatureCipher": "s=abc&sp=sig&url=https%3A%2F%2Fexample.com%2Fprem"}),
         ];
-        let direct = pick_best_audio_format(&formats, true).unwrap();
-        assert_eq!(direct.get("itag").and_then(Value::as_u64), Some(251));
-
-        let with_cipher = pick_best_audio_format(&formats, false).unwrap();
-        assert_eq!(with_cipher.get("itag").and_then(Value::as_u64), Some(774));
+        assert_eq!(pick_best_audio_format(&formats, true).unwrap()["itag"], 251);
+        assert_eq!(
+            pick_best_audio_format(&formats, false).unwrap()["itag"],
+            774
+        );
     }
 
     #[test]
@@ -507,8 +479,6 @@ mod tests {
             }
         });
         assert!((extract_loudness_db(&ios_player, &fmt_without).unwrap() - (-7.73)).abs() < 1e-6);
-
-        let empty = json!({});
-        assert_eq!(extract_loudness_db(&empty, &fmt_without), None);
+        assert_eq!(extract_loudness_db(&json!({}), &fmt_without), None);
     }
 }

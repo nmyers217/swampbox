@@ -14,7 +14,7 @@ use swampbox_core::config::{DaemonTuning, Paths, pick_browser};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::{
     AccountChannel, AccountSnapshot, EngineSnapshot, EngineStatus, EqConfig, QueueAddMode,
-    RepeatMode, StartConfig, Track, TrackRef, TransportAction,
+    RepeatMode, StartConfig, Track, TransportAction,
 };
 use swampbox_core::now_ms;
 use swampbox_core::protocol::{
@@ -124,7 +124,7 @@ impl EngineController {
         let auth = AuthStore::load(paths.data_dir.join("session.json"));
         let innertube = InnerTube::new(http.clone(), auth.clone());
         let ejs = EjsSolver::new(&paths.cache_dir);
-        let streams = StreamResolver::new(http.clone(), auth.clone(), ejs);
+        let streams = StreamResolver::new(innertube.clone(), ejs);
         let offline = OfflineStore::new(
             &paths.offline_cache_dir,
             tuning.offline_cache_max_bytes,
@@ -1024,18 +1024,7 @@ impl EngineController {
         {
             let mut st = self.0.state.write().await;
             if let Some(slot) = st.queue.items.get_mut(index) {
-                if slot.title.is_empty() && !resolved.title.is_empty() {
-                    slot.title.clone_from(&resolved.title);
-                }
-                if slot.artists.is_empty() && !resolved.author.is_empty() {
-                    slot.artists.push(TrackRef {
-                        name: resolved.author.clone(),
-                        id: String::new(),
-                    });
-                }
-                if slot.duration <= 0.0 && resolved.duration_secs > 0.0 {
-                    slot.duration = resolved.duration_secs;
-                }
+                resolved.backfill_track(slot);
             }
             st.pb.audio_itag = resolved.itag.to_string();
             st.pb.offline_playing = is_offline;

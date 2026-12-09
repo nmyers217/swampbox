@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use log::{debug, info, warn};
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::error::{Result, SwampboxError};
 use swampbox_core::model::Track;
+use swampbox_core::protocol::ServerEvent;
 use swampbox_core::{create_dir_0700, now_ms, write_json_0600};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, broadcast};
@@ -18,7 +19,6 @@ use tokio::task::JoinSet;
 
 use crate::art::ArtCache;
 use crate::stream::{ResolvedStream, StreamResolver};
-use swampbox_core::protocol::ServerEvent;
 
 const INDEX_VERSION: u32 = 1;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -31,7 +31,6 @@ pub struct OfflineTrackEntry {
     pub size_bytes: u64,
     pub mime: String,
     pub itag: u32,
-    pub bitrate: u64,
     pub duration_secs: f64,
     pub loudness_db: Option<f64>,
     pub downloaded_at_ms: u64,
@@ -78,7 +77,6 @@ impl Default for OfflineIndex {
 
 #[derive(Debug, Clone)]
 struct DownloadJob {
-    video_id: String,
     track: Track,
     direct_pin: bool,
 }
@@ -86,12 +84,9 @@ struct DownloadJob {
 #[derive(Debug, Default)]
 struct OfflineState {
     index: OfflineIndex,
-    /// Pending download queue (FIFO, deduplicated by `video_id`).
     pending: VecDeque<DownloadJob>,
-    /// Tracks currently being downloaded by worker tasks.
     active: HashMap<String, DownloadJob>,
-    /// Tracks that were directly pinned while awaiting download.
-    pending_direct_pins: HashSet<String>,
+    worker_running: bool,
     completed_in_batch: usize,
     total_in_batch: usize,
     failed_in_batch: usize,
@@ -123,8 +118,7 @@ impl OfflineState {
     }
 
     /// Remove audio files and index entries for tracks no longer referenced by any pin or collection.
-    fn gc_unreferenced(&mut self, tracks_dir: &Path) -> Vec<String> {
-        let mut removed = Vec::new();
+    fn gc_unreferenced(&mut self, tracks_dir: &Path) {
         let doomed: Vec<String> = self
             .index
             .tracks
@@ -144,23 +138,26 @@ impl OfflineState {
                         path.display()
                     );
                 }
-                removed.push(vid);
             }
         }
 
-        // Also drop pending jobs that are no longer needed.
         let collections_ref: HashSet<String> = self
             .index
             .collections
             .values()
             .flat_map(|c| c.track_ids.iter().cloned())
             .collect();
-        let direct_ref = self.pending_direct_pins.clone();
-        self.pending.retain(|job| {
-            direct_ref.contains(&job.video_id) || collections_ref.contains(&job.video_id)
-        });
+        self.pending
+            .retain(|job| job.direct_pin || collections_ref.contains(&job.track.video_id));
+    }
 
-        removed
+    fn claim_worker(&mut self) -> bool {
+        if self.worker_running || self.pending.is_empty() {
+            false
+        } else {
+            self.worker_running = true;
+            true
+        }
     }
 }
 
@@ -181,7 +178,6 @@ struct OfflineStoreInner {
     events_tx: broadcast::Sender<ServerEvent>,
     state: Mutex<OfflineState>,
     generation: AtomicU64,
-    worker_running: AtomicBool,
 }
 
 impl OfflineStore {
@@ -203,13 +199,29 @@ impl OfflineStore {
                 dir.display()
             );
         }
-        cleanup_part_files(&tracks_dir);
+        if let Ok(entries) = fs::read_dir(&tracks_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("part") {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
 
-        let mut index = load_index(&index_path);
-        let pruned = prune_missing_files(&mut index, &tracks_dir);
-        if pruned > 0 {
-            debug!("pruned {pruned} missing offline audio entries on startup");
-            let _ = save_index(&index_path, &index);
+        let mut index: OfflineIndex = fs::read_to_string(&index_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let before = index.tracks.len();
+        index
+            .tracks
+            .retain(|_, entry| tracks_dir.join(&entry.file_name).is_file());
+        if index.tracks.len() < before {
+            debug!(
+                "pruned {} missing offline audio entries on startup",
+                before - index.tracks.len()
+            );
+            let _ = write_json_0600(&index_path, &index, true);
         }
 
         Self {
@@ -227,7 +239,6 @@ impl OfflineStore {
                     ..OfflineState::default()
                 }),
                 generation: AtomicU64::new(1),
-                worker_running: AtomicBool::new(false),
             }),
         }
     }
@@ -240,19 +251,34 @@ impl OfflineStore {
         self.inner.max_bytes.load(Ordering::Relaxed)
     }
 
+    fn save_index(&self, index: &OfflineIndex) {
+        let _ = write_json_0600(&self.inner.index_path, index, true);
+    }
+
+    fn spawn_worker_if(&self, should_spawn: bool) {
+        if should_spawn {
+            let store = self.clone();
+            tokio::spawn(async move { store.run_worker().await });
+        }
+    }
+
     /// If `video_id` is cached locally and its file exists, return a `ResolvedStream`
     /// pointing to `file://<path>` for zero-network local playback.
     pub async fn get_playable(&self, video_id: &str) -> Option<ResolvedStream> {
-        let entry = {
-            let guard = self.inner.state.lock().await;
-            guard.index.tracks.get(video_id).cloned()?
-        };
+        let entry = self
+            .inner
+            .state
+            .lock()
+            .await
+            .index
+            .tracks
+            .get(video_id)
+            .cloned()?;
         let path = self.inner.tracks_dir.join(&entry.file_name);
         if !path.is_file() {
-            // File disappeared from disk; prune lazily.
             let mut guard = self.inner.state.lock().await;
             guard.index.tracks.remove(video_id);
-            let _ = save_index(&self.inner.index_path, &guard.index);
+            self.save_index(&guard.index);
             return None;
         }
         let author = entry
@@ -261,11 +287,9 @@ impl OfflineStore {
             .first()
             .map_or_default(|a| a.name.clone());
         Some(ResolvedStream {
-            video_id: video_id.to_string(),
             url: format!("file://{}", path.display()),
             user_agent: String::new(),
             itag: entry.itag,
-            bitrate: entry.bitrate,
             mime: entry.mime,
             duration_secs: if entry.duration_secs > 0.0 {
                 entry.duration_secs
@@ -279,48 +303,50 @@ impl OfflineStore {
     }
 
     pub async fn is_cached(&self, video_id: &str) -> bool {
-        let guard = self.inner.state.lock().await;
-        guard.index.tracks.contains_key(video_id)
+        self.inner
+            .state
+            .lock()
+            .await
+            .index
+            .tracks
+            .contains_key(video_id)
     }
 
     pub async fn pin_track(&self, track: Track) -> Result<Value> {
         if track.video_id.is_empty() {
             return Err(SwampboxError::bad_args("track missing videoId"));
         }
-        let vid = track.video_id.clone();
-        let mut need_worker = false;
-        {
+        let thumb = track.thumb.clone();
+        let spawn = {
             let mut guard = self.inner.state.lock().await;
             guard.last_error.clear();
-            if let Some(existing) = guard.index.tracks.get_mut(&vid) {
+            if let Some(existing) = guard.index.tracks.get_mut(&track.video_id) {
                 existing.pinned_direct = true;
                 merge_track_meta(&mut existing.track, &track);
-                let _ = save_index(&self.inner.index_path, &guard.index);
+                self.save_index(&guard.index);
+            } else if let Some(job) = guard
+                .pending
+                .iter_mut()
+                .find(|j| j.track.video_id == track.video_id)
+            {
+                job.direct_pin = true;
+                merge_track_meta(&mut job.track, &track);
+            } else if let Some(job) = guard.active.get_mut(&track.video_id) {
+                job.direct_pin = true;
+                merge_track_meta(&mut job.track, &track);
             } else {
-                guard.pending_direct_pins.insert(vid.clone());
-                if let Some(job) = guard.pending.iter_mut().find(|j| j.video_id == vid) {
-                    job.direct_pin = true;
-                    merge_track_meta(&mut job.track, &track);
-                } else if let Some(job) = guard.active.get_mut(&vid) {
-                    job.direct_pin = true;
-                    merge_track_meta(&mut job.track, &track);
-                } else {
-                    guard.reset_batch_if_idle();
-                    guard.pending.push_back(DownloadJob {
-                        video_id: vid,
-                        track: track.clone(),
-                        direct_pin: true,
-                    });
-                    guard.total_in_batch += 1;
-                    need_worker = true;
-                }
+                guard.reset_batch_if_idle();
+                guard.pending.push_back(DownloadJob {
+                    track,
+                    direct_pin: true,
+                });
+                guard.total_in_batch += 1;
             }
-        }
+            guard.claim_worker()
+        };
 
-        self.warm_art(track.thumb);
-        if need_worker {
-            self.ensure_worker();
-        }
+        self.warm_art(thumb);
+        self.spawn_worker_if(spawn);
         Ok(self.snapshot_and_broadcast().await)
     }
 
@@ -333,7 +359,6 @@ impl OfflineStore {
             return Err(SwampboxError::bad_args("collection missing id"));
         }
 
-        // Deduplicate track IDs while preserving order.
         let mut seen = HashSet::new();
         let mut unique_tracks = Vec::with_capacity(tracks.len());
         let mut track_ids = Vec::with_capacity(tracks.len());
@@ -347,62 +372,59 @@ impl OfflineStore {
         collection.pinned_at_ms = now_ms();
 
         let thumb = collection.thumb.clone();
-        let need_worker = {
+        let spawn = {
             let mut guard = self.inner.state.lock().await;
             guard.last_error.clear();
             guard.reset_batch_if_idle();
 
-            let mut queued_any = false;
             for t in unique_tracks {
-                let vid = t.video_id.clone();
-                if let Some(existing) = guard.index.tracks.get_mut(&vid) {
+                if let Some(existing) = guard.index.tracks.get_mut(&t.video_id) {
                     merge_track_meta(&mut existing.track, &t);
                     continue;
                 }
-                if guard.active.contains_key(&vid)
-                    || guard.pending.iter().any(|j| j.video_id == vid)
+                if guard.active.contains_key(&t.video_id)
+                    || guard.pending.iter().any(|j| j.track.video_id == t.video_id)
                 {
                     continue;
                 }
                 guard.pending.push_back(DownloadJob {
-                    video_id: vid,
                     track: t,
                     direct_pin: false,
                 });
                 guard.total_in_batch += 1;
-                queued_any = true;
             }
 
             guard
                 .index
                 .collections
                 .insert(collection.id.clone(), collection);
-            let _ = save_index(&self.inner.index_path, &guard.index);
-            queued_any
+            self.save_index(&guard.index);
+            guard.claim_worker()
         };
 
         self.warm_art(thumb);
-        if need_worker {
-            self.ensure_worker();
-        }
+        self.spawn_worker_if(spawn);
         Ok(self.snapshot_and_broadcast().await)
     }
 
     pub async fn unpin_track(&self, video_id: &str) -> Result<Value> {
         {
             let mut guard = self.inner.state.lock().await;
-            guard.pending_direct_pins.remove(video_id);
             if let Some(entry) = guard.index.tracks.get_mut(video_id) {
                 entry.pinned_direct = false;
             }
-            if let Some(job) = guard.pending.iter_mut().find(|j| j.video_id == video_id) {
+            if let Some(job) = guard
+                .pending
+                .iter_mut()
+                .find(|j| j.track.video_id == video_id)
+            {
                 job.direct_pin = false;
             }
             if let Some(job) = guard.active.get_mut(video_id) {
                 job.direct_pin = false;
             }
             guard.gc_unreferenced(&self.inner.tracks_dir);
-            let _ = save_index(&self.inner.index_path, &guard.index);
+            self.save_index(&guard.index);
         }
         Ok(self.snapshot_and_broadcast().await)
     }
@@ -412,7 +434,7 @@ impl OfflineStore {
             let mut guard = self.inner.state.lock().await;
             guard.index.collections.remove(collection_id);
             guard.gc_unreferenced(&self.inner.tracks_dir);
-            let _ = save_index(&self.inner.index_path, &guard.index);
+            self.save_index(&guard.index);
         }
         Ok(self.snapshot_and_broadcast().await)
     }
@@ -423,7 +445,6 @@ impl OfflineStore {
             let mut guard = self.inner.state.lock().await;
             guard.pending.clear();
             guard.active.clear();
-            guard.pending_direct_pins.clear();
             guard.reset_batch();
             guard.last_error.clear();
             guard.index = OfflineIndex::default();
@@ -433,7 +454,7 @@ impl OfflineStore {
                     let _ = fs::remove_file(entry.path());
                 }
             }
-            let _ = save_index(&self.inner.index_path, &guard.index);
+            self.save_index(&guard.index);
         }
         Ok(self.snapshot_and_broadcast().await)
     }
@@ -461,21 +482,18 @@ impl OfflineStore {
         let raw_tracks: Vec<Track> = {
             let guard = self.inner.state.lock().await;
             if let Some(cid) = collection_id {
-                if let Some(col) = guard.index.collections.get(cid) {
-                    col.track_ids
+                guard.index.collections.get(cid).map_or_else(Vec::new, |c| {
+                    c.track_ids
                         .iter()
                         .filter_map(|vid| guard.index.tracks.get(vid).map(|e| e.track.clone()))
                         .collect()
-                } else {
-                    Vec::new()
-                }
+                })
             } else {
                 let mut entries: Vec<&OfflineTrackEntry> = guard.index.tracks.values().collect();
                 entries.sort_by_key(|a| std::cmp::Reverse(a.downloaded_at_ms));
                 entries.into_iter().map(|e| e.track.clone()).collect()
             }
         };
-
         raw_tracks
             .into_iter()
             .map(|t| self.proxy_track_thumb(t))
@@ -524,8 +542,7 @@ impl OfflineStore {
         let collections_json: Vec<Value> = cols
             .iter()
             .map(|c| {
-                let mut cached_count = 0usize;
-                let mut size_bytes = 0u64;
+                let (mut cached_count, mut size_bytes) = (0usize, 0u64);
                 for vid in &c.track_ids {
                     if let Some(entry) = guard.index.tracks.get(vid) {
                         cached_count += 1;
@@ -579,38 +596,21 @@ impl OfflineStore {
         snap
     }
 
-    fn ensure_worker(&self) {
-        if self
-            .inner
-            .worker_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let store = self.clone();
-        tokio::spawn(async move {
-            store.run_worker().await;
-        });
-    }
-
     async fn run_worker(&self) {
         let mut join_set: JoinSet<(String, u64, std::result::Result<OfflineTrackEntry, String>)> =
             JoinSet::new();
 
         loop {
-            // Fill up to `concurrency` active download tasks.
             while join_set.len() < self.inner.concurrency {
                 let next_job = {
                     let mut guard = self.inner.state.lock().await;
                     let max_bytes = self.max_bytes();
                     if max_bytes > 0 && guard.total_bytes() >= max_bytes {
                         guard.pending.clear();
-                        guard.pending_direct_pins.clear();
                         guard.last_error = "Offline storage limit reached".to_string();
                         None
                     } else if let Some(job) = guard.pending.pop_front() {
-                        guard.active.insert(job.video_id.clone(), job.clone());
+                        guard.active.insert(job.track.video_id.clone(), job.clone());
                         Some((job, self.inner.generation.load(Ordering::Acquire)))
                     } else {
                         None
@@ -623,37 +623,27 @@ impl OfflineStore {
 
                 let store = self.clone();
                 join_set.spawn(async move {
-                    let vid = job.video_id.clone();
+                    let vid = job.track.video_id.clone();
                     let res = store.download_one(job, epoch).await;
                     (vid, epoch, res)
                 });
             }
 
             if join_set.is_empty() {
-                self.inner.worker_running.store(false, Ordering::Release);
-                // Re-check once after clearing flag to avoid missed wakeups.
-                let has_more = !self.inner.state.lock().await.pending.is_empty();
-                if has_more
-                    && self
-                        .inner
-                        .worker_running
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
+                let mut guard = self.inner.state.lock().await;
+                if !guard.pending.is_empty() {
                     continue;
                 }
+                guard.worker_running = false;
+                drop(guard);
                 self.snapshot_and_broadcast().await;
                 break;
             }
 
             if let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok((vid, epoch, res)) => {
-                        self.finish_download(vid, epoch, res).await;
-                    }
-                    Err(e) => {
-                        warn!("offline download task panicked: {e}");
-                    }
+                    Ok((vid, epoch, res)) => self.finish_download(vid, epoch, res).await,
+                    Err(e) => warn!("offline download task panicked: {e}"),
                 }
             }
         }
@@ -668,12 +658,9 @@ impl OfflineStore {
         let current_epoch = self.inner.generation.load(Ordering::Acquire);
         {
             let mut guard = self.inner.state.lock().await;
-            let active_job = guard.active.remove(&vid);
-            let was_direct = guard.pending_direct_pins.remove(&vid)
-                || active_job.as_ref().is_some_and(|j| j.direct_pin);
+            let was_direct = guard.active.remove(&vid).is_some_and(|j| j.direct_pin);
 
             if epoch != current_epoch {
-                // Cleared while downloading: delete file if it was written.
                 if let Ok(entry) = res {
                     let _ = fs::remove_file(self.inner.tracks_dir.join(&entry.file_name));
                 }
@@ -683,12 +670,10 @@ impl OfflineStore {
             match res {
                 Ok(mut entry) => {
                     entry.pinned_direct = was_direct;
-                    let still_needed =
-                        entry.pinned_direct || guard.is_referenced_by_collection(&vid);
-                    if still_needed {
-                        guard.index.tracks.insert(vid.clone(), entry);
+                    if entry.pinned_direct || guard.is_referenced_by_collection(&vid) {
+                        guard.index.tracks.insert(vid, entry);
                         guard.completed_in_batch += 1;
-                        let _ = save_index(&self.inner.index_path, &guard.index);
+                        self.save_index(&guard.index);
                     } else {
                         let _ = fs::remove_file(self.inner.tracks_dir.join(&entry.file_name));
                     }
@@ -709,10 +694,11 @@ impl OfflineStore {
         mut job: DownloadJob,
         epoch: u64,
     ) -> std::result::Result<OfflineTrackEntry, String> {
+        let vid = job.track.video_id.clone();
         let resolved = self
             .inner
             .streams
-            .resolve(&job.video_id)
+            .resolve(&vid)
             .await
             .map_err(|e| e.message)?;
 
@@ -721,9 +707,9 @@ impl OfflineStore {
         }
 
         let ext = ext_for_mime(&resolved.mime);
-        let file_name = format!("{}.{ext}", job.video_id);
+        let file_name = format!("{vid}.{ext}");
         let final_path = self.inner.tracks_dir.join(&file_name);
-        let part_path = self.inner.tracks_dir.join(format!("{}.part", job.video_id));
+        let part_path = self.inner.tracks_dir.join(format!("{vid}.part"));
 
         let mut req = self.inner.http.get(&resolved.url).timeout(DOWNLOAD_TIMEOUT);
         if !resolved.user_agent.is_empty() {
@@ -739,78 +725,75 @@ impl OfflineStore {
         let max_bytes = self.max_bytes();
         if max_bytes > 0
             && let Some(cl) = expected_len
-        {
-            let used = self.inner.state.lock().await.total_bytes();
-            if used.saturating_add(cl) > max_bytes {
-                return Err("Offline storage limit reached".to_string());
-            }
-        }
-
-        let mut file = tokio::fs::File::create(&part_path)
-            .await
-            .map_err(|e| format!("create part file: {e}"))?;
-        let mut written: u64 = 0;
-
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("read stream: {e}"))?
-        {
-            if self.inner.generation.load(Ordering::Acquire) != epoch {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err("cancelled".to_string());
-            }
-            file.write_all(&chunk)
+            && self
+                .inner
+                .state
+                .lock()
                 .await
-                .map_err(|e| format!("write part file: {e}"))?;
-            written = written.saturating_add(chunk.len() as u64);
-        }
-
-        file.flush()
-            .await
-            .map_err(|e| format!("flush part file: {e}"))?;
-        drop(file);
-
-        if written == 0 {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err("empty audio stream".to_string());
-        }
-        if let Some(cl) = expected_len
-            && written < cl
+                .total_bytes()
+                .saturating_add(cl)
+                > max_bytes
         {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(format!("truncated download ({written}/{cl} bytes)"));
+            return Err("Offline storage limit reached".to_string());
         }
 
-        tokio::fs::rename(&part_path, &final_path)
-            .await
-            .map_err(|e| format!("rename offline file: {e}"))?;
+        let write_res: std::result::Result<u64, String> = async {
+            let mut file = tokio::fs::File::create(&part_path)
+                .await
+                .map_err(|e| format!("create part file: {e}"))?;
+            let mut written: u64 = 0;
 
-        // Fill in any missing metadata from resolved stream.
-        if job.track.title.is_empty() && !resolved.title.is_empty() {
-            job.track.title = resolved.title.clone();
-        }
-        if job.track.artists.is_empty() && !resolved.author.is_empty() {
-            job.track.artists.push(swampbox_core::model::TrackRef {
-                name: resolved.author.clone(),
-                id: String::new(),
-            });
-        }
-        if job.track.duration <= 0.0 && resolved.duration_secs > 0.0 {
-            job.track.duration = resolved.duration_secs;
-        }
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("read stream: {e}"))?
+            {
+                if self.inner.generation.load(Ordering::Acquire) != epoch {
+                    return Err("cancelled".to_string());
+                }
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| format!("write part file: {e}"))?;
+                written = written.saturating_add(chunk.len() as u64);
+            }
 
-        // Warm artwork cache best-effort so cover art works offline.
+            file.flush()
+                .await
+                .map_err(|e| format!("flush part file: {e}"))?;
+            drop(file);
+
+            if written == 0 {
+                return Err("empty audio stream".to_string());
+            }
+            if let Some(cl) = expected_len
+                && written < cl
+            {
+                return Err(format!("truncated download ({written}/{cl} bytes)"));
+            }
+            tokio::fs::rename(&part_path, &final_path)
+                .await
+                .map_err(|e| format!("rename offline file: {e}"))?;
+            Ok(written)
+        }
+        .await;
+
+        let written = match write_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(e);
+            }
+        };
+
+        resolved.backfill_track(&mut job.track);
         if !job.track.thumb.is_empty() {
             let _ = self.inner.art.fetch_to_disk(&job.track.thumb).await;
         }
 
         info!(
-            "cached offline track {} ({:.2} MB, itag={}, {})",
-            job.video_id,
+            "cached offline track {vid} ({:.2} MB, itag={}, {ext})",
             written as f64 / (1024.0 * 1024.0),
             resolved.itag,
-            ext
         );
 
         Ok(OfflineTrackEntry {
@@ -819,7 +802,6 @@ impl OfflineStore {
             size_bytes: written,
             mime: resolved.mime,
             itag: resolved.itag,
-            bitrate: resolved.bitrate,
             duration_secs: resolved.duration_secs,
             loudness_db: resolved.loudness_db,
             downloaded_at_ms: now_ms(),
@@ -859,53 +841,24 @@ fn merge_track_meta(dst: &mut Track, src: &Track) {
     }
 }
 
-fn cleanup_part_files(tracks_dir: &Path) {
-    let Ok(entries) = fs::read_dir(tracks_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("part") {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-fn load_index(path: &Path) -> OfflineIndex {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return OfflineIndex::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
-fn save_index(path: &Path, index: &OfflineIndex) -> std::io::Result<()> {
-    write_json_0600(path, index, true)
-}
-
-fn prune_missing_files(index: &mut OfflineIndex, tracks_dir: &Path) -> usize {
-    let before = index.tracks.len();
-    index
-        .tracks
-        .retain(|_, entry| tracks_dir.join(&entry.file_name).is_file());
-    before.saturating_sub(index.tracks.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::AuthStore;
     use crate::ejs::EjsSolver;
+    use crate::innertube::InnerTube;
 
-    async fn test_store(dir: &Path) -> OfflineStore {
+    async fn test_store(dir: &Path) -> (OfflineStore, tokio::task::JoinHandle<()>) {
         let http = reqwest::Client::new();
-        let (art, _handle) = ArtCache::start(dir.join("art"), 10 * 1024 * 1024, 2, http.clone())
+        let (art, handle) = ArtCache::start(dir.join("art"), 10 * 1024 * 1024, 2, http.clone())
             .await
             .unwrap();
         let auth = AuthStore::load(dir.join("session.json"));
+        let innertube = InnerTube::new(http.clone(), auth);
         let ejs = EjsSolver::new(&dir.join("ejs"));
-        let streams = StreamResolver::new(http.clone(), auth, ejs);
+        let streams = StreamResolver::new(innertube, ejs);
         let (events_tx, _) = broadcast::channel(16);
-        OfflineStore::new(
+        let store = OfflineStore::new(
             &dir.join("offline"),
             100 * 1024 * 1024,
             2,
@@ -913,13 +866,13 @@ mod tests {
             streams,
             art,
             events_tx,
-        )
+        );
+        (store, handle)
     }
 
     fn seed_cached_track(store: &OfflineStore, vid: &str, pinned_direct: bool) -> PathBuf {
-        let tracks_dir = store.inner.tracks_dir.clone();
         let file_name = format!("{vid}.webm");
-        let path = tracks_dir.join(&file_name);
+        let path = store.inner.tracks_dir.join(&file_name);
         fs::write(&path, b"fake-audio-payload").unwrap();
         let mut t = Track::minimal(vid, "", "");
         t.title = format!("Track {vid}");
@@ -930,7 +883,6 @@ mod tests {
             size_bytes: 18,
             mime: "audio/webm; codecs=\"opus\"".to_string(),
             itag: 251,
-            bitrate: 135_000,
             duration_secs: 180.0,
             loudness_db: Some(-1.2),
             downloaded_at_ms: now_ms(),
@@ -938,14 +890,14 @@ mod tests {
         };
         let mut guard = store.inner.state.try_lock().unwrap();
         guard.index.tracks.insert(vid.to_string(), entry);
-        save_index(&store.inner.index_path, &guard.index).unwrap();
+        store.save_index(&guard.index);
         path
     }
 
     #[tokio::test]
     async fn refcounted_unpin_and_gc_preserves_shared_tracks() {
-        let tmp = std::env::temp_dir().join(format!("swampbox-offline-test-{}", now_ms()));
-        let store = test_store(&tmp).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, handle) = test_store(tmp.path()).await;
 
         let p1 = seed_cached_track(&store, "vid_shared1", true);
         let p2 = seed_cached_track(&store, "vid_onlycol", false);
@@ -965,28 +917,25 @@ mod tests {
                     pinned_at_ms: now_ms(),
                 },
             );
-            save_index(&store.inner.index_path, &guard.index).unwrap();
+            store.save_index(&guard.index);
         }
 
-        // Unpinning collection removes `vid_onlycol`, keeps `vid_shared1` (still directly pinned).
         store.unpin_collection("liked").await.unwrap();
         assert!(p1.is_file());
         assert!(!p2.is_file());
         assert!(store.get_playable("vid_shared1").await.is_some());
         assert!(store.get_playable("vid_onlycol").await.is_none());
 
-        // Unpinning `vid_shared1` now removes it too.
         store.unpin_track("vid_shared1").await.unwrap();
         assert!(!p1.is_file());
         assert!(store.get_playable("vid_shared1").await.is_none());
-
-        let _ = fs::remove_dir_all(&tmp);
+        handle.abort();
     }
 
     #[tokio::test]
     async fn get_playable_returns_file_url_and_prunes_missing() {
-        let tmp = std::env::temp_dir().join(format!("swampbox-offline-play-{}", now_ms()));
-        let store = test_store(&tmp).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, handle) = test_store(tmp.path()).await;
 
         let path = seed_cached_track(&store, "vid_local01", true);
         let resolved = store.get_playable("vid_local01").await.expect("cached");
@@ -994,18 +943,16 @@ mod tests {
         assert_eq!(resolved.itag, 251);
         assert_eq!(resolved.loudness_db, Some(-1.2));
 
-        // Simulate external file deletion -> get_playable returns None and prunes entry.
         fs::remove_file(&path).unwrap();
         assert!(store.get_playable("vid_local01").await.is_none());
         assert!(!store.is_cached("vid_local01").await);
-
-        let _ = fs::remove_dir_all(&tmp);
+        handle.abort();
     }
 
     #[tokio::test]
     async fn clear_all_wipes_files_and_index() {
-        let tmp = std::env::temp_dir().join(format!("swampbox-offline-clr-{}", now_ms()));
-        let store = test_store(&tmp).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, handle) = test_store(tmp.path()).await;
 
         let path = seed_cached_track(&store, "vid_clear01", true);
         assert!(path.is_file());
@@ -1014,7 +961,6 @@ mod tests {
         assert!(!path.is_file());
         assert_eq!(snap["trackCount"], 0);
         assert_eq!(snap["totalBytes"], 0);
-
-        let _ = fs::remove_dir_all(&tmp);
+        handle.abort();
     }
 }

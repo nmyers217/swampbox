@@ -12,8 +12,8 @@ const ANDROID_MUSIC_VERSION: &str = "7.29.52";
 
 #[derive(Debug, Clone)]
 pub struct InnerTube {
-    http: reqwest::Client,
-    auth: AuthStore,
+    pub(crate) http: reqwest::Client,
+    pub(crate) auth: AuthStore,
 }
 
 impl InnerTube {
@@ -48,34 +48,29 @@ impl InnerTube {
             _ => Map::new(),
         };
 
-        let context = if mobile {
-            json!({
-                "client": {
-                    "clientName": "ANDROID_MUSIC",
-                    "clientVersion": ANDROID_MUSIC_VERSION,
-                    "hl": "en",
-                    "gl": "US"
-                },
-                "user": {}
-            })
+        let (client_name, client_version) = if mobile {
+            ("ANDROID_MUSIC", ANDROID_MUSIC_VERSION)
         } else {
-            let mut client = json!({
-                "clientName": "WEB_REMIX",
-                "clientVersion": WEB_REMIX_VERSION,
-                "hl": "en",
-                "gl": "US"
-            });
-            if let Some(visitor) = self.auth.visitor_data().await
-                && let Some(obj) = client.as_object_mut()
-            {
-                obj.insert("visitorData".to_string(), Value::String(visitor));
-            }
-            json!({
-                "client": client,
-                "user": {}
-            })
+            ("WEB_REMIX", WEB_REMIX_VERSION)
         };
-        payload.insert("context".to_string(), context);
+        let visitor = if mobile {
+            None
+        } else {
+            self.auth.visitor_data().await
+        };
+        let mut client = json!({
+            "clientName": client_name,
+            "clientVersion": client_version,
+            "hl": "en",
+            "gl": "US"
+        });
+        if let (Some(v), Some(obj)) = (&visitor, client.as_object_mut()) {
+            obj.insert("visitorData".to_string(), Value::String(v.clone()));
+        }
+        payload.insert(
+            "context".to_string(),
+            json!({ "client": client, "user": {} }),
+        );
 
         let url = format!("{YTM_ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
         let mut req = self
@@ -92,9 +87,8 @@ impl InnerTube {
                 .header("X-Origin", YTM_ORIGIN)
                 .header("X-Youtube-Client-Name", "67")
                 .header("X-Youtube-Client-Version", WEB_REMIX_VERSION);
-
-            if let Some(visitor) = self.auth.visitor_data().await {
-                req = req.header("X-Goog-Visitor-Id", visitor);
+            if let Some(v) = visitor {
+                req = req.header("X-Goog-Visitor-Id", v);
             }
         }
 
@@ -119,7 +113,6 @@ impl InnerTube {
                 .merge_set_cookies(".youtube.com", resp.headers())
                 .await;
         }
-
         if !status.is_success() {
             debug!("InnerTube {endpoint} returned HTTP {status}");
             return Err(SwampboxError::new(
@@ -149,6 +142,7 @@ impl InnerTube {
 
     /// Fetch the Google/YouTube Brand Account switcher list (`GET /getAccountSwitcherEndpoint`).
     pub async fn get_account_switcher(&self, timeout_secs: u64) -> Result<Value> {
+        let err = |msg: String| SwampboxError::new(ErrorCode::PageError, msg);
         let req = self
             .auth
             .apply_ytm_headers(
@@ -159,32 +153,24 @@ impl InnerTube {
             )
             .await;
 
-        let resp = req.send().await.map_err(|e| {
-            SwampboxError::new(
-                ErrorCode::PageError,
-                format!("getAccountSwitcherEndpoint: {e}"),
-            )
-        })?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| err(format!("getAccountSwitcherEndpoint: {e}")))?;
         if !resp.status().is_success() {
-            return Err(SwampboxError::new(
-                ErrorCode::PageError,
-                format!("getAccountSwitcherEndpoint HTTP {}", resp.status().as_u16()),
-            ));
+            return Err(err(format!(
+                "getAccountSwitcherEndpoint HTTP {}",
+                resp.status().as_u16()
+            )));
         }
-        let raw = resp.text().await.map_err(|e| {
-            SwampboxError::new(
-                ErrorCode::PageError,
-                format!("getAccountSwitcherEndpoint body: {e}"),
-            )
-        })?;
+        let raw = resp
+            .text()
+            .await
+            .map_err(|e| err(format!("getAccountSwitcherEndpoint body: {e}")))?;
         let cleaned = raw
             .strip_prefix(")]}'")
             .map_or(raw.as_str(), str::trim_start);
-        serde_json::from_str(cleaned).map_err(|e| {
-            SwampboxError::new(
-                ErrorCode::PageError,
-                format!("getAccountSwitcherEndpoint json: {e}"),
-            )
-        })
+        serde_json::from_str(cleaned)
+            .map_err(|e| err(format!("getAccountSwitcherEndpoint json: {e}")))
     }
 }
