@@ -12,6 +12,7 @@ Rectangle {
 
   property var svc: null
   property string surface: "library"   // "mini" | "library"
+  property string activeDrawer: ""
   property bool opened: false
   property int selectedIndex: 0
   property real _lastMouseX: -1
@@ -21,6 +22,7 @@ Rectangle {
   signal openDetailRequested(string browseId)
   signal openMiniRequested()
   signal toggleDrawerRequested(string drawer)
+  signal feedback(string message)
   signal closed()
 
   visible: opened
@@ -74,51 +76,61 @@ Rectangle {
     const catSettings = SwampTheme.Strings.t("palette.cat.settings")
 
     // ---- Playback ----
-    if (s) {
-      cmds.push({
-        id: "play-toggle",
-        category: catPlay,
-        title: s.playing ? SwampTheme.Strings.t("transport.pause") : SwampTheme.Strings.t("transport.play"),
-        subtitle: s.hasTrack ? s.trackTitle : "",
-        glyph: s.playing ? "pause" : "play",
-        keywords: "play pause toggle space playback",
-        active: s.playing,
-        action: "transport",
-        arg: "toggle"
-      })
-      cmds.push({
-        id: "play-next",
-        category: catPlay,
-        title: SwampTheme.Strings.t("transport.next"),
-        subtitle: "",
-        glyph: "next",
-        keywords: "next skip forward track song",
-        active: false,
-        action: "transport",
-        arg: "next"
-      })
-      cmds.push({
-        id: "play-prev",
-        category: catPlay,
-        title: SwampTheme.Strings.t("transport.previous"),
-        subtitle: "",
-        glyph: "previous",
-        keywords: "previous prev back track song",
-        active: false,
-        action: "transport",
-        arg: "previous"
-      })
-      cmds.push({
-        id: "play-shuffle",
-        category: catPlay,
-        title: SwampTheme.Strings.t("palette.cmd.toggleShuffle"),
-        subtitle: s.shuffled ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off"),
-        glyph: "shuffle",
-        keywords: "shuffle random mix",
-        active: s.shuffled,
-        action: "shuffle",
-        arg: ""
-      })
+    if (s && s.engineReady) {
+      const qItems = (s.queue && Array.isArray(s.queue.items)) ? s.queue.items : []
+      const qIdx = Math.max(0, Number(s.queue ? s.queue.index : 0) || 0)
+      const upcomingCount = Math.max(0, qItems.length - qIdx - 1)
+
+      if (s.hasTrack || qItems.length > 0) {
+        cmds.push({
+          id: "play-toggle",
+          category: catPlay,
+          title: s.playing ? SwampTheme.Strings.t("transport.pause") : SwampTheme.Strings.t("transport.play"),
+          subtitle: s.hasTrack ? s.trackTitle : "",
+          glyph: s.playing ? "pause" : "play",
+          keywords: "play pause toggle space playback",
+          active: s.playing,
+          action: "transport",
+          arg: "toggle"
+        })
+      }
+      if (s.hasTrack) {
+        cmds.push({
+          id: "play-next",
+          category: catPlay,
+          title: SwampTheme.Strings.t("transport.next"),
+          subtitle: "",
+          glyph: "next",
+          keywords: "next skip forward track song",
+          active: false,
+          action: "transport",
+          arg: "next"
+        })
+        cmds.push({
+          id: "play-prev",
+          category: catPlay,
+          title: SwampTheme.Strings.t("transport.previous"),
+          subtitle: "",
+          glyph: "previous",
+          keywords: "previous prev back track song",
+          active: false,
+          action: "transport",
+          arg: "previous"
+        })
+      }
+      if (qItems.length > 2 && upcomingCount >= 2) {
+        cmds.push({
+          id: "play-shuffle",
+          category: catPlay,
+          title: SwampTheme.Strings.t("palette.cmd.shuffleQueue"),
+          subtitle: SwampTheme.Strings.tn("palette.upcomingCount", upcomingCount).arg(Commons.I18n.formatNumber(upcomingCount)),
+          glyph: "shuffle",
+          keywords: "shuffle random mix queue upcoming",
+          active: s.shuffled,
+          action: "shuffle",
+          arg: ""
+        })
+      }
       cmds.push({
         id: "play-repeat",
         category: catPlay,
@@ -130,7 +142,7 @@ Rectangle {
         action: "repeat",
         arg: ""
       })
-      if (s.hasTrack) {
+      if (s.hasTrack && s.signedIn) {
         cmds.push({
           id: "play-like",
           category: catPlay,
@@ -153,6 +165,8 @@ Rectangle {
           action: "dislike",
           arg: ""
         })
+      }
+      if (s.hasTrack) {
         cmds.push({
           id: "play-radio",
           category: catPlay,
@@ -164,28 +178,30 @@ Rectangle {
           action: "radioCurrent",
           arg: ""
         })
-        cmds.push({
-          id: "seek-fwd",
-          category: catPlay,
-          title: SwampTheme.Strings.t("palette.cmd.seekForward"),
-          subtitle: "",
-          glyph: "forward",
-          keywords: "seek forward skip ahead 10s",
-          active: false,
-          action: "seekDelta",
-          arg: 10
-        })
-        cmds.push({
-          id: "seek-back",
-          category: catPlay,
-          title: SwampTheme.Strings.t("palette.cmd.seekBack"),
-          subtitle: "",
-          glyph: "back",
-          keywords: "seek back rewind 10s",
-          active: false,
-          action: "seekDelta",
-          arg: -10
-        })
+        if (s.duration > 0) {
+          cmds.push({
+            id: "seek-fwd",
+            category: catPlay,
+            title: SwampTheme.Strings.t("palette.cmd.seekForward"),
+            subtitle: "",
+            glyph: "forward",
+            keywords: "seek forward skip ahead 10s",
+            active: false,
+            action: "seekDelta",
+            arg: 10
+          })
+          cmds.push({
+            id: "seek-back",
+            category: catPlay,
+            title: SwampTheme.Strings.t("palette.cmd.seekBack"),
+            subtitle: "",
+            glyph: "back",
+            keywords: "seek back rewind 10s",
+            active: false,
+            action: "seekDelta",
+            arg: -10
+          })
+        }
       }
       cmds.push({
         id: "play-mute",
@@ -337,10 +353,10 @@ Rectangle {
         id: "drawer-queue",
         category: catNav,
         title: SwampTheme.Strings.t("player.quickQueue"),
-        subtitle: "",
-        glyph: "queue",
+        subtitle: root.activeDrawer === "queue" ? SwampTheme.Strings.t("palette.state.active") : "",
+        glyph: root.activeDrawer === "queue" ? "check" : "queue",
         keywords: "drawer quick queue mini",
-        active: false,
+        active: root.activeDrawer === "queue",
         action: "drawer",
         arg: "queue"
       })
@@ -348,10 +364,10 @@ Rectangle {
         id: "drawer-eq",
         category: catNav,
         title: SwampTheme.Strings.t("player.equalizer"),
-        subtitle: "",
-        glyph: "more",
+        subtitle: root.activeDrawer === "eq" ? SwampTheme.Strings.t("palette.state.active") : "",
+        glyph: root.activeDrawer === "eq" ? "check" : "more",
         keywords: "drawer eq equalizer bands",
-        active: false,
+        active: root.activeDrawer === "eq",
         action: "drawer",
         arg: "eq"
       })
@@ -359,10 +375,10 @@ Rectangle {
         id: "drawer-sleep",
         category: catNav,
         title: SwampTheme.Strings.t("player.sleepTimer"),
-        subtitle: "",
-        glyph: "sleep",
+        subtitle: root.activeDrawer === "sleep" ? SwampTheme.Strings.t("palette.state.active") : "",
+        glyph: root.activeDrawer === "sleep" ? "check" : "sleep",
         keywords: "drawer sleep timer",
-        active: false,
+        active: root.activeDrawer === "sleep",
         action: "drawer",
         arg: "sleep"
       })
@@ -370,10 +386,10 @@ Rectangle {
         id: "drawer-output",
         category: catNav,
         title: SwampTheme.Strings.t("player.pipewireOutput"),
-        subtitle: "",
-        glyph: "output",
+        subtitle: root.activeDrawer === "output" ? SwampTheme.Strings.t("palette.state.active") : "",
+        glyph: root.activeDrawer === "output" ? "check" : "output",
         keywords: "drawer pipewire output audio sink",
-        active: false,
+        active: root.activeDrawer === "output",
         action: "drawer",
         arg: "output"
       })
@@ -463,6 +479,7 @@ Rectangle {
     if (s) {
       for (let ti = 0; ti < Model.SLEEP_OPTIONS.length; ti++) {
         const opt = Model.SLEEP_OPTIONS[ti]
+        if (opt.minutes < 0 && !s.hasTrack) continue
         const label = opt.minutes === 0
           ? SwampTheme.Strings.t("drawer.sleepOff")
           : (opt.minutes < 0 ? SwampTheme.Strings.t("drawer.sleepAfterTrack") : opt.label)
@@ -723,27 +740,42 @@ Rectangle {
     if (!cmd) return
     const act = cmd.action
     const arg = cmd.arg
+    const title = cmd.title || ""
     const s = root.svc
     closePalette()
 
     if (act === "transport" && s) {
       s.transport(arg)
+      root.feedback(title)
     } else if (act === "shuffle" && s) {
       s.toggleShuffle()
+      root.feedback(SwampTheme.Strings.t("palette.toast.shuffled"))
     } else if (act === "repeat" && s) {
+      const nextMode = Model.nextRepeat(s.repeatMode)
       s.cycleRepeat()
+      root.feedback(Model.repeatLabel(nextMode))
     } else if (act === "like" && s) {
       s.toggleLike()
+      root.feedback(title)
     } else if (act === "dislike" && s) {
       s.dislikeCurrent()
+      root.feedback(title)
     } else if (act === "radioCurrent" && s && s.player && s.player.videoId) {
       s.startRadio({ videoId: s.player.videoId })
+      root.feedback(SwampTheme.Strings.t("palette.toast.startingRadio"))
     } else if (act === "seekDelta" && s && s.duration > 0) {
-      s.seek(Model.clamp(s.livePosition + Number(arg), 0, s.duration))
+      const target = Model.clamp(s.livePosition + Number(arg), 0, s.duration)
+      s.seek(target)
+      root.feedback(Model.fmtTime(target))
     } else if (act === "muteToggle" && s) {
       s.setMuted(!s.muted)
+      root.feedback(title)
     } else if (act === "volumeDelta" && s) {
-      s.setVolume(Model.volumeAfter(s.volume, Number(arg)))
+      const delta = Number(arg)
+      if (delta > 0 && s.muted) s.setMuted(false)
+      const nextVol = Model.volumeAfter(s.volume, delta)
+      s.setVolume(nextVol)
+      root.feedback(SwampTheme.Strings.t("palette.toast.volume").arg(nextVol))
     } else if (act === "openTab") {
       root.openLibraryRequested(arg.tab || "home", arg.sub || "")
     } else if (act === "openMini") {
@@ -754,30 +786,48 @@ Rectangle {
       root.openDetailRequested(String(arg || ""))
     } else if (act === "eqPreset" && s) {
       s.applyEqPreset(String(arg || "flat"))
+      root.feedback(title)
     } else if (act === "audioSink" && s) {
       s.moveAudioToSink(String(arg || ""))
+      root.feedback(SwampTheme.Strings.t("palette.toast.output").arg(title))
     } else if (act === "sleepTimer" && s) {
       s.setSleepTimer(Number(arg))
+      root.feedback(title)
     } else if (act === "setSetting" && s) {
       s.saveSetting(arg.key, arg.value)
+      root.feedback(title)
     } else if (act === "setArtwork" && s) {
       const style = String(arg || "dial")
+      const patch = { artwork: style }
       if (style === "visualizer" && root.settingStr("visualizer", "spectrum") === "off") {
-        s.writeSettings({ artwork: "visualizer", visualizer: "spectrum" })
-      } else {
-        s.saveSetting("artwork", style)
+        patch.visualizer = "spectrum"
       }
+      if (root.surface === "mini" && root.settingStr("playerSize", "full") !== "full") {
+        patch.playerSize = "full"
+      }
+      s.writeSettings(patch)
+      root.feedback(title)
     } else if (act === "toggleSetting" && s) {
       const cur = root.settingBool(arg.key, arg.def)
-      s.saveSetting(arg.key, !cur)
+      const nextVal = !cur
+      s.saveSetting(arg.key, nextVal)
+      root.feedback(title + " · " + (nextVal ? SwampTheme.Strings.t("palette.state.on") : SwampTheme.Strings.t("palette.state.off")))
     } else if (act === "engineStart" && s) {
       s.startEngine()
+      root.feedback(title)
     } else if (act === "engineStop" && s) {
       s.stopEngine()
+      root.feedback(title)
     } else if (act === "engineRestart" && s) {
       s.restartEngine()
+      root.feedback(title)
     } else if (act === "clearCache" && s) {
-      s.clearArtCache()
+      s.clearArtCache(function(ok, data) {
+        const n = data ? (data.removed || 0) : 0
+        root.feedback(ok
+          ? SwampTheme.Strings.tn("settings.engine.clearedImages", n).arg(n)
+          : SwampTheme.Strings.t("settings.engine.clearCacheFailed"))
+      })
     }
   }
 
@@ -876,6 +926,9 @@ Rectangle {
                 } else if (k === Qt.Key_PageUp) {
                   root.moveSelection(-6)
                   event.accepted = true
+                } else if (ctrl && k === Qt.Key_U) {
+                  queryInput.text = ""
+                  event.accepted = true
                 } else if (k === Qt.Key_Return || k === Qt.Key_Enter) {
                   root.executeSelected()
                   event.accepted = true
@@ -894,6 +947,7 @@ Rectangle {
 
           HitButton {
             id: clearBtn
+            activeFocusOnTab: false
             visible: queryInput.text !== ""
             anchors.verticalCenter: parent.verticalCenter
             glyph: "close"
@@ -910,7 +964,7 @@ Rectangle {
       // ---- Filtered command results ----
       Item {
         width: parent.width
-        height: Math.max(120, parent.height - 72)
+        height: Math.max(40, parent.height - 70)
 
         ListView {
           id: resultsList
@@ -1030,7 +1084,9 @@ Rectangle {
         CrispText {
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          text: SwampTheme.Strings.tn("palette.count", root.filteredCommands.length).arg(Commons.I18n.formatNumber(root.filteredCommands.length))
+          text: (root.svc && root.svc.playlistsLoading)
+            ? SwampTheme.Strings.t("palette.loadingPlaylists")
+            : SwampTheme.Strings.tn("palette.count", root.filteredCommands.length).arg(Commons.I18n.formatNumber(root.filteredCommands.length))
           role: "caption"
         }
       }

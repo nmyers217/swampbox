@@ -64,6 +64,7 @@ Item {
         const nextCache = Object.assign({}, root.cache)
         nextCache[sec] = data
         root.cache = nextCache
+        if (sec === "playlists" && root.svc) root.svc.adoptPlaylists(data)
         if (root.section === sec) root.currentData = data
       }
     })

@@ -642,7 +642,7 @@ Item {
 
   // Cached user playlists for instant Command Palette access (cleared on account switch)
   property var cachedPlaylists: []
-  property bool _playlistsLoading: false
+  property bool playlistsLoading: false
   property double _playlistsFetchedAt: 0
 
   onAccountKeyChanged: {
@@ -650,36 +650,39 @@ Item {
     _playlistsFetchedAt = 0
   }
 
+  function adoptPlaylists(data) {
+    if (!data || !Array.isArray(data.sections)) return
+    const out = []
+    const seen = {}
+    for (let s = 0; s < data.sections.length; s++) {
+      const items = (data.sections[s] && Array.isArray(data.sections[s].items)) ? data.sections[s].items : []
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i]
+        if (!it || !it.title) continue
+        const rawPl = it.playlistId ? String(it.playlistId) : ""
+        const browseId = it.browseId ? String(it.browseId) : (rawPl ? (rawPl.indexOf("VL") === 0 ? rawPl : ("VL" + rawPl)) : "")
+        if (!browseId || seen[browseId]) continue
+        seen[browseId] = true
+        out.push({
+          title: String(it.title),
+          subtitle: String(it.subtitle || ""),
+          browseId: browseId,
+          playlistId: rawPl
+        })
+      }
+    }
+    cachedPlaylists = out
+    _playlistsFetchedAt = Date.now()
+  }
+
   function ensurePlaylists(force) {
-    if (!connected || !engineReady || !signedIn || _playlistsLoading) return
+    if (!connected || !engineReady || !signedIn || playlistsLoading) return
     const now = Date.now()
     if (!force && cachedPlaylists.length > 0 && (now - _playlistsFetchedAt) < 120000) return
-    _playlistsLoading = true
+    playlistsLoading = true
     fetchLibrary("playlists", function(ok, data) {
-      root._playlistsLoading = false
-      if (ok && data && Array.isArray(data.sections)) {
-        const out = []
-        const seen = {}
-        for (let s = 0; s < data.sections.length; s++) {
-          const items = (data.sections[s] && Array.isArray(data.sections[s].items)) ? data.sections[s].items : []
-          for (let i = 0; i < items.length; i++) {
-            const it = items[i]
-            if (!it || !it.title) continue
-            const rawPl = it.playlistId ? String(it.playlistId) : ""
-            const browseId = it.browseId ? String(it.browseId) : (rawPl ? (rawPl.indexOf("VL") === 0 ? rawPl : ("VL" + rawPl)) : "")
-            if (!browseId || seen[browseId]) continue
-            seen[browseId] = true
-            out.push({
-              title: String(it.title),
-              subtitle: String(it.subtitle || ""),
-              browseId: browseId,
-              playlistId: String(it.playlistId || "")
-            })
-          }
-        }
-        root.cachedPlaylists = out
-        root._playlistsFetchedAt = Date.now()
-      }
+      root.playlistsLoading = false
+      if (ok && data) root.adoptPlaylists(data)
     })
   }
   function fetchBrowse(id, continuation, cb) {

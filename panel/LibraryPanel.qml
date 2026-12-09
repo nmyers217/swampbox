@@ -50,6 +50,7 @@ UI.GlassPopup {
       if (svc) svc.positionObservers += 1
     } else {
       commandPalette.closePalette()
+      paletteToast.hide()
       if (svc) svc.positionObservers = Math.max(0, svc.positionObservers - 1)
     }
   }
@@ -59,6 +60,10 @@ UI.GlassPopup {
 
   function openDetail(browseId) {
     if (!browseId) return
+    if (detailStack.length > 0 && detailStack[detailStack.length - 1] === browseId) {
+      detailView.open(browseId)
+      return
+    }
     detailStack = detailStack.concat([browseId])
     detailView.open(browseId)
   }
@@ -449,7 +454,15 @@ UI.GlassPopup {
         keyRoot.forceActiveFocus()
       }
       onOpenMiniRequested: root.backToMiniRequested()
+      onFeedback: function(msg) { paletteToast.show(msg) }
       onClosed: keyRoot.forceActiveFocus()
+    }
+
+    UI.ToastPill {
+      id: paletteToast
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.bottom: parent.bottom
+      anchors.bottomMargin: 66
     }
   }
 }

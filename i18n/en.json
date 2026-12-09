@@ -214,6 +214,15 @@
     "one": "%1 command",
     "other": "%1 commands"
   },
+  "palette.upcomingCount": {
+    "one": "%1 upcoming track",
+    "other": "%1 upcoming tracks"
+  },
+  "palette.loadingPlaylists": "Loading playlists…",
+  "palette.toast.shuffled": "Shuffled upcoming queue",
+  "palette.toast.startingRadio": "Starting radio…",
+  "palette.toast.volume": "Volume %1%",
+  "palette.toast.output": "Output: %1",
   "palette.cat.navigation": "Navigate",
   "palette.cat.playback": "Playback",
   "palette.cat.playlist": "Playlist",
@@ -226,7 +235,7 @@
   "palette.state.on": "On",
   "palette.state.off": "Off",
   "palette.state.active": "Active",
-  "palette.cmd.toggleShuffle": "Toggle Shuffle",
+  "palette.cmd.shuffleQueue": "Shuffle Upcoming Queue",
   "palette.cmd.cycleRepeat": "Cycle Repeat Mode",
   "palette.cmd.startRadio": "Start Radio from Current Track",
   "palette.cmd.seekForward": "Seek Forward 10s",

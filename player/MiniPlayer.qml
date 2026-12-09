@@ -56,6 +56,7 @@ UI.GlassPopup {
     if (!open) {
       activeDrawer = ""
       commandPalette.closePalette()
+      paletteToast.hide()
     } else {
       Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
     }
@@ -446,10 +447,19 @@ UI.GlassPopup {
       anchors.fill: parent
       svc: root.svc
       surface: "mini"
+      activeDrawer: root.activeDrawer
       onOpenLibraryRequested: function(tab, sub) { root.openLibraryTargetRequested(tab, sub, "") }
       onOpenDetailRequested: function(browseId) { root.openLibraryTargetRequested("library", "", browseId) }
       onToggleDrawerRequested: function(drawer) { root.toggleDrawer(drawer) }
+      onFeedback: function(msg) { paletteToast.show(msg) }
       onClosed: miniKeyRoot.forceActiveFocus()
+    }
+
+    UI.ToastPill {
+      id: paletteToast
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.bottom: parent.bottom
+      anchors.bottomMargin: 12
     }
   }
 }
