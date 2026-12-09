@@ -119,9 +119,9 @@ Measured live on Arch / Omarchy (`scripts/bench.sh`, signed in with a track load
 | **Live Daemon PSS (idle / streaming)** | ~450–650 MB | 13.44 MB | **6.10 MB** *(8.96 MB playing)* | **-54.6%** |
 | **PrivateDirty Heap** | ~400+ MB | 7.30 MB | **2.52 MB** *(4.75 MB playing)* | **-65.5%** |
 | **Threads / Open FDs** | 30+ / 200+ | 7 / 36 | **4 / 17** *(5 threads playing)* | **-3 threads · -53% FDs** |
-| **Release Binary** | ~150+ MB | 6.53 MB | **4.82 MB** *(with embedded QuickJS)* | **-26.2% (-1.71 MB)** |
+| **Release Binary** | ~150+ MB | 6.53 MB | **4.80 MB** *(with embedded QuickJS)* | **-26.5% (-1.73 MB)** |
 | **Cargo Packages** | — | 237 crates | **170 crates** | **-67 crates (-28.3%)** |
-| **First-Party LOC** | — | 23,509 | **22,996** *(13,009 Rust · 529 C · 9,458 QML/JS)* | **-513 LOC** *(-736 QML/JS)* |
+| **First-Party LOC** | — | 23,509 | **22,606** *(12,682 Rust · 529 C · 9,395 QML/JS)* | **-903 LOC** *(-799 QML/JS)* |
 | **Shared libs (`ldd`)** | 200+ | 7 | **7** (`libpipewire-0.3`, `libopus`, `libsystemd`, `libc`, `libm`, `libgcc_s`, `ld-linux`) | +`libsystemd.so.0` (drops `zbus`) |
 | **Track start** | ~1–2 s | ~200–300 ms | **~200–300 ms** *(instant offline)* | — |
 
