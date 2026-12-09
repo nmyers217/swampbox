@@ -19,33 +19,49 @@ UI.GlassPopup {
 
   cardWidth: 720
   cardHeight: 560
-  dismissOnEscape: false
   focusTarget: keyRoot
-  modalFocusRoot: commandPalette.opened ? commandPalette : (hintOverlay.active ? hintOverlay : saveDialog)
+  extraModalRoot: saveDialog
+  paletteSurface: "library"
+  hintShortcutSummary: showingDetail
+    ? SwampTheme.Strings.t("hints.bar.detail")
+    : (tab === "queue" ? SwampTheme.Strings.t("hints.bar.queue") : SwampTheme.Strings.t("hints.bar.library"))
+  toastBottomMargin: 66
+  onPaletteOpenLibrary: function(t, sub) {
+    root.detailStack = []
+    if (t === "search") {
+      root.tab = "home"
+      Qt.callLater(function() { homeView.focusSearch() })
+    } else {
+      root.tab = t || "home"
+      if (root.tab === "settings" && sub) settingsView.section = sub
+      else if (root.tab === "library" && sub) libraryView.loadSection(sub, false)
+      keyRoot.forceActiveFocus()
+    }
+  }
+  onPaletteOpenDetail: function(browseId) {
+    root.openDetail(browseId)
+    keyRoot.forceActiveFocus()
+  }
+  onPaletteOpenMini: root.backToMiniRequested()
 
   onOpenChanged: {
-    if (open) {
-      detailStack = []
-      if (initialBrowseId) {
-        tab = "library"
-        openDetail(initialBrowseId)
-        Qt.callLater(function() { keyRoot.forceActiveFocus() })
-      } else if (initialTab === "search") {
-        tab = "home"
-        Qt.callLater(function() { homeView.focusSearch() })
-      } else {
-        if (initialTab) tab = initialTab
-        if (tab === "settings" && initialSettingsSection) {
-          settingsView.section = initialSettingsSection
-        } else if (tab === "library" && initialSettingsSection) {
-          libraryView.loadSection(initialSettingsSection, false)
-        }
-        Qt.callLater(function() { keyRoot.forceActiveFocus() })
-      }
+    if (!open) return
+    detailStack = []
+    if (initialBrowseId) {
+      tab = "library"
+      openDetail(initialBrowseId)
+      Qt.callLater(function() { keyRoot.forceActiveFocus() })
+    } else if (initialTab === "search") {
+      tab = "home"
+      Qt.callLater(function() { homeView.focusSearch() })
     } else {
-      commandPalette.closePalette()
-      hintOverlay.closeHints()
-      paletteToast.hide()
+      if (initialTab) tab = initialTab
+      if (tab === "settings" && initialSettingsSection) {
+        settingsView.section = initialSettingsSection
+      } else if (tab === "library" && initialSettingsSection) {
+        libraryView.loadSection(initialSettingsSection, false)
+      }
+      Qt.callLater(function() { keyRoot.forceActiveFocus() })
     }
   }
 
@@ -104,36 +120,18 @@ UI.GlassPopup {
 
     // Fallback keys when no focused child control (HitButton, TextInput, ToggleSwitch, etc.) consumed them.
     Keys.onPressed: function(event) {
+      if (root.handleOverlayKey(event, saveDialog.visible)) return
       const k = event.key
       const ctrl = !!(event.modifiers & Qt.ControlModifier)
 
       if (k === Qt.Key_Escape) {
-        if (commandPalette.opened) { commandPalette.closePalette() }
-        else if (hintOverlay.active) { hintOverlay.closeHints() }
-        else if (saveDialog.visible) { saveDialog.track = null; keyRoot.forceActiveFocus() }
+        if (saveDialog.visible) { saveDialog.track = null; keyRoot.forceActiveFocus() }
         else if (root.showingDetail) { root.popDetail() }
         else { root.close() }
         event.accepted = true
         return
       }
       if (saveDialog.visible) return
-
-      if ((ctrl && k === Qt.Key_K) || k === Qt.Key_Colon) {
-        if (hintOverlay.active) hintOverlay.closeHints()
-        if (commandPalette.opened) commandPalette.closePalette()
-        else commandPalette.openPalette()
-        event.accepted = true
-        return
-      }
-      if (commandPalette.opened) return
-
-      if ((ctrl && k === Qt.Key_J) || (!ctrl && k === Qt.Key_F)) {
-        if (hintOverlay.active) hintOverlay.closeHints()
-        else hintOverlay.openHints()
-        event.accepted = true
-        return
-      }
-      if (hintOverlay.active) return
 
       const tabKeys = [Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6]
       const tabNames = ["home", "library", "queue", "lyrics", "history", "settings"]
@@ -408,52 +406,6 @@ UI.GlassPopup {
       anchors.fill: parent
       svc: root.svc
       onClosed: keyRoot.forceActiveFocus()
-    }
-
-    // Command Palette overlay (Ctrl+K or :)
-    UI.CommandPalette {
-      id: commandPalette
-      anchors.fill: parent
-      svc: root.svc
-      surface: "library"
-      onOpenLibraryRequested: function(tab, sub) {
-        root.detailStack = []
-        if (tab === "search") {
-          root.tab = "home"
-          Qt.callLater(function() { homeView.focusSearch() })
-        } else {
-          root.tab = tab || "home"
-          if (root.tab === "settings" && sub) settingsView.section = sub
-          else if (root.tab === "library" && sub) libraryView.loadSection(sub, false)
-          keyRoot.forceActiveFocus()
-        }
-      }
-      onOpenDetailRequested: function(browseId) {
-        root.openDetail(browseId)
-        keyRoot.forceActiveFocus()
-      }
-      onOpenMiniRequested: root.backToMiniRequested()
-      onFeedback: function(msg) { paletteToast.show(msg) }
-      onClosed: keyRoot.forceActiveFocus()
-    }
-
-    UI.HintOverlay {
-      id: hintOverlay
-      anchors.fill: parent
-      targetRoot: keyRoot
-      shortcutSummary: root.showingDetail
-        ? SwampTheme.Strings.t("hints.bar.detail")
-        : (root.tab === "queue"
-          ? SwampTheme.Strings.t("hints.bar.queue")
-          : SwampTheme.Strings.t("hints.bar.library"))
-      onClosed: keyRoot.forceActiveFocus()
-    }
-
-    UI.ToastPill {
-      id: paletteToast
-      anchors.horizontalCenter: parent.horizontalCenter
-      anchors.bottom: parent.bottom
-      anchors.bottomMargin: 66
     }
   }
 }

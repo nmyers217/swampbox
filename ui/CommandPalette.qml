@@ -1,5 +1,4 @@
 import QtQuick
-import qs.Commons
 import qs.Commons as Commons
 import "../lib/Model.js" as Model
 import "../theme" as SwampTheme
@@ -39,7 +38,7 @@ Rectangle {
     opened = true
     if (svc) svc.ensurePlaylists(false)
     Qt.callLater(function() {
-      queryInput.forceActiveFocus()
+      queryInput.focusInput()
       resultsList.positionViewAtBeginning()
     })
   }
@@ -52,13 +51,8 @@ Rectangle {
     closed()
   }
 
-  function settingBool(key, fallback) {
-    return svc ? String(svc.setting(key, fallback)) === "true" : fallback
-  }
-
-  function settingStr(key, fallback) {
-    return svc ? String(svc.setting(key, fallback)) : fallback
-  }
+  function settingBool(key, fallback) { return svc ? svc.settingBool(key, fallback) : fallback }
+  function settingStr(key, fallback) { return svc ? svc.settingStr(key, fallback) : fallback }
 
   // Recomputed only while opened so closed popups keep zero overhead.
   readonly property var allCommands: {
@@ -220,9 +214,8 @@ Rectangle {
     if (s) {
       const eqOn = root.settingBool("eqEnabled", false)
       const eqCur = root.settingStr("eqPreset", "flat")
-      const eqKeys = ["flat", "bass", "treble", "vocal", "loudness"]
-      for (let ei = 0; ei < eqKeys.length; ei++) {
-        const key = eqKeys[ei], preset = Model.EQ_PRESETS[key], act = eqOn && eqCur === key
+      for (let ei = 0; ei < Model.EQ_PRESET_KEYS.length; ei++) {
+        const key = Model.EQ_PRESET_KEYS[ei], preset = Model.EQ_PRESETS[key], act = eqOn && eqCur === key
         const t = SwampTheme.Strings.t("palette.cmd.eqPreset").arg(preset.label)
         add(catEq, t, act ? "check" : "more", "eq equalizer preset " + key + " " + preset.label,
             function() { s.applyEqPreset(key); toast(t) }, act ? stAct : "", act)
@@ -234,8 +227,7 @@ Rectangle {
     // ---- PipeWire Outputs ----
     const sinks = (s && Array.isArray(s.audioSinks)) ? s.audioSinks : []
     for (let oi = 0; oi < sinks.length; oi++) {
-      const sk = sinks[oi]
-      const chosen = !!s && ((s.selectedSink && s.selectedSink === sk.name) || (!s.selectedSink && sk.isDefault))
+      const sk = sinks[oi], chosen = !!sk.chosen
       const t = sk.isDefault ? SwampTheme.Strings.t("drawer.defaultSink").arg(sk.label) : sk.label
       add(catOutput, t, chosen ? "check" : "output", "output audio sink pipewire device speaker headphones " + sk.label + " " + sk.name,
           function() { s.moveAudioToSink(sk.name); toast(SwampTheme.Strings.t("palette.toast.output").arg(t)) }, chosen ? stAct : "", chosen)
@@ -406,100 +398,45 @@ Rectangle {
       spacing: 8
 
       // ---- Search input row ----
-      Rectangle {
+      TextField {
+        id: queryInput
         width: parent.width
-        height: 36
-        radius: 10
-        color: SwampTheme.Palette.fill
-        border.width: 1
-        border.color: queryInput.activeFocus ? SwampTheme.Palette.accent : SwampTheme.Palette.hairline
-
-        Row {
-          anchors.fill: parent
-          anchors.leftMargin: 10
-          anchors.rightMargin: 8
-          spacing: 8
-
-          Glyph {
-            anchors.verticalCenter: parent.verticalCenter
-            name: "search"
-            size: 14
-            color: SwampTheme.Palette.accent
-          }
-
-          Item {
-            width: Math.max(80, parent.width - 14 - (clearBtn.visible ? clearBtn.implicitWidth + 16 : 8))
-            height: parent.height
-
-            TextInput {
-              id: queryInput
-              activeFocusOnTab: root.opened
-              anchors.fill: parent
-              verticalAlignment: TextInput.AlignVCenter
-              color: SwampTheme.Palette.text
-              selectionColor: SwampTheme.Palette.accent
-              selectedTextColor: SwampTheme.Palette.accentText
-              font.family: Style.fontFamily
-              font.pixelSize: Math.max(12, Style.font.body)
-              renderType: Text.NativeRendering
-              font.hintingPreference: Font.PreferVerticalHinting
-              selectByMouse: true
-              clip: true
-
-              onTextChanged: {
-                root.selectedIndex = 0
-                resultsList.positionViewAtBeginning()
-              }
-
-              Keys.onPressed: function(event) {
-                const k = event.key
-                const ctrl = !!(event.modifiers & Qt.ControlModifier)
-                if (k === Qt.Key_Escape || (ctrl && k === Qt.Key_K)) {
-                  root.closePalette()
-                  event.accepted = true
-                } else if (k === Qt.Key_Down || (ctrl && (k === Qt.Key_N || k === Qt.Key_J))) {
-                  root.moveSelection(1)
-                  event.accepted = true
-                } else if (k === Qt.Key_Up || (ctrl && k === Qt.Key_P)) {
-                  root.moveSelection(-1)
-                  event.accepted = true
-                } else if (k === Qt.Key_PageDown) {
-                  root.moveSelection(6)
-                  event.accepted = true
-                } else if (k === Qt.Key_PageUp) {
-                  root.moveSelection(-6)
-                  event.accepted = true
-                } else if (ctrl && k === Qt.Key_U) {
-                  queryInput.text = ""
-                  event.accepted = true
-                } else if (k === Qt.Key_Return || k === Qt.Key_Enter) {
-                  root.executeSelected()
-                  event.accepted = true
-                }
-              }
-
-              CrispText {
-                anchors.fill: parent
-                verticalAlignment: Text.AlignVCenter
-                visible: queryInput.text === ""
-                text: SwampTheme.Strings.t("palette.placeholder")
-                role: "caption"
-              }
-            }
-          }
-
-          HitButton {
-            id: clearBtn
-            activeFocusOnTab: false
-            visible: queryInput.text !== ""
-            anchors.verticalCenter: parent.verticalCenter
-            glyph: "close"
-            glyphSize: 12
-            circular: true
-            onClicked: {
-              queryInput.text = ""
-              queryInput.forceActiveFocus()
-            }
+        tabStop: root.opened
+        leadingGlyph: "search"
+        leadingGlyphSize: 14
+        leadingGlyphColor: SwampTheme.Palette.accent
+        placeholder: SwampTheme.Strings.t("palette.placeholder")
+        clearable: true
+        clearGlyphSize: 12
+        onTextChanged: {
+          root.selectedIndex = 0
+          resultsList.positionViewAtBeginning()
+        }
+        onCleared: queryInput.focusInput()
+        onKeyPressed: function(event) {
+          const k = event.key
+          const ctrl = !!(event.modifiers & Qt.ControlModifier)
+          if (k === Qt.Key_Escape || (ctrl && k === Qt.Key_K)) {
+            root.closePalette()
+            event.accepted = true
+          } else if (k === Qt.Key_Down || (ctrl && (k === Qt.Key_N || k === Qt.Key_J))) {
+            root.moveSelection(1)
+            event.accepted = true
+          } else if (k === Qt.Key_Up || (ctrl && k === Qt.Key_P)) {
+            root.moveSelection(-1)
+            event.accepted = true
+          } else if (k === Qt.Key_PageDown) {
+            root.moveSelection(6)
+            event.accepted = true
+          } else if (k === Qt.Key_PageUp) {
+            root.moveSelection(-6)
+            event.accepted = true
+          } else if (ctrl && k === Qt.Key_U) {
+            queryInput.text = ""
+            event.accepted = true
+          } else if (k === Qt.Key_Return || k === Qt.Key_Enter) {
+            root.executeSelected()
+            event.accepted = true
           }
         }
       }

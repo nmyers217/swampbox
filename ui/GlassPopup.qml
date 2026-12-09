@@ -18,16 +18,54 @@ Item {
   property int cardHeight: 420
   property int margin: Style.gapsOut
   property bool acceptsKeyboardFocus: true
-  readonly property bool albumColors: !svc || String(svc.setting("albumColors", true)) !== "false"
+  readonly property bool albumColors: !svc || svc.settingBool("albumColors", true)
   readonly property bool compositorBlur: !!svc && !!svc.glass && svc.glass.compositor
-  readonly property bool calmMotion: !!svc && String(svc.setting("motion", "full")) === "reduced"
+  readonly property bool calmMotion: !!svc && svc.settingStr("motion", "full") === "reduced"
   property Item focusTarget: null
-  property Item modalFocusRoot: null
-  property bool dismissOnEscape: true
+  property Item extraModalRoot: null
+  property string paletteSurface: ""
+  property string paletteActiveDrawer: ""
+  property string hintShortcutSummary: ""
+  property real toastBottomMargin: 12
+  readonly property bool paletteOpened: commandPalette.opened
+  readonly property Item modalFocusRoot: commandPalette.opened
+    ? commandPalette
+    : (hintOverlay.active ? hintOverlay : extraModalRoot)
   property bool focusPrimed: false
   property bool _countedPosObserver: false
 
+  signal paletteOpenLibrary(string tab, string sub)
+  signal paletteOpenDetail(string browseId)
+  signal paletteOpenMini()
+  signal paletteToggleDrawer(string drawer)
+
   default property alias body: bodyHost.children
+
+  function handleOverlayKey(event, blocked) {
+    const k = event.key
+    const ctrl = !!(event.modifiers & Qt.ControlModifier)
+    if (k === Qt.Key_Escape) {
+      if (commandPalette.opened) { commandPalette.closePalette(); event.accepted = true; return true }
+      if (hintOverlay.active) { hintOverlay.closeHints(); event.accepted = true; return true }
+      return false
+    }
+    if (blocked) return true
+    if ((ctrl && k === Qt.Key_K) || k === Qt.Key_Colon) {
+      if (hintOverlay.active) hintOverlay.closeHints()
+      if (commandPalette.opened) commandPalette.closePalette()
+      else commandPalette.openPalette()
+      event.accepted = true
+      return true
+    }
+    if (commandPalette.opened) return true
+    if ((ctrl && k === Qt.Key_J) || (!ctrl && k === Qt.Key_F)) {
+      if (hintOverlay.active) hintOverlay.closeHints()
+      else hintOverlay.openHints()
+      event.accepted = true
+      return true
+    }
+    return hintOverlay.active
+  }
 
   function collectTabStops(item, out) {
     if (!item || !item.visible || !item.enabled) return
@@ -89,26 +127,24 @@ Item {
   }
 
   onOpenChanged: {
-    if (svc) {
-      if (open && !_countedPosObserver) {
-        _countedPosObserver = true
-        svc.positionObservers += 1
-      } else if (!open && _countedPosObserver) {
-        _countedPosObserver = false
-        svc.positionObservers = Math.max(0, svc.positionObservers - 1)
-      }
+    if (svc && open !== _countedPosObserver) {
+      _countedPosObserver = open
+      svc.positionObservers = Math.max(0, svc.positionObservers + (open ? 1 : -1))
     }
-    if (!bar) return
-    if (open) {
-      if (typeof bar.requestPopout === "function") bar.requestPopout(coordinatorKey)
-      primeKeyboardFocus()
-    } else {
+    if (!open) {
+      commandPalette.closePalette()
+      hintOverlay.closeHints()
+      paletteToast.hide()
       focusPrimeTimer.stop()
       focusPrimed = false
-      if (typeof bar.releasePopout === "function" && bar.activePopout === coordinatorKey) {
+      if (bar && typeof bar.releasePopout === "function" && bar.activePopout === coordinatorKey) {
         bar.releasePopout(coordinatorKey)
       }
+      return
     }
+    if (!bar) return
+    if (typeof bar.requestPopout === "function") bar.requestPopout(coordinatorKey)
+    primeKeyboardFocus()
   }
 
   Component.onDestruction: {
@@ -247,12 +283,35 @@ Item {
             }
           }
         }
-        Keys.onEscapePressed: function(event) {
-          if (root.dismissOnEscape) {
-            event.accepted = true
-            root.close()
-          }
-        }
+      }
+
+      CommandPalette {
+        id: commandPalette
+        anchors.fill: parent
+        svc: root.svc
+        surface: root.paletteSurface
+        activeDrawer: root.paletteActiveDrawer
+        onOpenLibraryRequested: function(tab, sub) { root.paletteOpenLibrary(tab, sub) }
+        onOpenDetailRequested: function(browseId) { root.paletteOpenDetail(browseId) }
+        onOpenMiniRequested: root.paletteOpenMini()
+        onToggleDrawerRequested: function(drawer) { root.paletteToggleDrawer(drawer) }
+        onFeedback: function(msg) { paletteToast.show(msg) }
+        onClosed: if (root.focusTarget) root.focusTarget.forceActiveFocus()
+      }
+
+      HintOverlay {
+        id: hintOverlay
+        anchors.fill: parent
+        targetRoot: bodyHost
+        shortcutSummary: root.hintShortcutSummary
+        onClosed: if (root.focusTarget) root.focusTarget.forceActiveFocus()
+      }
+
+      ToastPill {
+        id: paletteToast
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: root.toastBottomMargin
       }
     }
   }

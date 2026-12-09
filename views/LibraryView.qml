@@ -33,37 +33,19 @@ Item {
   }
 
   readonly property var computedRows: {
+    if (showSignedOutPrompt) return []
     if (section === "offline") {
-      if (!svc || !svc.offline) return []
-      const out = []
-      const cols = Array.isArray(svc.offline.collections) ? svc.offline.collections : []
-      if (cols.length > 0) {
-        out.push({ header: SwampTheme.Strings.t("offline.collectionsHeader") })
-        for (let i = 0; i < cols.length; i++) {
-          const c = cols[i]
-          out.push({
-            item: {
-              kind: c.kind || "playlist",
-              offlineCollectionId: c.id,
-              title: c.title || c.id,
-              subtitle: SwampTheme.Strings.t("offline.collectionProgress")
-                .arg(Number(c.cachedCount) || 0)
-                .arg(Number(c.totalCount) || 0)
-                .arg(Model.formatBytes(c.sizeBytes || 0)),
-              thumb: c.thumb || ""
-            }
-          })
+      return svc ? Model.offlineRows(
+        svc.offline,
+        SwampTheme.Strings.t("offline.collectionsHeader"),
+        SwampTheme.Strings.t("offline.tracksHeader"),
+        function(c) {
+          return SwampTheme.Strings.t("offline.collectionProgress")
+            .arg(Number(c.cachedCount) || 0)
+            .arg(Number(c.totalCount) || 0)
+            .arg(Model.formatBytes(c.sizeBytes || 0))
         }
-      }
-      const tracks = Array.isArray(svc.offline.tracks) ? svc.offline.tracks : []
-      if (tracks.length > 0) {
-        out.push({ header: SwampTheme.Strings.t("offline.tracksHeader") })
-        for (let j = 0; j < tracks.length; j++) {
-          const t = tracks[j]
-          out.push({ item: t, n: j + 1, offlineTrack: true })
-        }
-      }
-      return out
+      ) : []
     }
     if (!currentData) return []
     if (section === "songs") return Model.trackRows(currentData.tracks || [])
@@ -278,42 +260,20 @@ Item {
       }
     }
 
-    // Signed-out prompt (hidden when browsing Offline tab)
-    Item {
-      visible: root.showSignedOutPrompt
-      width: parent.width
-      height: Math.max(120, parent.height - 38)
-
-      Column {
-        anchors.centerIn: parent
-        spacing: 10
-
-        UI.CrispText {
-          anchors.horizontalCenter: parent.horizontalCenter
-          text: SwampTheme.Strings.t("library.signInPrompt")
-          role: "title"
-        }
-
-        UI.HitButton {
-          anchors.horizontalCenter: parent.horizontalCenter
-          label: SwampTheme.Strings.t("library.signInButton")
-          solid: true
-          onClicked: if (root.svc) root.svc.beginSignIn()
-        }
-      }
-    }
-
     RowList {
       id: rowList
-      visible: !root.showSignedOutPrompt
       svc: root.svc
       width: parent.width
       height: Math.max(120, parent.height - 38 - (offlineBar.visible ? 48 : 0))
       rows: root.computedRows
-      loading: root.loading
-      emptyText: root.section === "offline"
-        ? SwampTheme.Strings.t("offline.empty")
-        : SwampTheme.Strings.t("library.empty").arg(SwampTheme.Strings.t("library.tab." + root.section))
+      loading: !root.showSignedOutPrompt && root.loading
+      emptyText: root.showSignedOutPrompt
+        ? SwampTheme.Strings.t("library.signInPrompt")
+        : (root.section === "offline"
+          ? SwampTheme.Strings.t("offline.empty")
+          : SwampTheme.Strings.t("library.empty").arg(SwampTheme.Strings.t("library.tab." + root.section)))
+      emptyActionLabel: root.showSignedOutPrompt ? SwampTheme.Strings.t("library.signInButton") : ""
+      onEmptyActionClicked: if (root.svc) root.svc.beginSignIn()
       onActivateItem: function(r) {
         if (root.section === "offline" && root.svc && r && r.item) {
           if (r.item.offlineCollectionId) {

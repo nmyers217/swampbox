@@ -41,29 +41,24 @@ UI.GlassPopup {
   }
 
   cardWidth: small ? 324 : 364
-  cardHeight: Math.max(Math.round(mainCol.implicitHeight + 28), commandPalette.opened ? 396 : 0)
-  dismissOnEscape: false
+  cardHeight: Math.max(Math.round(mainCol.implicitHeight + 28), paletteOpened ? 396 : 0)
   focusTarget: miniKeyRoot
-  modalFocusRoot: commandPalette.opened ? commandPalette : (hintOverlay.active ? hintOverlay : null)
+  paletteSurface: "mini"
+  paletteActiveDrawer: activeDrawer
+  hintShortcutSummary: SwampTheme.Strings.t("hints.bar.mini")
+  toastBottomMargin: 12
+  onPaletteOpenLibrary: function(tab, sub) { root.openLibraryRequested(tab, sub, "") }
+  onPaletteOpenDetail: function(browseId) { root.openLibraryRequested("library", "", browseId) }
+  onPaletteToggleDrawer: function(drawer) { root.toggleDrawer(drawer) }
 
   onOpenChanged: {
-    if (!open) {
-      activeDrawer = ""
-      commandPalette.closePalette()
-      hintOverlay.closeHints()
-      paletteToast.hide()
-    } else {
-      Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
-    }
+    if (!open) activeDrawer = ""
+    else Qt.callLater(function() { miniKeyRoot.forceActiveFocus() })
   }
   onWantsVisualizerChanged: {
-    if (!svc) return
-    if (wantsVisualizer && !_countedVizObserver) {
-      _countedVizObserver = true
-      svc.visualizerObservers += 1
-    } else if (!wantsVisualizer && _countedVizObserver) {
-      _countedVizObserver = false
-      svc.visualizerObservers = Math.max(0, svc.visualizerObservers - 1)
+    if (svc && wantsVisualizer !== _countedVizObserver) {
+      _countedVizObserver = wantsVisualizer
+      svc.visualizerObservers = Math.max(0, svc.visualizerObservers + (wantsVisualizer ? 1 : -1))
     }
   }
   Component.onDestruction: {
@@ -118,15 +113,12 @@ UI.GlassPopup {
 
     // Fallback keys when no focused child control (HitButton, LineSlider, etc.) consumed them.
     Keys.onPressed: function(event) {
+      if (root.handleOverlayKey(event, false)) return
       const k = event.key
       const ctrl = !!(event.modifiers & Qt.ControlModifier)
 
       if (k === Qt.Key_Escape) {
-        if (commandPalette.opened) {
-          commandPalette.closePalette()
-        } else if (hintOverlay.active) {
-          hintOverlay.closeHints()
-        } else if (root.activeDrawer !== "") {
+        if (root.activeDrawer !== "") {
           root.activeDrawer = ""
           miniKeyRoot.forceActiveFocus()
         } else {
@@ -135,25 +127,6 @@ UI.GlassPopup {
         event.accepted = true
         return
       }
-
-      if ((ctrl && k === Qt.Key_K) || k === Qt.Key_Colon) {
-        if (hintOverlay.active) hintOverlay.closeHints()
-        if (commandPalette.opened) commandPalette.closePalette()
-        else commandPalette.openPalette()
-        event.accepted = true
-        return
-      }
-
-      if (commandPalette.opened) return
-
-      if ((ctrl && k === Qt.Key_J) || (!ctrl && k === Qt.Key_F)) {
-        if (hintOverlay.active) hintOverlay.closeHints()
-        else hintOverlay.openHints()
-        event.accepted = true
-        return
-      }
-
-      if (hintOverlay.active) return
 
       if (k === Qt.Key_Slash || (ctrl && k === Qt.Key_F)) {
         root.openLibraryRequested("search", "", "")
@@ -421,34 +394,5 @@ UI.GlassPopup {
       onOpenFullQueueRequested: root.openLibraryRequested("queue", "", "")
     }
   }
-
-    // ---- Command Palette overlay (Ctrl+K or :) ----
-    UI.CommandPalette {
-      id: commandPalette
-      anchors.fill: parent
-      svc: root.svc
-      surface: "mini"
-      activeDrawer: root.activeDrawer
-      onOpenLibraryRequested: function(tab, sub) { root.openLibraryRequested(tab, sub, "") }
-      onOpenDetailRequested: function(browseId) { root.openLibraryRequested("library", "", browseId) }
-      onToggleDrawerRequested: function(drawer) { root.toggleDrawer(drawer) }
-      onFeedback: function(msg) { paletteToast.show(msg) }
-      onClosed: miniKeyRoot.forceActiveFocus()
-    }
-
-    UI.HintOverlay {
-      id: hintOverlay
-      anchors.fill: parent
-      targetRoot: miniKeyRoot
-      shortcutSummary: SwampTheme.Strings.t("hints.bar.mini")
-      onClosed: miniKeyRoot.forceActiveFocus()
-    }
-
-    UI.ToastPill {
-      id: paletteToast
-      anchors.horizontalCenter: parent.horizontalCenter
-      anchors.bottom: parent.bottom
-      anchors.bottomMargin: 12
-    }
   }
 }

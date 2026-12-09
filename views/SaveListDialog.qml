@@ -1,5 +1,4 @@
 import QtQuick
-import qs.Commons
 import "../theme" as SwampTheme
 import "../ui" as UI
 
@@ -30,7 +29,7 @@ Rectangle {
     duplicatePlaylistId = ""
     duplicateTitle = ""
     loading = true
-    Qt.callLater(function() { newTitleInput.forceActiveFocus() })
+    Qt.callLater(function() { newTitleInput.focusInput() })
     svc.rpc("playlist.options", { videoId: item.videoId }, function(ok, data, err) {
       root.loading = false
       if (ok && data && Array.isArray(data.playlists)) {
@@ -140,40 +139,17 @@ Rectangle {
         width: parent.width
         spacing: 6
 
-        Rectangle {
+        UI.TextField {
+          id: newTitleInput
           width: parent.width - createBtn.implicitWidth - 6
           height: 32
           radius: 8
-          color: SwampTheme.Palette.fill
-          border.width: 1
-          border.color: newTitleInput.activeFocus ? SwampTheme.Palette.accent : SwampTheme.Palette.hairline
-
-          TextInput {
-            id: newTitleInput
-            activeFocusOnTab: true
-            anchors.fill: parent
-            anchors.leftMargin: 10
-            anchors.rightMargin: 10
-            verticalAlignment: TextInput.AlignVCenter
-            color: SwampTheme.Palette.text
-            font.family: Style.fontFamily
-            font.pixelSize: Math.max(12, Style.font.body)
-            renderType: Text.NativeRendering
-            font.hintingPreference: Font.PreferVerticalHinting
-            selectByMouse: true
-            clip: true
-            onAccepted: root.createNew()
-            Keys.onEscapePressed: function(event) {
+          placeholder: SwampTheme.Strings.t("saveList.newPlaceholder")
+          onAccepted: root.createNew()
+          onKeyPressed: function(event) {
+            if (event.key === Qt.Key_Escape) {
               root.closeDialog()
               event.accepted = true
-            }
-
-            UI.CrispText {
-              anchors.fill: parent
-              verticalAlignment: Text.AlignVCenter
-              visible: newTitleInput.text === ""
-              text: SwampTheme.Strings.t("saveList.newPlaceholder")
-              role: "caption"
             }
           }
         }

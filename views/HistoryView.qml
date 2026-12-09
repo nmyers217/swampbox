@@ -48,30 +48,14 @@ Item {
     }
   }
 
-  Column {
-    visible: !root.svc || !root.svc.signedIn
-    anchors.centerIn: parent
-    spacing: 10
-
-    UI.CrispText {
-      anchors.horizontalCenter: parent.horizontalCenter
-      text: SwampTheme.Strings.t("history.signInPrompt")
-      role: "title"
-    }
-    UI.HitButton {
-      anchors.horizontalCenter: parent.horizontalCenter
-      label: SwampTheme.Strings.t("library.signInButton")
-      solid: true
-      onClicked: if (root.svc) root.svc.beginSignIn()
-    }
-  }
+  readonly property bool signedIn: !!root.svc && root.svc.signedIn
 
   Column {
-    visible: !!root.svc && root.svc.signedIn
     anchors.fill: parent
     spacing: 6
 
     Item {
+      visible: root.signedIn
       width: parent.width
       height: 28
 
@@ -97,10 +81,12 @@ Item {
       id: rowList
       svc: root.svc
       width: parent.width
-      height: Math.max(120, parent.height - 34)
-      rows: root.rows
-      loading: root.loading
-      emptyText: SwampTheme.Strings.t("history.empty")
+      height: Math.max(120, parent.height - (root.signedIn ? 34 : 0))
+      rows: root.signedIn ? root.rows : []
+      loading: root.signedIn && root.loading
+      emptyText: root.signedIn ? SwampTheme.Strings.t("history.empty") : SwampTheme.Strings.t("history.signInPrompt")
+      emptyActionLabel: root.signedIn ? "" : SwampTheme.Strings.t("library.signInButton")
+      onEmptyActionClicked: if (root.svc) root.svc.beginSignIn()
       onActivateItem: function(r) { root.activateItem(r) }
       onSaveToPlaylistItem: function(it) { root.saveToPlaylistItem(it) }
     }

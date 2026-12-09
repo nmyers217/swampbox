@@ -1,5 +1,4 @@
 import QtQuick
-import qs.Commons
 import "../lib/Model.js" as Model
 import "../theme" as SwampTheme
 import "../ui" as UI
@@ -29,8 +28,7 @@ Item {
 
   function focusSearch() {
     suggestCursor = -1
-    searchInput.forceActiveFocus()
-    searchInput.selectAll()
+    searchInput.focusInput()
   }
 
   function loadHome() {
@@ -96,7 +94,7 @@ Item {
         return
       }
       root.svc.rpc("suggest", { q: q }, function(ok, data) {
-        if (ok && data && Array.isArray(data.suggestions) && searchInput.activeFocus) {
+        if (ok && data && Array.isArray(data.suggestions) && searchInput.inputActiveFocus) {
           root.suggestions = data.suggestions.slice(0, 6)
         }
       })
@@ -108,105 +106,58 @@ Item {
     spacing: 8
 
     // Search input bar
-    Rectangle {
+    UI.TextField {
+      id: searchInput
       width: parent.width
-      height: 36
-      radius: 10
-      color: SwampTheme.Palette.fill
-      border.width: 1
-      border.color: searchInput.activeFocus ? SwampTheme.Palette.accent : SwampTheme.Palette.hairline
-
-      Row {
-        anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 6
-        spacing: 8
-
-        UI.Glyph {
-          anchors.verticalCenter: parent.verticalCenter
-          name: "search"
-          size: 15
-          color: SwampTheme.Palette.secondary
+      leadingGlyph: "search"
+      placeholder: SwampTheme.Strings.t("search.placeholder")
+      clearable: true
+      hintable: true
+      onTextEdited: {
+        root.suggestCursor = -1
+        suggestTimer.restart()
+      }
+      onAccepted: {
+        if (root.suggestCursor >= 0 && root.suggestCursor < root.suggestions.length) {
+          const pick = root.suggestions[root.suggestCursor]
+          text = pick
+          root.suggestCursor = -1
+          root.runSearch(pick, root.filter)
+        } else {
+          root.runSearch(text, root.filter)
         }
-
-        TextInput {
-          id: searchInput
-          readonly property bool isHintTarget: true
-          function hintActivate() { root.focusSearch() }
-          activeFocusOnTab: true
-          anchors.verticalCenter: parent.verticalCenter
-          width: Math.max(80, parent.width - 56)
-          color: SwampTheme.Palette.text
-          font.family: Style.fontFamily
-          font.pixelSize: Math.max(12, Style.font.body)
-          renderType: Text.NativeRendering
-          font.hintingPreference: Font.PreferVerticalHinting
-          selectByMouse: true
-          clip: true
-          onTextEdited: {
-            root.suggestCursor = -1
-            suggestTimer.restart()
-          }
-          onAccepted: {
-            if (root.suggestCursor >= 0 && root.suggestCursor < root.suggestions.length) {
-              const pick = root.suggestions[root.suggestCursor]
-              text = pick
-              root.suggestCursor = -1
-              root.runSearch(pick, root.filter)
-            } else {
-              root.runSearch(text, root.filter)
-            }
+        root.returnFocusRequested()
+      }
+      onCleared: {
+        root.filter = ""
+        root.runSearch("", "")
+      }
+      onKeyPressed: function(event) {
+        if (event.key === Qt.Key_Down) {
+          if (root.suggestions.length > 0) {
+            root.suggestCursor = (root.suggestCursor + 1) % root.suggestions.length
+          } else {
             root.returnFocusRequested()
+            rowList.moveCursor(1)
           }
-          Keys.onDownPressed: function(event) {
-            if (root.suggestions.length > 0) {
-              root.suggestCursor = (root.suggestCursor + 1) % root.suggestions.length
-            } else {
-              root.returnFocusRequested()
-              rowList.moveCursor(1)
-            }
+          event.accepted = true
+        } else if (event.key === Qt.Key_Up) {
+          if (root.suggestions.length > 0) {
+            root.suggestCursor = (root.suggestCursor - 1 + root.suggestions.length) % root.suggestions.length
             event.accepted = true
           }
-          Keys.onUpPressed: function(event) {
-            if (root.suggestions.length > 0) {
-              root.suggestCursor = (root.suggestCursor - 1 + root.suggestions.length) % root.suggestions.length
-              event.accepted = true
-            }
-          }
-          Keys.onEscapePressed: function(event) {
-            if (root.suggestions.length) {
-              root.suggestions = []
-              root.suggestCursor = -1
-            } else if (text !== "") {
-              text = ""
-              root.filter = ""
-              root.runSearch("", "")
-            } else {
-              root.returnFocusRequested()
-            }
-            event.accepted = true
-          }
-
-          UI.CrispText {
-            anchors.fill: parent
-            verticalAlignment: Text.AlignVCenter
-            visible: searchInput.text === ""
-            text: SwampTheme.Strings.t("search.placeholder")
-            role: "caption"
-          }
-        }
-
-        UI.HitButton {
-          visible: searchInput.text !== ""
-          anchors.verticalCenter: parent.verticalCenter
-          glyph: "close"
-          glyphSize: 13
-          circular: true
-          onClicked: {
-            searchInput.text = ""
+        } else if (event.key === Qt.Key_Escape) {
+          if (root.suggestions.length) {
+            root.suggestions = []
+            root.suggestCursor = -1
+          } else if (text !== "") {
+            text = ""
             root.filter = ""
             root.runSearch("", "")
+          } else {
+            root.returnFocusRequested()
           }
+          event.accepted = true
         }
       }
     }

@@ -41,12 +41,30 @@ Item {
     settingsFlick.contentY = toEnd ? Math.max(0, settingsFlick.contentHeight - settingsFlick.height) : 0
   }
 
-  function settingBool(key, fallback) {
-    return svc ? String(svc.setting(key, fallback)) === "true" : fallback
+  function settingBool(key, fallback) { return svc ? svc.settingBool(key, fallback) : fallback }
+  function settingStr(key, fallback) { return svc ? svc.settingStr(key, fallback) : fallback }
+
+  component Card: Rectangle {
+    default property alias content: cardCol.data
+    property real pad: 8
+    property real spacing: 3
+    width: parent.width
+    height: cardCol.implicitHeight + pad * 2
+    radius: 10
+    color: SwampTheme.Palette.fill
+    border.width: 1
+    border.color: SwampTheme.Palette.hairline
+    Column { id: cardCol; anchors.fill: parent; anchors.margins: parent.pad; spacing: parent.spacing }
   }
 
-  function settingStr(key, fallback) {
-    return svc ? String(svc.setting(key, fallback)) : fallback
+  component ConfirmButton: UI.HitButton {
+    property string actionId: ""
+    property string idleLabel: ""
+    property string confirmLabel: ""
+    signal confirmed()
+    label: root.armedAction === actionId ? confirmLabel : idleLabel
+    foreground: root.armedAction === actionId ? SwampTheme.Palette.danger : SwampTheme.Palette.text
+    onClicked: root.armOrRun(actionId, confirmed)
   }
 
   component ToggleList: Column {
@@ -147,59 +165,20 @@ Item {
 
       Repeater {
         model: root.navSections
-        delegate: Rectangle {
-          id: navItem
+        delegate: UI.HitButton {
           required property var modelData
-          readonly property bool selected: root.section === modelData.key
-          readonly property bool isHintTarget: true
-          function hintActivate() { root.section = modelData.key; settingsFlick.contentY = 0 }
-          activeFocusOnTab: visible
           width: parent.width
           height: 36
           radius: 9
-          color: selected ? SwampTheme.Palette.selected : ((navMouse.containsMouse || navItem.activeFocus) ? SwampTheme.Palette.fillHover : "transparent")
-          border.width: navItem.activeFocus ? 2 : 0
-          border.color: SwampTheme.Palette.accent
-
+          alignLeft: true
+          glyph: modelData.glyph
+          glyphSize: 14
+          label: modelData.label
+          active: root.section === modelData.key
           Accessible.role: Accessible.PageTab
-          Accessible.name: modelData.label
-
-          Keys.onPressed: function(event) {
-            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-              navItem.hintActivate()
-              event.accepted = true
-            }
-          }
-
-          Row {
-            anchors.fill: parent
-            anchors.leftMargin: 10
-            anchors.rightMargin: 10
-            spacing: 8
-
-            UI.Glyph {
-              anchors.verticalCenter: parent.verticalCenter
-              name: modelData.glyph
-              size: 14
-              color: selected ? SwampTheme.Palette.accent : SwampTheme.Palette.secondary
-            }
-
-            UI.CrispText {
-              anchors.verticalCenter: parent.verticalCenter
-              width: parent.width - 24
-              text: modelData.label
-              role: "body"
-              font.weight: selected ? Font.Bold : Font.Normal
-              color: selected ? SwampTheme.Palette.accent : SwampTheme.Palette.text
-            }
-          }
-
-          MouseArea {
-            id: navMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.section = modelData.key
+          onClicked: {
+            root.section = modelData.key
+            settingsFlick.contentY = 0
           }
         }
       }
@@ -337,16 +316,15 @@ Item {
               }
             }
 
-            UI.HitButton {
+            ConfirmButton {
               visible: !!root.svc && root.svc.signedIn
-              label: root.armedAction === "signout"
-                ? SwampTheme.Strings.t("settings.account.confirmSignOut")
-                : SwampTheme.Strings.t("settings.account.signOut")
-              foreground: root.armedAction === "signout" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
-              onClicked: root.armOrRun("signout", function() {
+              actionId: "signout"
+              idleLabel: SwampTheme.Strings.t("settings.account.signOut")
+              confirmLabel: SwampTheme.Strings.t("settings.account.confirmSignOut")
+              onConfirmed: {
                 root.svc.rpc("signout", {})
                 root.actionNote = SwampTheme.Strings.t("settings.account.signedOut")
-              })
+              }
             }
           }
 
@@ -507,7 +485,7 @@ Item {
               width: parent.width
               spacing: 6
               Repeater {
-                model: ["flat", "bass", "treble", "vocal", "loudness"]
+                model: Model.EQ_PRESET_KEYS
                 delegate: UI.HitButton {
                   required property string modelData
                   label: Model.EQ_PRESETS[modelData].label
@@ -527,13 +505,12 @@ Item {
               model: root.svc ? root.svc.audioSinks : []
               delegate: UI.HitButton {
                 required property var modelData
-                readonly property bool chosen: !!root.svc && ((root.svc.selectedSink && root.svc.selectedSink === modelData.name) || (!root.svc.selectedSink && modelData.isDefault))
                 width: parent.width
-                glyph: chosen ? "check" : "output"
+                glyph: modelData.chosen ? "check" : "output"
                 label: modelData.isDefault
                   ? SwampTheme.Strings.t("drawer.defaultSink").arg(modelData.label)
                   : modelData.label
-                active: chosen
+                active: !!modelData.chosen
                 onClicked: if (root.svc) root.svc.moveAudioToSink(modelData.name)
               }
             }
@@ -552,101 +529,74 @@ Item {
             items: [{ key: "globalKeys", label: SwampTheme.Strings.t("settings.engine.globalKeys"), def: true }]
           }
 
-          Rectangle {
-            width: parent.width
-            height: keysCol.implicitHeight + 16
-            radius: 10
-            color: SwampTheme.Palette.fill
-            border.width: 1
-            border.color: SwampTheme.Palette.hairline
-
-            Column {
-              id: keysCol
-              anchors.fill: parent
-              anchors.margins: 8
-              spacing: 3
-
-              UI.CrispText { text: SwampTheme.Strings.t("settings.engine.keyboardNav"); role: "caption"; font.weight: Font.Bold }
-              UI.CrispText {
-                width: parent.width
-                wrapMode: Text.WordWrap
-                elide: Text.ElideNone
-                text: SwampTheme.Strings.t("settings.engine.keyboardLine1")
-                role: "caption"
-              }
-              UI.CrispText {
-                width: parent.width
-                wrapMode: Text.WordWrap
-                elide: Text.ElideNone
-                text: SwampTheme.Strings.t("settings.engine.keyboardLine2")
-                role: "caption"
-              }
+          Card {
+            UI.CrispText { text: SwampTheme.Strings.t("settings.engine.keyboardNav"); role: "caption"; font.weight: Font.Bold }
+            UI.CrispText {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              elide: Text.ElideNone
+              text: SwampTheme.Strings.t("settings.engine.keyboardLine1")
+              role: "caption"
+            }
+            UI.CrispText {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              elide: Text.ElideNone
+              text: SwampTheme.Strings.t("settings.engine.keyboardLine2")
+              role: "caption"
             }
           }
 
           // Offline Audio Cache section
-          Rectangle {
-            width: parent.width
-            height: offlineCol.implicitHeight + 16
-            radius: 10
-            color: SwampTheme.Palette.fill
-            border.width: 1
-            border.color: SwampTheme.Palette.hairline
+          Card {
+            spacing: 8
 
-            Column {
-              id: offlineCol
-              anchors.fill: parent
-              anchors.margins: 8
+            Row {
+              width: parent.width
               spacing: 8
 
-              Row {
-                width: parent.width
-                spacing: 8
-
-                UI.CrispText {
-                  text: SwampTheme.Strings.t("settings.engine.offlineHeading")
-                  role: "body"
-                  font.weight: Font.Bold
-                }
-
-                UI.CrispText {
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: root.svc
-                    ? SwampTheme.Strings.t("settings.engine.offlineUsage")
-                        .arg(Model.formatBytes(root.svc.offlineTotalBytes))
-                        .arg(root.svc.offlineTrackCount)
-                    : ""
-                  role: "caption"
-                }
+              UI.CrispText {
+                text: SwampTheme.Strings.t("settings.engine.offlineHeading")
+                role: "body"
+                font.weight: Font.Bold
               }
 
-              ChoiceGroup {
-                heading: SwampTheme.Strings.t("settings.engine.offlineLimit")
-                settingKey: "offlineMaxMb"
-                fallback: "2048"
-                options: [
-                  { k: "500", l: "500 MB" },
-                  { k: "1024", l: "1 GB" },
-                  { k: "2048", l: "2 GB" },
-                  { k: "5120", l: "5 GB" },
-                  { k: "0", l: SwampTheme.Strings.t("settings.engine.offlineUnlimited") }
-                ]
+              UI.CrispText {
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.svc
+                  ? SwampTheme.Strings.t("settings.engine.offlineUsage")
+                      .arg(Model.formatBytes(root.svc.offlineTotalBytes))
+                      .arg(root.svc.offlineTrackCount)
+                  : ""
+                role: "caption"
               }
+            }
 
-              UI.HitButton {
-                visible: !!root.svc && (root.svc.offlineTrackCount > 0 || root.svc.offlineDownloading)
-                glyph: "download"
-                glyphSize: 13
-                label: root.armedAction === "clearOffline"
-                  ? SwampTheme.Strings.t("settings.engine.confirmClearOffline")
-                  : SwampTheme.Strings.t("settings.engine.clearOfflineCache")
-                foreground: root.armedAction === "clearOffline" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
-                onClicked: root.armOrRun("clearOffline", function() {
-                  root.svc.offlineRpc("offline.clear", {}, function(ok) {
-                    root.actionNote = ok
-                      ? SwampTheme.Strings.t("settings.engine.offlineCleared")
-                      : SwampTheme.Strings.t("settings.engine.clearCacheFailed")
-                  })
+            ChoiceGroup {
+              heading: SwampTheme.Strings.t("settings.engine.offlineLimit")
+              settingKey: "offlineMaxMb"
+              fallback: "2048"
+              options: [
+                { k: "500", l: "500 MB" },
+                { k: "1024", l: "1 GB" },
+                { k: "2048", l: "2 GB" },
+                { k: "5120", l: "5 GB" },
+                { k: "0", l: SwampTheme.Strings.t("settings.engine.offlineUnlimited") }
+              ]
+            }
+
+            ConfirmButton {
+              visible: !!root.svc && (root.svc.offlineTrackCount > 0 || root.svc.offlineDownloading)
+              glyph: "download"
+              glyphSize: 13
+              actionId: "clearOffline"
+              idleLabel: SwampTheme.Strings.t("settings.engine.clearOfflineCache")
+              confirmLabel: SwampTheme.Strings.t("settings.engine.confirmClearOffline")
+              onConfirmed: {
+                root.svc.offlineRpc("offline.clear", {}, function(ok) {
+                  root.actionNote = ok
+                    ? SwampTheme.Strings.t("settings.engine.offlineCleared")
+                    : SwampTheme.Strings.t("settings.engine.clearCacheFailed")
                 })
               }
             }
@@ -685,52 +635,37 @@ Item {
               }
             }
 
-            UI.HitButton {
-              label: root.armedAction === "erase"
-                ? SwampTheme.Strings.t("settings.engine.confirmReset")
-                : SwampTheme.Strings.t("settings.engine.resetSession")
-              foreground: root.armedAction === "erase" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
-              onClicked: root.armOrRun("erase", function() {
+            ConfirmButton {
+              actionId: "erase"
+              idleLabel: SwampTheme.Strings.t("settings.engine.resetSession")
+              confirmLabel: SwampTheme.Strings.t("settings.engine.confirmReset")
+              onConfirmed: {
                 root.svc.rpc("profile.erase", {}, function(ok) {
                   root.actionNote = ok
                     ? SwampTheme.Strings.t("settings.engine.sessionCleared")
                     : SwampTheme.Strings.t("settings.engine.resetFailed")
                 })
-              })
+              }
             }
           }
 
-          Rectangle {
-            width: parent.width
-            height: diagCol.implicitHeight + 16
-            radius: 10
-            color: SwampTheme.Palette.fill
-            border.width: 1
-            border.color: SwampTheme.Palette.hairline
-
-            Column {
-              id: diagCol
-              anchors.fill: parent
-              anchors.margins: 8
-              spacing: 3
-
-              UI.CrispText { text: SwampTheme.Strings.t("settings.engine.diagnostics"); role: "caption"; font.weight: Font.Bold }
-              UI.CrispText {
-                width: parent.width
-                text: "Daemon: Native Rust v" + Model.CODE_VERSION + " · Status: " + (root.svc ? root.svc.engine.status : "disconnected")
-                role: "caption"
-              }
-              UI.CrispText {
-                width: parent.width
-                text: "Engine: " + (root.svc && root.svc.engine.version ? root.svc.engine.version : "—") +
-                  " · PID: " + (root.svc ? root.svc.engine.pid : 0)
-                role: "caption"
-              }
-              UI.CrispText {
-                width: parent.width
-                text: "Art Cache Proxy: " + (root.svc && root.svc.artBaseUrl ? root.svc.artBaseUrl : "—")
-                role: "caption"
-              }
+          Card {
+            UI.CrispText { text: SwampTheme.Strings.t("settings.engine.diagnostics"); role: "caption"; font.weight: Font.Bold }
+            UI.CrispText {
+              width: parent.width
+              text: "Daemon: Native Rust v" + Model.CODE_VERSION + " · Status: " + (root.svc ? root.svc.engine.status : "disconnected")
+              role: "caption"
+            }
+            UI.CrispText {
+              width: parent.width
+              text: "Engine: " + (root.svc && root.svc.engine.version ? root.svc.engine.version : "—") +
+                " · PID: " + (root.svc ? root.svc.engine.pid : 0)
+              role: "caption"
+            }
+            UI.CrispText {
+              width: parent.width
+              text: "Art Cache Proxy: " + (root.svc && root.svc.artBaseUrl ? root.svc.artBaseUrl : "—")
+              role: "caption"
             }
           }
         }

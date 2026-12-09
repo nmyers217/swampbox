@@ -21,12 +21,14 @@ Item {
   property bool queueMode: false
   property bool loading: false
   property string emptyText: "Nothing here yet"
+  property string emptyActionLabel: ""
 
   signal activateItem(var row)
   signal openMore(string browseId, string params)
   signal saveToPlaylistItem(var item)
   signal moveQueueItem(int fromIdx, int toIdx)
   signal removeQueueItem(int idx, bool automix)
+  signal emptyActionClicked()
 
   activeFocusOnTab: visible && rows.length > 0
 
@@ -173,6 +175,254 @@ Item {
     activeFocusOnTab: false
   }
 
+  Component {
+    id: headerComp
+    Item {
+      readonly property var row: (parent && parent.modelData) ? parent.modelData : ({})
+      UI.CrispText {
+        anchors.left: parent.left
+        anchors.leftMargin: 6
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 6
+        text: parent.row.header || ""
+        role: "heading"
+      }
+      UI.HitButton {
+        visible: !!parent.row.more
+        anchors.right: parent.right
+        anchors.rightMargin: 4
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 2
+        label: SwampTheme.Strings.t("row.seeAll")
+        onClicked: root.openMore(parent.row.more, parent.row.moreParams || "")
+      }
+    }
+  }
+
+  Component {
+    id: shelfComp
+    ListView {
+      id: shelfList
+      readonly property int rowIdx: parent ? parent.index : -1
+      anchors.topMargin: 4
+      anchors.bottomMargin: 6
+      orientation: ListView.Horizontal
+      spacing: 12
+      clip: true
+      model: (parent && parent.modelData && parent.modelData.items) ? parent.modelData.items : []
+      Connections {
+        target: root
+        function onColCursorChanged() {
+          if (root.cursor === shelfList.rowIdx && root.colCursor >= 0) {
+            shelfList.positionViewAtIndex(root.colCursor, ListView.Contain)
+          }
+        }
+      }
+      delegate: ArtCard {
+        required property int index
+        width: 120
+        height: 162
+        artRadius: 10
+        idleColor: "transparent"
+        focused: root.cursor === shelfList.rowIdx && root.colCursor === index
+      }
+    }
+  }
+
+  Component {
+    id: gridComp
+    Flow {
+      id: gridFlow
+      readonly property int rowIdx: parent ? parent.index : -1
+      readonly property int cols: root.gridCols
+      readonly property real cellW: Math.floor((width - spacing * (cols - 1)) / cols)
+      anchors.topMargin: 4
+      spacing: 10
+      Repeater {
+        model: (gridFlow.parent && gridFlow.parent.modelData && gridFlow.parent.modelData.items)
+          ? gridFlow.parent.modelData.items : []
+        delegate: ArtCard {
+          required property int index
+          width: gridFlow.cellW
+          height: gridFlow.cellW + 44
+          artRadius: 8
+          idleColor: SwampTheme.Palette.fill
+          focused: root.cursor === gridFlow.rowIdx && root.colCursor === index
+        }
+      }
+    }
+  }
+
+  Component {
+    id: itemComp
+    Rectangle {
+      id: itemRow
+      readonly property int rowIdx: parent ? parent.index : -1
+      readonly property var row: (parent && parent.modelData) ? parent.modelData : ({})
+      readonly property var it: row.item || ({})
+      readonly property bool isFocused: root.cursor === rowIdx
+      readonly property bool isHintTarget: true
+      function hintActivate() {
+        root.cursor = rowIdx
+        root.activateItem(row)
+      }
+      anchors.topMargin: 1
+      anchors.bottomMargin: 1
+      radius: 9
+      color: isFocused
+        ? SwampTheme.Palette.selected
+        : (rowHover.hovered ? SwampTheme.Palette.fillHover : (row.current ? SwampTheme.Palette.fill : "transparent"))
+      border.width: isFocused ? 1 : 0
+      border.color: SwampTheme.Palette.accent
+
+      HoverHandler { id: rowHover }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: itemRow.hintActivate()
+      }
+
+      Row {
+        anchors.fill: parent
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
+        spacing: 10
+
+        UI.CrispText {
+          visible: typeof itemRow.row.n === "number"
+          width: 22
+          anchors.verticalCenter: parent.verticalCenter
+          horizontalAlignment: Text.AlignRight
+          text: itemRow.row.n ? String(itemRow.row.n) : ""
+          role: "caption"
+        }
+
+        UI.RoundedArt {
+          width: 38
+          height: 38
+          radius: 7
+          anchors.verticalCenter: parent.verticalCenter
+          circle: itemRow.it.kind === "artist"
+          source: itemRow.it.thumb || ""
+          glyph: itemRow.it.kind === "artist" ? "artist" : "note"
+        }
+
+        Column {
+          anchors.verticalCenter: parent.verticalCenter
+          width: Math.max(80, parent.width - 60 - (typeof itemRow.row.n === "number" ? 32 : 0) - rightArea.width - 10)
+          spacing: 2
+
+          UI.CrispText {
+            width: parent.width
+            text: itemRow.it.title || ""
+            role: "body"
+            font.weight: Font.Bold
+            color: itemRow.row.current ? SwampTheme.Palette.accent : SwampTheme.Palette.text
+          }
+
+          UI.CrispText {
+            width: parent.width
+            text: Model.labelled(itemRow.row.label || "", Model.rowSubtitle(itemRow.it))
+            role: "caption"
+          }
+        }
+
+        Item {
+          id: rightArea
+          readonly property bool isOfflineTrack: !!root.svc && !!itemRow.it.videoId && root.svc.isTrackOffline(itemRow.it.videoId)
+          readonly property bool showActions: rowHover.hovered || itemRow.isFocused
+          anchors.verticalCenter: parent.verticalCenter
+          width: showActions ? actionsRow.implicitWidth : (durRow.implicitWidth + 6)
+          height: 28
+
+          Row {
+            id: durRow
+            visible: !rightArea.showActions
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 6
+
+            UI.Glyph {
+              visible: rightArea.isOfflineTrack
+              anchors.verticalCenter: parent.verticalCenter
+              name: "download"
+              size: 12
+              color: SwampTheme.Palette.accent
+            }
+
+            UI.CrispText {
+              anchors.verticalCenter: parent.verticalCenter
+              text: itemRow.it.duration > 0 ? Model.fmtTime(itemRow.it.duration) : ""
+              role: "caption"
+            }
+          }
+
+          Row {
+            id: actionsRow
+            visible: rightArea.showActions
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 2
+
+            RowBtn {
+              visible: root.queueMode && !itemRow.row.automix && !itemRow.row.current && itemRow.row.queueIndex > 0
+              glyph: "up"; tooltip: SwampTheme.Strings.t("row.moveUp")
+              onClicked: root.moveQueueItem(itemRow.row.queueIndex, itemRow.row.queueIndex - 1)
+            }
+            RowBtn {
+              visible: root.queueMode && !itemRow.row.automix && !itemRow.row.current
+              glyph: "down"; tooltip: SwampTheme.Strings.t("row.moveDown")
+              onClicked: root.moveQueueItem(itemRow.row.queueIndex, itemRow.row.queueIndex + 1)
+            }
+            RowBtn {
+              visible: root.queueMode && !itemRow.row.current
+              glyph: "close"; tooltip: SwampTheme.Strings.t("row.removeFromQueue")
+              onClicked: root.removeQueueItem(itemRow.row.queueIndex, !!itemRow.row.automix)
+            }
+            RowBtn {
+              visible: !!root.svc && !!itemRow.it.offlineCollectionId
+              glyph: "close"
+              tooltip: SwampTheme.Strings.t("offline.unpin")
+              onClicked: root.svc.unpinCollection(itemRow.it.offlineCollectionId)
+            }
+            RowBtn {
+              visible: !!root.svc && !!itemRow.it.videoId
+              glyph: rightArea.isOfflineTrack ? "check" : "download"
+              tooltip: rightArea.isOfflineTrack
+                ? SwampTheme.Strings.t("row.unpinOffline")
+                : SwampTheme.Strings.t("row.pinOffline")
+              onClicked: {
+                if (rightArea.isOfflineTrack) root.svc.unpinTrack(itemRow.it.videoId)
+                else root.svc.pinTrack(itemRow.it)
+              }
+            }
+            RowBtn {
+              visible: !root.queueMode && !!root.svc && !!itemRow.it.videoId
+              glyph: "play-next"; tooltip: SwampTheme.Strings.t("row.playNext")
+              onClicked: root.svc.queueAdd({ videoId: itemRow.it.videoId, mode: "next" })
+            }
+            RowBtn {
+              visible: !root.queueMode && !!root.svc && !!itemRow.it.videoId
+              glyph: "plus"; tooltip: SwampTheme.Strings.t("row.addToQueue")
+              onClicked: root.svc.queueAdd({ videoId: itemRow.it.videoId, mode: "end" })
+            }
+            RowBtn {
+              visible: !!itemRow.it.videoId
+              glyph: "playlist-add"; tooltip: SwampTheme.Strings.t("row.saveToPlaylist")
+              onClicked: root.saveToPlaylistItem(itemRow.it)
+            }
+            RowBtn {
+              visible: !root.queueMode && !!root.svc && (!!itemRow.it.videoId || !!itemRow.it.radio)
+              glyph: "radio"; tooltip: SwampTheme.Strings.t("row.startRadio")
+              onClicked: root.svc.startRadio(itemRow.it.radio || { videoId: itemRow.it.videoId })
+            }
+          }
+        }
+      }
+    }
+  }
+
   ListView {
     id: listView
     anchors.fill: parent
@@ -181,289 +431,25 @@ Item {
     model: root.rows
     boundsBehavior: Flickable.StopAtBounds
 
-    delegate: Item {
-      id: rowDelegate
+    delegate: Loader {
       required property int index
       required property var modelData
 
-      readonly property bool isHeader: !!modelData && !!modelData.header
-      readonly property bool isShelf: !!modelData && modelData.shelf === true
-      readonly property bool isGrid: !!modelData && modelData.grid === true
-      readonly property bool isItem: !!modelData && !!modelData.item
-      readonly property bool isFocused: isItem && root.cursor === index
-
       width: listView.width
       height: {
-        if (isHeader) return 34
-        if (isShelf) return 174
-        if (isGrid) return gridFlow.implicitHeight + 12
+        if (!modelData) return 0
+        if (modelData.header) return 34
+        if (modelData.shelf) return 174
+        if (modelData.grid) return item ? (item.implicitHeight + 12) : 120
         return 54
       }
-
-      // ---- Section Header ----
-      Item {
-        visible: rowDelegate.isHeader
-        anchors.fill: parent
-
-        UI.CrispText {
-          anchors.left: parent.left
-          anchors.leftMargin: 6
-          anchors.bottom: parent.bottom
-          anchors.bottomMargin: 6
-          text: rowDelegate.isHeader ? rowDelegate.modelData.header : ""
-          role: "heading"
-        }
-
-        UI.HitButton {
-          visible: rowDelegate.isHeader && !!rowDelegate.modelData.more
-          anchors.right: parent.right
-          anchors.rightMargin: 4
-          anchors.bottom: parent.bottom
-          anchors.bottomMargin: 2
-          label: SwampTheme.Strings.t("row.seeAll")
-          onClicked: root.openMore(rowDelegate.modelData.more, rowDelegate.modelData.moreParams || "")
-        }
-      }
-
-      // ---- Horizontal Artwork Shelf ----
-      ListView {
-        id: shelfList
-        visible: rowDelegate.isShelf
-        anchors.fill: parent
-        anchors.topMargin: 4
-        anchors.bottomMargin: 6
-        orientation: ListView.Horizontal
-        spacing: 12
-        clip: true
-        model: rowDelegate.isShelf ? (rowDelegate.modelData.items || []) : []
-        Connections {
-          target: root
-          function onColCursorChanged() {
-            if (rowDelegate.isShelf && root.cursor === rowDelegate.index && root.colCursor >= 0) {
-              shelfList.positionViewAtIndex(root.colCursor, ListView.Contain)
-            }
-          }
-        }
-        delegate: ArtCard {
-          required property int index
-          width: 120
-          height: 162
-          artRadius: 10
-          idleColor: "transparent"
-          focused: root.cursor === rowDelegate.index && root.colCursor === index
-        }
-      }
-
-      // ---- Wrapping Artwork Grid (Library) ----
-      Flow {
-        id: gridFlow
-        visible: rowDelegate.isGrid
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.topMargin: 4
-        spacing: 10
-
-        readonly property int cols: root.gridCols
-        readonly property real cellW: Math.floor((width - spacing * (cols - 1)) / cols)
-
-        Repeater {
-          model: rowDelegate.isGrid ? (rowDelegate.modelData.items || []) : []
-          delegate: ArtCard {
-            required property int index
-            width: gridFlow.cellW
-            height: gridFlow.cellW + 44
-            artRadius: 8
-            idleColor: SwampTheme.Palette.fill
-            focused: root.cursor === rowDelegate.index && root.colCursor === index
-          }
-        }
-      }
-
-      // ---- Track / Standard Item Row ----
-      Rectangle {
-        visible: rowDelegate.isItem
-        readonly property bool isHintTarget: rowDelegate.isItem
-        function hintActivate() {
-          root.cursor = rowDelegate.index
-          root.activateItem(rowDelegate.modelData)
-        }
-        anchors.fill: parent
-        anchors.topMargin: 1
-        anchors.bottomMargin: 1
-        radius: 9
-        color: {
-          if (rowDelegate.isFocused) return SwampTheme.Palette.selected
-          if (rowHover.hovered) return SwampTheme.Palette.fillHover
-          if (rowDelegate.isItem && rowDelegate.modelData.current) return SwampTheme.Palette.fill
-          return "transparent"
-        }
-        border.width: rowDelegate.isFocused ? 1 : 0
-        border.color: SwampTheme.Palette.accent
-
-        HoverHandler {
-          id: rowHover
-        }
-
-        MouseArea {
-          id: itemMouse
-          anchors.fill: parent
-          cursorShape: Qt.PointingHandCursor
-          onClicked: {
-            root.cursor = rowDelegate.index
-            root.activateItem(rowDelegate.modelData)
-          }
-        }
-
-        Row {
-          anchors.fill: parent
-          anchors.leftMargin: 8
-          anchors.rightMargin: 8
-          spacing: 10
-
-          // Optional track number
-          UI.CrispText {
-            visible: rowDelegate.isItem && typeof rowDelegate.modelData.n === "number"
-            width: 22
-            anchors.verticalCenter: parent.verticalCenter
-            horizontalAlignment: Text.AlignRight
-            text: (rowDelegate.isItem && rowDelegate.modelData.n) ? String(rowDelegate.modelData.n) : ""
-            role: "caption"
-          }
-
-          UI.RoundedArt {
-            width: 38
-            height: 38
-            radius: 7
-            anchors.verticalCenter: parent.verticalCenter
-            circle: rowDelegate.isItem && rowDelegate.modelData.item.kind === "artist"
-            source: rowDelegate.isItem ? (rowDelegate.modelData.item.thumb || "") : ""
-            glyph: (rowDelegate.isItem && rowDelegate.modelData.item.kind === "artist") ? "artist" : "note"
-          }
-
-          Column {
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.max(80, parent.width - 60 - (rowDelegate.isItem && typeof rowDelegate.modelData.n === "number" ? 32 : 0) - rightArea.width - 10)
-            spacing: 2
-
-            UI.CrispText {
-              width: parent.width
-              text: rowDelegate.isItem ? (rowDelegate.modelData.item.title || "") : ""
-              role: "body"
-              font.weight: Font.Bold
-              color: (rowDelegate.isItem && rowDelegate.modelData.current)
-                ? SwampTheme.Palette.accent
-                : SwampTheme.Palette.text
-            }
-
-            UI.CrispText {
-              width: parent.width
-              text: rowDelegate.isItem
-                ? Model.labelled(rowDelegate.modelData.label || "", Model.rowSubtitle(rowDelegate.modelData.item))
-                : ""
-              role: "caption"
-            }
-          }
-
-          // Right side: hover actions OR offline badge + duration
-          Item {
-            id: rightArea
-            readonly property bool isOfflineTrack: !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId && root.svc.isTrackOffline(rowDelegate.modelData.item.videoId)
-            readonly property bool showActions: rowHover.hovered || rowDelegate.isFocused
-            anchors.verticalCenter: parent.verticalCenter
-            width: showActions
-              ? actionsRow.implicitWidth
-              : (durRow.implicitWidth + 6)
-            height: 28
-
-            Row {
-              id: durRow
-              visible: !rightArea.showActions
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: 6
-
-              UI.Glyph {
-                visible: rightArea.isOfflineTrack
-                anchors.verticalCenter: parent.verticalCenter
-                name: "download"
-                size: 12
-                color: SwampTheme.Palette.accent
-              }
-
-              UI.CrispText {
-                id: durText
-                anchors.verticalCenter: parent.verticalCenter
-                text: (rowDelegate.isItem && rowDelegate.modelData.item.duration > 0)
-                  ? Model.fmtTime(rowDelegate.modelData.item.duration)
-                  : ""
-                role: "caption"
-              }
-            }
-
-            Row {
-              id: actionsRow
-              visible: rightArea.showActions
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: 2
-
-              RowBtn {
-                visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.automix && !rowDelegate.modelData.current && rowDelegate.modelData.queueIndex > 0
-                glyph: "up"; tooltip: SwampTheme.Strings.t("row.moveUp")
-                onClicked: root.moveQueueItem(rowDelegate.modelData.queueIndex, rowDelegate.modelData.queueIndex - 1)
-              }
-              RowBtn {
-                visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.automix && !rowDelegate.modelData.current
-                glyph: "down"; tooltip: SwampTheme.Strings.t("row.moveDown")
-                onClicked: root.moveQueueItem(rowDelegate.modelData.queueIndex, rowDelegate.modelData.queueIndex + 1)
-              }
-              RowBtn {
-                visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.current
-                glyph: "close"; tooltip: SwampTheme.Strings.t("row.removeFromQueue")
-                onClicked: root.removeQueueItem(rowDelegate.modelData.queueIndex, !!rowDelegate.modelData.automix)
-              }
-              RowBtn {
-                visible: !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.offlineCollectionId
-                glyph: "close"
-                tooltip: SwampTheme.Strings.t("offline.unpin")
-                onClicked: root.svc.unpinCollection(rowDelegate.modelData.item.offlineCollectionId)
-              }
-              RowBtn {
-                visible: !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: rightArea.isOfflineTrack ? "check" : "download"
-                tooltip: rightArea.isOfflineTrack
-                  ? SwampTheme.Strings.t("row.unpinOffline")
-                  : SwampTheme.Strings.t("row.pinOffline")
-                onClicked: {
-                  const it = rowDelegate.modelData.item
-                  if (rightArea.isOfflineTrack) root.svc.unpinTrack(it.videoId)
-                  else root.svc.pinTrack(it)
-                }
-              }
-              RowBtn {
-                visible: !root.queueMode && !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "play-next"; tooltip: SwampTheme.Strings.t("row.playNext")
-                onClicked: root.svc.queueAdd({ videoId: rowDelegate.modelData.item.videoId, mode: "next" })
-              }
-              RowBtn {
-                visible: !root.queueMode && !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "plus"; tooltip: SwampTheme.Strings.t("row.addToQueue")
-                onClicked: root.svc.queueAdd({ videoId: rowDelegate.modelData.item.videoId, mode: "end" })
-              }
-              RowBtn {
-                visible: rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
-                glyph: "playlist-add"; tooltip: SwampTheme.Strings.t("row.saveToPlaylist")
-                onClicked: root.saveToPlaylistItem(rowDelegate.modelData.item)
-              }
-              RowBtn {
-                visible: !root.queueMode && !!root.svc && rowDelegate.isItem && (!!rowDelegate.modelData.item.videoId || !!rowDelegate.modelData.item.radio)
-                glyph: "radio"; tooltip: SwampTheme.Strings.t("row.startRadio")
-                onClicked: root.svc.startRadio(rowDelegate.modelData.item.radio || { videoId: rowDelegate.modelData.item.videoId })
-              }
-            }
-          }
-        }
+      sourceComponent: {
+        if (!modelData) return null
+        if (modelData.header) return headerComp
+        if (modelData.shelf) return shelfComp
+        if (modelData.grid) return gridComp
+        if (modelData.item) return itemComp
+        return null
       }
     }
   }
@@ -478,10 +464,23 @@ Item {
     color: SwampTheme.Palette.accent
   }
 
-  UI.CrispText {
+  Column {
     anchors.centerIn: parent
     visible: !root.loading && root.rows.length === 0
-    text: root.emptyText
-    role: "meta"
+    spacing: 10
+
+    UI.CrispText {
+      anchors.horizontalCenter: parent.horizontalCenter
+      text: root.emptyText
+      role: root.emptyActionLabel ? "title" : "meta"
+    }
+
+    UI.HitButton {
+      visible: root.emptyActionLabel !== ""
+      anchors.horizontalCenter: parent.horizontalCenter
+      label: root.emptyActionLabel
+      solid: true
+      onClicked: root.emptyActionClicked()
+    }
   }
 }
