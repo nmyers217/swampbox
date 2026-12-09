@@ -213,7 +213,6 @@ async fn dispatch_request(
 
     match cmd {
         Command::Hello => Ok(engine.hello_payload().await),
-        Command::UiAttach => Ok(json!({ "attached": true })),
         Command::BridgeQuit => {
             shutdown.notify_one();
             Ok(json!({ "quitting": true }))
@@ -224,7 +223,6 @@ async fn dispatch_request(
             Ok(json!({ "stopped": true }))
         }
         Command::EngineRestart => Ok(serde_json::to_value(engine.restart().await?)?),
-        Command::EngineVersion => Ok(engine.engine_version()),
         Command::SigninBegin => {
             engine.begin_signin().await?;
             Ok(json!({ "started": true }))
@@ -233,7 +231,6 @@ async fn dispatch_request(
             engine.cancel_signin().await?;
             Ok(json!({ "cancelled": true }))
         }
-        Command::AccountSwitch => engine.switch_brand_account().await,
         Command::AccountList => Ok(json!({ "accounts": engine.list_accounts().await? })),
         Command::AccountSelect { page_id } => {
             Ok(serde_json::to_value(engine.select_account(page_id).await?)?)

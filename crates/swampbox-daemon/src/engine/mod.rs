@@ -246,14 +246,6 @@ impl EngineController {
         })
     }
 
-    pub fn engine_version(&self) -> Value {
-        json!({
-            "version": ENGINE_VERSION,
-            "backend": "native-rust-pipewire",
-            "chromium": false,
-        })
-    }
-
     /// Background watchdog: periodically rotates Google cookies (every 15 min) and updates
     /// lightweight RSS stats without ever spawning a browser.
     pub fn spawn_watchdog(&self) -> JoinHandle<()> {
@@ -497,11 +489,6 @@ impl EngineController {
             let _ = cancel.send(());
         }
         Ok(())
-    }
-
-    pub async fn switch_brand_account(&self) -> Result<Value> {
-        let channels = self.list_accounts().await?;
-        Ok(json!({ "accounts": channels }))
     }
 
     pub async fn list_accounts(&self) -> Result<Vec<AccountChannel>> {

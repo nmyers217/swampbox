@@ -107,15 +107,12 @@ pub struct OfflinePlayArgs {
 #[derive(Debug, Clone)]
 pub enum Command {
     Hello,
-    UiAttach,
     BridgeQuit,
     EngineStart,
     EngineStop,
     EngineRestart,
-    EngineVersion,
     SigninBegin,
     SigninCancel,
-    AccountSwitch,
     AccountList,
     AccountSelect {
         page_id: Option<String>,
@@ -227,15 +224,12 @@ impl Command {
 
         match op {
             "hello" => Ok(Self::Hello),
-            "ui.attach" => Ok(Self::UiAttach),
             "bridge.quit" => Ok(Self::BridgeQuit),
             "engine.start" => Ok(Self::EngineStart),
             "engine.stop" => Ok(Self::EngineStop),
             "engine.restart" => Ok(Self::EngineRestart),
-            "engine.version" => Ok(Self::EngineVersion),
             "signin.begin" => Ok(Self::SigninBegin),
             "signin.cancel" => Ok(Self::SigninCancel),
-            "account.switch" => Ok(Self::AccountSwitch),
             "account.list" => Ok(Self::AccountList),
             "account.select" => Ok(Self::AccountSelect {
                 page_id: opt_str(&obj, "pageId", 128)?,
