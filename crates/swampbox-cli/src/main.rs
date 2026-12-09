@@ -272,6 +272,8 @@ fn main() -> ExitCode {
     let paths = Paths::from_env();
 
     let rt = match tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(2)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .enable_all()
         .build()
     {
@@ -422,8 +424,14 @@ async fn run(cmd: Sub, paths: Paths) -> Result<(), String> {
 }
 
 fn print_json(val: &Value) -> Result<(), String> {
+    use std::io::Write;
     let pretty = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
-    println!("{pretty}");
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = writeln!(out, "{pretty}")
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
