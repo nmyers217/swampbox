@@ -88,7 +88,7 @@ Item {
         onClicked: {
           if (!root.svc) return
           root.loadingMore = true
-          root.svc.queueMore(function() {
+          root.svc.rpc("queue.more", {}, function() {
             root.loadingMore = false
             root.svc.refreshQueue()
           })

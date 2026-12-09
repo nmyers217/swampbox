@@ -144,9 +144,10 @@ Column {
           onClicked: if (root.svc) root.svc.transport(root.playing ? "pause" : "play")
         }
 
-        UI.LoadingRing {
+        UI.ProgressRing {
           anchors.fill: parent
           anchors.margins: -3
+          loading: true
           visible: root.buffering || (!!root.svc && root.svc.engineStarting)
           thickness: 2
           color: SwampTheme.Palette.accent

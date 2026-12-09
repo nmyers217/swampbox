@@ -208,7 +208,7 @@ Item {
     // Offline summary & controls bar
     Rectangle {
       id: offlineBar
-      visible: root.section === "offline" && !!root.svc && (root.svc.offlineTrackCount > 0 || root.svc.offlineDownloading || root.svc.offlineLastError !== "")
+      visible: root.section === "offline" && !!root.svc && (root.svc.offlineTrackCount > 0 || root.svc.offlineDownloading || !!root.svc.offline.lastError)
       width: parent.width
       height: 40
       radius: 10
@@ -246,7 +246,8 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 8
 
-        UI.LoadingRing {
+        UI.ProgressRing {
+          loading: true
           visible: !!root.svc && root.svc.offlineDownloading
           width: 14
           height: 14
@@ -259,17 +260,18 @@ Item {
           text: {
             if (!root.svc) return ""
             if (root.svc.offlineDownloading) {
-              return SwampTheme.Strings.t("offline.saving")
-                .arg(root.svc.offlineCompletedCount)
-                .arg(Math.max(root.svc.offlineTotalQueued, root.svc.offlineCompletedCount + root.svc.offlinePendingCount))
+              const done = Number(root.svc.offline.completedCount) || 0
+              const pend = Number(root.svc.offline.pendingCount) || 0
+              const total = Math.max(Number(root.svc.offline.totalQueued) || 0, done + pend)
+              return SwampTheme.Strings.t("offline.saving").arg(done).arg(total)
             }
-            if (root.svc.offlineLastError !== "") return root.svc.offlineLastError
+            if (root.svc.offline.lastError) return String(root.svc.offline.lastError)
             return SwampTheme.Strings.t("offline.summary")
               .arg(root.svc.offlineTrackCount)
               .arg(Model.formatBytes(root.svc.offlineTotalBytes))
           }
           role: "caption"
-          color: (root.svc && root.svc.offlineLastError !== "" && !root.svc.offlineDownloading)
+          color: (root.svc && !!root.svc.offline.lastError && !root.svc.offlineDownloading)
             ? SwampTheme.Palette.danger
             : SwampTheme.Palette.secondary
         }

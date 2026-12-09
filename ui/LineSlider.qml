@@ -30,17 +30,16 @@ Item {
     committed(next)
   }
 
-  Keys.onLeftPressed: function(event) { nudge(-1); event.accepted = true }
-  Keys.onRightPressed: function(event) { nudge(1); event.accepted = true }
-  Keys.onDownPressed: function(event) { nudge(-1); event.accepted = true }
-  Keys.onUpPressed: function(event) { nudge(1); event.accepted = true }
   Keys.onPressed: function(event) {
     if (!enabledInput) return
-    if (event.key === Qt.Key_Home) { committed(from); event.accepted = true }
-    else if (event.key === Qt.Key_End) { committed(to); event.accepted = true }
+    if (event.key === Qt.Key_Left || event.key === Qt.Key_Down) nudge(-1)
+    else if (event.key === Qt.Key_Right || event.key === Qt.Key_Up) nudge(1)
+    else if (event.key === Qt.Key_Home) committed(from)
+    else if (event.key === Qt.Key_End) committed(to)
+    else return
+    event.accepted = true
   }
 
-  readonly property bool dragging: dragArea.pressed
   readonly property real ratio: {
     const span = root.to - root.from
     if (span <= 0) return 0
@@ -99,18 +98,8 @@ Item {
     enabled: root.enabledInput
     hoverEnabled: true
     cursorShape: Qt.PointingHandCursor
-    onPressed: function(mouse) {
-      const v = root.valueFromX(mouse.x)
-      root.moved(v)
-    }
-    onPositionChanged: function(mouse) {
-      if (!pressed) return
-      const v = root.valueFromX(mouse.x)
-      root.moved(v)
-    }
-    onReleased: function(mouse) {
-      const v = root.valueFromX(mouse.x)
-      root.committed(v)
-    }
+    onPressed: function(mouse) { root.moved(root.valueFromX(mouse.x)) }
+    onPositionChanged: function(mouse) { if (pressed) root.moved(root.valueFromX(mouse.x)) }
+    onReleased: function(mouse) { root.committed(root.valueFromX(mouse.x)) }
   }
 }

@@ -36,7 +36,7 @@ Item {
   function loadHome() {
     if (!svc || !svc.engineReady) return
     loading = true
-    svc.fetchHome(function(ok, data) {
+    svc.rpc("home", {}, function(ok, data) {
       root.loading = false
       if (ok && data && Array.isArray(data.sections)) {
         root.homeRows = Model.shelfRows(data.sections, 8)
@@ -56,7 +56,9 @@ Item {
     }
     if (!svc || !svc.engineReady) return
     loading = true
-    svc.fetchSearch(trimmed, f || "", function(ok, data) {
+    const searchArgs = { q: trimmed }
+    if (f) searchArgs.filter = f
+    svc.rpc("search", searchArgs, function(ok, data) {
       root.loading = false
       if (ok && data) {
         root.searchRows = Model.searchRows(data, f || "")
@@ -93,7 +95,7 @@ Item {
         root.suggestions = []
         return
       }
-      root.svc.fetchSuggestions(q, function(ok, data) {
+      root.svc.rpc("suggest", { q: q }, function(ok, data) {
         if (ok && data && Array.isArray(data.suggestions) && searchInput.activeFocus) {
           root.suggestions = data.suggestions.slice(0, 6)
         }

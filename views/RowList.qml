@@ -469,8 +469,9 @@ Item {
   }
 
   // Loading & empty states
-  UI.LoadingRing {
+  UI.ProgressRing {
     anchors.centerIn: parent
+    loading: true
     visible: root.loading && root.rows.length === 0
     width: 28
     height: 28

@@ -9,23 +9,22 @@ import "../ui" as UI
 UI.GlassPopup {
   id: root
 
-  signal openLibraryRequested(string tab)
-  signal openLibraryTargetRequested(string tab, string subSection, string browseId)
+  signal openLibraryRequested(string tab, string subSection, string browseId)
 
   readonly property string playerSize: {
-    const v = svc ? String(svc.setting("playerSize", "full")) : "full"
+    const v = svc ? svc.settingStr("playerSize", "full") : "full"
     return (v === "compact" || v === "small") ? v : "full"
   }
-  readonly property string compactKind: (svc && String(svc.setting("compactKind", "small")) === "compact") ? "compact" : "small"
+  readonly property string compactKind: (svc && svc.settingStr("compactKind", "small") === "compact") ? "compact" : "small"
   readonly property bool compact: playerSize === "compact" || playerSize === "small"
   readonly property bool small: playerSize === "small"
-  readonly property bool compactWheel: !!svc && String(svc.setting("compactWheel", false)) === "true"
+  readonly property bool compactWheel: !!svc && svc.settingBool("compactWheel", false)
   readonly property string artworkStyle: {
-    const v = svc ? String(svc.setting("artwork", "dial")) : "dial"
+    const v = svc ? svc.settingStr("artwork", "dial") : "dial"
     return (v === "flow" || v === "visualizer") ? v : "dial"
   }
   readonly property string visualizerStyle: {
-    const v = svc ? String(svc.setting("visualizer", "spectrum")) : "spectrum"
+    const v = svc ? svc.settingStr("visualizer", "spectrum") : "spectrum"
     return (v === "waveform" || v === "radial" || v === "off") ? v : "spectrum"
   }
   readonly property string effectiveArtworkStyle: (artworkStyle === "visualizer" && visualizerStyle === "off") ? "dial" : artworkStyle
@@ -157,7 +156,7 @@ UI.GlassPopup {
       if (hintOverlay.active) return
 
       if (k === Qt.Key_Slash || (ctrl && k === Qt.Key_F)) {
-        root.openLibraryRequested("search")
+        root.openLibraryRequested("search", "", "")
         event.accepted = true
         return
       }
@@ -246,8 +245,8 @@ UI.GlassPopup {
             : SwampTheme.Strings.t("player.compact")
           onClicked: root.toggleSize()
         }
-        IconBtn { glyphSize: 14; glyph: "search"; tooltip: SwampTheme.Strings.t("player.openLibrarySearch"); onClicked: root.openLibraryRequested("home") }
-        IconBtn { glyphSize: 14; glyph: "gear"; tooltip: SwampTheme.Strings.t("nav.settings"); onClicked: root.openLibraryRequested("settings") }
+        IconBtn { glyphSize: 14; glyph: "search"; tooltip: SwampTheme.Strings.t("player.openLibrarySearch"); onClicked: root.openLibraryRequested("home", "", "") }
+        IconBtn { glyphSize: 14; glyph: "gear"; tooltip: SwampTheme.Strings.t("nav.settings"); onClicked: root.openLibraryRequested("settings", "", "") }
       }
     }
 
@@ -338,39 +337,18 @@ UI.GlassPopup {
       width: parent.width
       svc: root.svc
       compact: true
-      calmMotion: root.calmMotionSetting
+      calmMotion: root.calmMotion
       progress: root.progress
       onSwitchStyleRequested: root.toggleArtworkStyle()
     }
 
     // ---- Track title + artist (centered in Full, beside cover in Compact/Small) ----
-    Column {
-      visible: !root.compact
-      width: parent.width
-      spacing: 2
-
-      UI.CrispText {
-        width: parent.width
-        horizontalAlignment: Text.AlignHCenter
-        text: (root.svc && root.svc.hasTrack) ? root.svc.trackTitle : SwampTheme.Strings.t("player.nothingPlaying")
-        role: "hero"
-      }
-
-      UI.CrispText {
-        width: parent.width
-        horizontalAlignment: Text.AlignHCenter
-        text: (root.svc && root.svc.hasTrack) ? root.svc.trackArtist : SwampTheme.Strings.t("player.openLibraryHint")
-        role: "meta"
-      }
-    }
-
     Row {
-      visible: root.compact
       width: parent.width
-      spacing: 10
+      spacing: root.compact && !root.compactWheel ? 10 : 0
 
       UI.RoundedArt {
-        visible: !root.compactWheel
+        visible: root.compact && !root.compactWheel
         width: root.small ? 44 : 54
         height: width
         radius: 10
@@ -378,19 +356,25 @@ UI.GlassPopup {
       }
 
       Column {
-        width: Math.max(80, parent.width - (root.compactWheel ? 0 : (root.small ? 54 : 64)))
+        width: root.compact && !root.compactWheel
+          ? Math.max(80, parent.width - (root.small ? 54 : 64))
+          : parent.width
         anchors.verticalCenter: parent.verticalCenter
         spacing: 2
 
         UI.CrispText {
           width: parent.width
+          horizontalAlignment: root.compact ? Text.AlignLeft : Text.AlignHCenter
           text: (root.svc && root.svc.hasTrack) ? root.svc.trackTitle : SwampTheme.Strings.t("player.nothingPlaying")
-          role: "title"
+          role: root.compact ? "title" : "hero"
         }
 
         UI.CrispText {
           width: parent.width
-          text: (root.svc && root.svc.hasTrack) ? root.svc.trackArtist : SwampTheme.Strings.t("player.searchHint")
+          horizontalAlignment: root.compact ? Text.AlignLeft : Text.AlignHCenter
+          text: (root.svc && root.svc.hasTrack)
+            ? root.svc.trackArtist
+            : (root.compact ? SwampTheme.Strings.t("player.searchHint") : SwampTheme.Strings.t("player.openLibraryHint"))
           role: "meta"
         }
       }
@@ -410,12 +394,12 @@ UI.GlassPopup {
       anchors.horizontalCenter: parent.horizontalCenter
       spacing: 6
 
-      IconBtn { glyph: "list"; tooltip: SwampTheme.Strings.t("nav.library"); onClicked: root.openLibraryRequested("library") }
+      IconBtn { glyph: "list"; tooltip: SwampTheme.Strings.t("nav.library"); onClicked: root.openLibraryRequested("library", "", "") }
       IconBtn { glyph: "queue"; active: root.activeDrawer === "queue"; tooltip: SwampTheme.Strings.t("player.quickQueue"); onClicked: root.toggleDrawer("queue") }
-      IconBtn { glyph: "lyrics"; tooltip: SwampTheme.Strings.t("nav.lyrics"); onClicked: root.openLibraryRequested("lyrics") }
+      IconBtn { glyph: "lyrics"; tooltip: SwampTheme.Strings.t("nav.lyrics"); onClicked: root.openLibraryRequested("lyrics", "", "") }
       IconBtn {
         glyph: "more"
-        active: root.activeDrawer === "eq" || (!!root.svc && String(root.svc.setting("eqEnabled", false)) === "true")
+        active: root.activeDrawer === "eq" || (!!root.svc && root.svc.settingBool("eqEnabled", false))
         tooltip: SwampTheme.Strings.t("player.equalizer")
         onClicked: root.toggleDrawer("eq")
       }
@@ -434,7 +418,7 @@ UI.GlassPopup {
       width: parent.width
       svc: root.svc
       activeDrawer: root.activeDrawer
-      onOpenFullQueueRequested: root.openLibraryRequested("queue")
+      onOpenFullQueueRequested: root.openLibraryRequested("queue", "", "")
     }
   }
 
@@ -445,8 +429,8 @@ UI.GlassPopup {
       svc: root.svc
       surface: "mini"
       activeDrawer: root.activeDrawer
-      onOpenLibraryRequested: function(tab, sub) { root.openLibraryTargetRequested(tab, sub, "") }
-      onOpenDetailRequested: function(browseId) { root.openLibraryTargetRequested("library", "", browseId) }
+      onOpenLibraryRequested: function(tab, sub) { root.openLibraryRequested(tab, sub, "") }
+      onOpenDetailRequested: function(browseId) { root.openLibraryRequested("library", "", browseId) }
       onToggleDrawerRequested: function(drawer) { root.toggleDrawer(drawer) }
       onFeedback: function(msg) { paletteToast.show(msg) }
       onClosed: miniKeyRoot.forceActiveFocus()

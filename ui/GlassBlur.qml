@@ -16,7 +16,6 @@ Item {
   property bool ours: false
   property bool known: false
   readonly property bool compositor: hyprBlur
-  readonly property bool userBlur: hyprBlur && !ours
 
   readonly property var desktopBlurValues: ({
     enabled: "true",

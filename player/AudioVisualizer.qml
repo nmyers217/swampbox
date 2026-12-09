@@ -139,40 +139,17 @@ Item {
     antialiasing: true
 
     readonly property color accentColor: SwampTheme.Palette.accent
-    readonly property color textColor: SwampTheme.Palette.text
     onAccentColorChanged: requestPaint()
-    onTextColorChanged: requestPaint()
     onWidthChanged: requestPaint()
     onHeightChanged: requestPaint()
 
     // Harmonious hue-shifted palette derived from the active album/theme accent
     function shiftHue(c, deg, lightDelta) {
-      const r = c.r, g = c.g, b = c.b
-      const max = Math.max(r, g, b), min = Math.min(r, g, b)
-      let h = 0, s = 0
-      let l = (max + min) * 0.5
-      if (max !== min) {
-        const d = max - min
-        s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
-        if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6
-        else if (max === g) h = ((b - r) / d + 2) / 6
-        else h = ((r - g) / d + 4) / 6
-      }
-      h = (h + deg / 360.0 + 1.0) % 1.0
-      s = Math.min(1.0, Math.max(0.35, s * 1.12))
-      l = Math.min(0.86, Math.max(0.32, l + (lightDelta || 0)))
-
-      function hue2rgb(p, q, t) {
-        if (t < 0) t += 1
-        if (t > 1) t -= 1
-        if (t < 1 / 6) return p + (q - p) * 6 * t
-        if (t < 1 / 2) return q
-        if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6
-        return p
-      }
-      const q = l < 0.5 ? l * (1 + s) : l + s - l * s
-      const p = 2 * l - q
-      return { r: hue2rgb(p, q, h + 1 / 3), g: hue2rgb(p, q, h), b: hue2rgb(p, q, h - 1 / 3) }
+      const h = ((c.hslHue < 0 ? 0 : c.hslHue) + deg / 360.0 + 1.0) % 1.0
+      const s = Math.min(1.0, Math.max(0.35, c.hslSaturation * 1.12))
+      const l = Math.min(0.86, Math.max(0.32, c.hslLightness + (lightDelta || 0)))
+      const out = Qt.hsla(h, s, l, 1.0)
+      return { r: out.r, g: out.g, b: out.b }
     }
 
     function lerpRgb(c1, c2, t) {
@@ -188,26 +165,12 @@ Item {
     }
 
     function hotTip(c, boost) {
-      const t = Math.max(0, Math.min(1, boost))
-      return {
-        r: c.r + (1 - c.r) * t,
-        g: c.g + (1 - c.g) * t,
-        b: c.b + (1 - c.b) * t
-      }
+      return lerpRgb(c, { r: 1, g: 1, b: 1 }, Math.max(0, Math.min(1, boost)))
     }
 
     function clipRoundedRect(ctx, w, h, r) {
       ctx.beginPath()
-      ctx.moveTo(r, 0)
-      ctx.lineTo(w - r, 0)
-      ctx.quadraticCurveTo(w, 0, w, r)
-      ctx.lineTo(w, h - r)
-      ctx.quadraticCurveTo(w, h, w - r, h)
-      ctx.lineTo(r, h)
-      ctx.quadraticCurveTo(0, h, 0, h - r)
-      ctx.lineTo(0, r)
-      ctx.quadraticCurveTo(0, 0, r, 0)
-      ctx.closePath()
+      ctx.roundedRect(0, 0, w, h, r, r)
       ctx.clip()
     }
 
@@ -570,29 +533,21 @@ Item {
   }
 
   // Centered spinning album disc for Radial showcase mode
-  Item {
+  UI.RoundedArt {
     visible: root.isRadial
     anchors.centerIn: parent
     width: 96
     height: 96
+    circle: true
+    source: root.svc ? root.svc.trackThumb : ""
+    glyph: "note"
 
-    Item {
-      anchors.fill: parent
-
-      RotationAnimator on rotation {
-        from: 0
-        to: 360
-        duration: 18000
-        loops: Animation.Infinite
-        running: root.isRadial && root.visible && root.playing && !root.calmMotion
-      }
-
-      UI.RoundedArt {
-        anchors.fill: parent
-        circle: true
-        source: root.svc ? root.svc.trackThumb : ""
-        glyph: "note"
-      }
+    RotationAnimator on rotation {
+      from: 0
+      to: 360
+      duration: 18000
+      loops: Animation.Infinite
+      running: root.isRadial && root.visible && root.playing && !root.calmMotion
     }
   }
 

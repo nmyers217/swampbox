@@ -10,18 +10,18 @@ Item {
   property real size: 16
   property color color: "white"
 
-  implicitWidth: size
-  implicitHeight: size
-
   readonly property real dpr: {
     const win = root.Window.window
     return (win && win.devicePixelRatio) || Screen.devicePixelRatio || 1
   }
 
+  implicitWidth: size
+  implicitHeight: size
+  width: size
+  height: size
+
   IconImage {
-    anchors.centerIn: parent
-    width: root.size
-    height: root.size
+    anchors.fill: parent
     source: root.name ? Qt.resolvedUrl("icons/" + root.name + ".svg") : ""
     sourceSize: Qt.size(
       Math.max(1, Math.round(root.size * root.dpr)),

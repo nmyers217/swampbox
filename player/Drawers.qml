@@ -98,7 +98,7 @@ Item {
           spacing: 6
 
           Repeater {
-            model: ["flat", "bass", "treble", "vocal", "loudness"]
+            model: Model.EQ_PRESET_KEYS
             delegate: UI.HitButton {
               required property string modelData
               label: Model.EQ_PRESETS[modelData].label
@@ -304,17 +304,12 @@ Item {
           model: root.svc ? root.svc.audioSinks : []
           delegate: UI.HitButton {
             required property var modelData
-            readonly property bool isChosen: !!root.svc && (
-              root.svc.selectedSink !== ""
-                ? root.svc.selectedSink === modelData.name
-                : modelData.isDefault
-            )
             width: parent.width
-            glyph: isChosen ? "check" : "output"
+            glyph: modelData.chosen ? "check" : "output"
             label: modelData.isDefault
               ? SwampTheme.Strings.t("drawer.defaultSink").arg(modelData.label)
               : modelData.label
-            active: isChosen
+            active: modelData.chosen
             onClicked: if (root.svc) root.svc.moveAudioToSink(modelData.name)
           }
         }

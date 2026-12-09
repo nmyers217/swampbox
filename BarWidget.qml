@@ -179,18 +179,12 @@ BarWidget {
 
       UI.ProgressRing {
         anchors.fill: parent
-        visible: root.hasTrack && !root.loading
+        visible: root.hasTrack || root.loading
+        loading: root.loading
         progress: root.progress
         thickness: 2
         color: SwampTheme.Palette.accent
         trackColor: SwampTheme.Palette.barTrack
-      }
-
-      UI.LoadingRing {
-        anchors.fill: parent
-        visible: root.loading
-        thickness: 2
-        color: SwampTheme.Palette.accent
       }
     }
 
@@ -369,8 +363,7 @@ BarWidget {
     onLoaded: {
       root.bindPopup(item, "mini")
       if (item) {
-        item.openLibraryRequested.connect(function(tab) { root.openLibrary(tab, "", "") })
-        item.openLibraryTargetRequested.connect(function(tab, sub, browseId) { root.openLibrary(tab, sub, browseId) })
+        item.openLibraryRequested.connect(function(tab, sub, browseId) { root.openLibrary(tab, sub || "", browseId || "") })
       }
     }
   }

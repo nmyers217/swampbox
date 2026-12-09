@@ -251,7 +251,7 @@ Item {
                 height: 50
                 circle: true
                 anchors.verticalCenter: parent.verticalCenter
-                source: (root.svc && root.svc.accountDetails.avatar) ? root.svc.accountDetails.avatar : ""
+                source: (root.svc && root.svc.account.avatar) ? root.svc.account.avatar : ""
                 glyph: "artist"
                 foreground: SwampTheme.Palette.secondary
               }
@@ -264,7 +264,7 @@ Item {
                 UI.CrispText {
                   width: parent.width
                   text: (root.svc && root.svc.signedIn)
-                    ? (root.svc.accountDetails.name || SwampTheme.Strings.t("settings.account.signedIn"))
+                    ? (root.svc.account.name || SwampTheme.Strings.t("settings.account.signedIn"))
                     : SwampTheme.Strings.t("settings.account.signedOut")
                   role: "title"
                 }
@@ -272,7 +272,7 @@ Item {
                   width: parent.width
                   visible: text !== ""
                   text: (root.svc && root.svc.signedIn)
-                    ? (root.svc.accountDetails.email || (root.svc.premium ? SwampTheme.Strings.t("settings.account.premium") : SwampTheme.Strings.t("settings.account.standard")))
+                    ? (root.svc.account.email || (root.svc.premium ? SwampTheme.Strings.t("settings.account.premium") : SwampTheme.Strings.t("settings.account.standard")))
                     : SwampTheme.Strings.t("settings.account.signedOutHint")
                   role: "meta"
                 }
@@ -304,7 +304,7 @@ Item {
               visible: !!root.svc && root.svc.signingIn
               label: SwampTheme.Strings.t("settings.account.cancelSignIn")
               foreground: SwampTheme.Palette.danger
-              onClicked: if (root.svc) root.svc.cancelSignIn()
+              onClicked: if (root.svc) root.svc.rpc("signin.cancel", {})
             }
 
             UI.HitButton {
@@ -344,7 +344,7 @@ Item {
                 : SwampTheme.Strings.t("settings.account.signOut")
               foreground: root.armedAction === "signout" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
               onClicked: root.armOrRun("signout", function() {
-                root.svc.signOut()
+                root.svc.rpc("signout", {})
                 root.actionNote = SwampTheme.Strings.t("settings.account.signedOut")
               })
             }
@@ -376,7 +376,7 @@ Item {
                   if (!root.svc) return
                   const chName = modelData.name || SwampTheme.Strings.t("settings.account.channelFallback")
                   root.actionNote = SwampTheme.Strings.t("settings.account.switchingChannel").arg(chName)
-                  root.svc.selectAccount(modelData.pageId || "", function(ok) {
+                  root.svc.rpc("account.select", { pageId: modelData.pageId || "" }, function(ok) {
                     root.actionNote = ok
                       ? SwampTheme.Strings.t("settings.account.switchedChannel").arg(chName)
                       : SwampTheme.Strings.t("settings.account.switchFailed")
@@ -642,7 +642,7 @@ Item {
                   : SwampTheme.Strings.t("settings.engine.clearOfflineCache")
                 foreground: root.armedAction === "clearOffline" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
                 onClicked: root.armOrRun("clearOffline", function() {
-                  root.svc.clearOfflineCache(function(ok) {
+                  root.svc.offlineRpc("offline.clear", {}, function(ok) {
                     root.actionNote = ok
                       ? SwampTheme.Strings.t("settings.engine.offlineCleared")
                       : SwampTheme.Strings.t("settings.engine.clearCacheFailed")
@@ -691,7 +691,7 @@ Item {
                 : SwampTheme.Strings.t("settings.engine.resetSession")
               foreground: root.armedAction === "erase" ? SwampTheme.Palette.danger : SwampTheme.Palette.text
               onClicked: root.armOrRun("erase", function() {
-                root.svc.eraseProfile(function(ok) {
+                root.svc.rpc("profile.erase", {}, function(ok) {
                   root.actionNote = ok
                     ? SwampTheme.Strings.t("settings.engine.sessionCleared")
                     : SwampTheme.Strings.t("settings.engine.resetFailed")

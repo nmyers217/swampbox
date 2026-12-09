@@ -31,7 +31,7 @@ Rectangle {
     duplicateTitle = ""
     loading = true
     Qt.callLater(function() { newTitleInput.forceActiveFocus() })
-    svc.fetchPlaylistOptions(item.videoId, function(ok, data, err) {
+    svc.rpc("playlist.options", { videoId: item.videoId }, function(ok, data, err) {
       root.loading = false
       if (ok && data && Array.isArray(data.playlists)) {
         root.playlists = data.playlists
@@ -45,7 +45,7 @@ Rectangle {
     if (!svc || !track) return
     statusNote = SwampTheme.Strings.t("saveList.saving")
     duplicatePlaylistId = ""
-    svc.addToPlaylist(playlistId, track.videoId, force, function(ok, data, err) {
+    svc.rpc("playlist.add", { playlistId: playlistId, videoId: track.videoId, force: !!force }, function(ok, data, err) {
       if (!ok) {
         root.statusNote = err || SwampTheme.Strings.t("saveList.addError")
       } else if (data && data.duplicate) {
@@ -63,7 +63,7 @@ Rectangle {
     const name = newTitleInput.text.trim()
     if (!name || !svc || !track) return
     statusNote = SwampTheme.Strings.t("saveList.creating")
-    svc.createPlaylist(name, [track.videoId], function(ok, data, err) {
+    svc.rpc("playlist.create", { title: name, videoIds: [track.videoId] }, function(ok, data, err) {
       if (ok) {
         newTitleInput.text = ""
         root.statusNote = SwampTheme.Strings.t("saveList.created").arg(name)

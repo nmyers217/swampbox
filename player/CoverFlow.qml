@@ -15,70 +15,47 @@ Item {
   readonly property var queueItems: (svc && svc.queue && Array.isArray(svc.queue.items)) ? svc.queue.items : []
   readonly property int currentIdx: (svc && svc.queue && typeof svc.queue.index === "number") ? svc.queue.index : -1
 
-  readonly property var prevItem: (currentIdx > 0 && currentIdx - 1 < queueItems.length) ? queueItems[currentIdx - 1] : null
-  readonly property var nextItem: (currentIdx >= 0 && currentIdx + 1 < queueItems.length) ? queueItems[currentIdx + 1] : null
-
   implicitWidth: 320
   implicitHeight: 204
 
-  // Previous cover (left wing)
-  Item {
-    width: 108
-    height: 108
-    anchors.verticalCenter: parent.verticalCenter
-    anchors.left: parent.left
-    anchors.leftMargin: 6
-    opacity: root.prevItem ? 0.58 : 0.14
-    scale: leftArea.containsMouse && root.prevItem ? 1.04 : 0.96
-    Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+  Repeater {
+    model: [-1, 1]
 
-    UI.RoundedArt {
-      anchors.fill: parent
-      radius: 12
-      source: root.prevItem ? (root.prevItem.thumb || "") : ""
-      dim: true
-    }
+    Item {
+      required property int modelData
+      readonly property bool isPrev: modelData < 0
+      readonly property int targetIdx: root.currentIdx + modelData
+      readonly property var item: (root.currentIdx >= 0 && targetIdx >= 0 && targetIdx < root.queueItems.length)
+        ? root.queueItems[targetIdx] : null
 
-    MouseArea {
-      id: leftArea
-      anchors.fill: parent
-      hoverEnabled: true
-      acceptedButtons: Qt.LeftButton | Qt.RightButton
-      cursorShape: root.prevItem ? Qt.PointingHandCursor : Qt.ArrowCursor
-      onClicked: function(mouse) {
-        if (mouse.button === Qt.RightButton) root.switchStyleRequested()
-        else if (root.svc && root.prevItem) root.svc.transport("previous")
+      width: 108
+      height: 108
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.left: isPrev ? parent.left : undefined
+      anchors.right: isPrev ? undefined : parent.right
+      anchors.leftMargin: isPrev ? 6 : 0
+      anchors.rightMargin: isPrev ? 0 : 6
+      opacity: item ? 0.58 : 0.14
+      scale: wingArea.containsMouse && item ? 1.04 : 0.96
+      Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+
+      UI.RoundedArt {
+        anchors.fill: parent
+        radius: 12
+        source: parent.item ? (parent.item.thumb || "") : ""
+        dim: true
       }
-    }
-  }
 
-  // Next cover (right wing)
-  Item {
-    width: 108
-    height: 108
-    anchors.verticalCenter: parent.verticalCenter
-    anchors.right: parent.right
-    anchors.rightMargin: 6
-    opacity: root.nextItem ? 0.58 : 0.14
-    scale: rightArea.containsMouse && root.nextItem ? 1.04 : 0.96
-    Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
-
-    UI.RoundedArt {
-      anchors.fill: parent
-      radius: 12
-      source: root.nextItem ? (root.nextItem.thumb || "") : ""
-      dim: true
-    }
-
-    MouseArea {
-      id: rightArea
-      anchors.fill: parent
-      hoverEnabled: true
-      acceptedButtons: Qt.LeftButton | Qt.RightButton
-      cursorShape: root.nextItem ? Qt.PointingHandCursor : Qt.ArrowCursor
-      onClicked: function(mouse) {
-        if (mouse.button === Qt.RightButton) root.switchStyleRequested()
-        else if (root.svc && root.nextItem) root.svc.transport("next")
+      MouseArea {
+        id: wingArea
+        anchors.fill: parent
+        hoverEnabled: true
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        cursorShape: parent.item ? Qt.PointingHandCursor : Qt.ArrowCursor
+        onClicked: function(mouse) {
+          if (mouse.button === Qt.RightButton) root.switchStyleRequested()
+          else if (root.svc && parent.item) root.svc.transport(parent.isPrev ? "previous" : "next")
+        }
       }
     }
   }

@@ -14,12 +14,12 @@ Item {
   property bool active: false
   property bool circular: false
   property bool solid: false
+  property bool alignLeft: false
   property color foreground: active ? SwampTheme.Palette.accent : SwampTheme.Palette.text
   property color fillColor: "transparent"
   property real cornerRadius: circular ? Math.min(width, height) / 2 : Math.max(6, Style.cornerRadius)
 
   signal clicked()
-  signal rightClicked()
 
   readonly property bool hovered: area.containsMouse
   readonly property bool pressed: area.pressed
@@ -57,7 +57,10 @@ Item {
 
   Row {
     id: contentRow
-    anchors.centerIn: parent
+    anchors.verticalCenter: parent.verticalCenter
+    anchors.horizontalCenter: root.alignLeft ? undefined : parent.horizontalCenter
+    anchors.left: root.alignLeft ? parent.left : undefined
+    anchors.leftMargin: root.alignLeft ? 10 : 0
     spacing: root.glyph && root.label ? 6 : 0
 
     Glyph {
@@ -82,12 +85,8 @@ Item {
     id: area
     anchors.fill: parent
     hoverEnabled: true
-    acceptedButtons: Qt.LeftButton | Qt.RightButton
     cursorShape: Qt.PointingHandCursor
-    onClicked: function(mouse) {
-      if (mouse.button === Qt.RightButton) root.rightClicked()
-      else root.clicked()
-    }
+    onClicked: root.clicked()
   }
 
   Ui.PanelToolTip {

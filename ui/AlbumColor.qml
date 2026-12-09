@@ -7,7 +7,6 @@ Item {
 
   property string source: ""
   property color color: "transparent"
-  property real brightness: 0
   readonly property bool valid: color.a > 0
   readonly property color vivid: valid ? liftToRead(color) : "transparent"
 
@@ -41,7 +40,6 @@ Item {
     function sample(url) {
       if (!url) {
         root.color = "transparent"
-        root.brightness = 0
         pending = ""
         return
       }
@@ -70,7 +68,6 @@ Item {
         buckets.push({ w: 0, r: 0, g: 0, b: 0 })
         soft.push({ w: 0, r: 0, g: 0, b: 0 })
       }
-      let lumSum = 0
       let count = 0
       let colourful = 0
       let tinted = 0
@@ -84,7 +81,6 @@ Item {
         const min = Math.min(r, g, b)
         const v = max
         const s = max > 0 ? (max - min) / max : 0
-        lumSum += 0.2126 * r + 0.7152 * g + 0.0722 * b
         count++
         if (s < 0.10 || v < 0.16 || v > 0.98) continue
         const d = max - min
@@ -103,7 +99,6 @@ Item {
         colourful++
       }
 
-      root.brightness = count > 0 ? lumSum / count : 0
       const pool = colourful >= count * 0.04 ? buckets : tinted >= count * 0.08 ? soft : null
       if (!pool) { root.color = "transparent"; return }
 

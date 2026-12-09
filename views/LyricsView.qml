@@ -68,7 +68,7 @@ Item {
     if (!vid || vid === loadedVideoId) return
     loadedVideoId = vid
     loading = true
-    svc.fetchLyrics(vid, function(ok, data) {
+    svc.rpc("lyrics", { videoId: vid }, function(ok, data) {
       if (vid !== root.loadedVideoId) return
       root.loading = false
       if (ok && data) {
@@ -195,8 +195,9 @@ Item {
     }
   }
 
-  UI.LoadingRing {
+  UI.ProgressRing {
     anchors.centerIn: parent
+    loading: true
     visible: root.loading
     width: 28
     height: 28

@@ -23,11 +23,19 @@ Item {
   property var shell: null
   property var settings: ({})
   property var pendingSettings: ({})
-  property bool settingsLoaded: false
 
   function setting(name, fallback) {
     const val = settings ? settings[name] : undefined
     return (val === undefined || val === null) ? fallback : val
+  }
+
+  function settingBool(name, fallback) {
+    const v = setting(name, fallback)
+    return v === true || String(v) === "true"
+  }
+
+  function settingStr(name, fallback) {
+    return String(setting(name, fallback))
   }
 
   function saveSetting(key, value) {
@@ -40,7 +48,6 @@ Item {
     pendingSettings = Object.assign({}, pendingSettings, changes)
     pendingSettingsTimer.restart()
     const next = Object.assign({}, settings, changes)
-    settingsLoaded = true
     settings = next
     if (shell && typeof shell.updateEntryInline === "function") {
       shell.updateEntryInline(pluginId, next)
@@ -50,7 +57,6 @@ Item {
 
   function adoptSettings(incoming) {
     if (!incoming) return
-    settingsLoaded = true
     settings = Object.assign({}, incoming, pendingSettings)
     syncDaemonConfig()
   }
@@ -66,50 +72,10 @@ Item {
   property string artBaseUrl: ""
   property var engine: ({ status: "stopped", error: "", pid: 0, version: "" })
   property var account: ({ signedIn: false, premium: false, name: "", email: "", avatar: "", delegatedSessionId: "" })
-  property var accountDetails: ({ name: "", email: "", avatar: "" })
   property var channels: []
-  property var player: ({
-    state: "idle",
-    videoId: "",
-    title: "",
-    artist: "",
-    artists: [],
-    album: null,
-    thumb: "",
-    position: 0,
-    duration: 0,
-    at: 0,
-    playing: false,
-    buffering: false,
-    ended: false,
-    volume: 100,
-    muted: false,
-    repeat: "NONE",
-    shuffle: false,
-    like: "INDIFFERENT",
-    audioItag: "",
-    offline: false,
-    index: -1,
-    queueLength: 0,
-    canNext: false,
-    canPrev: false
-  })
+  property var player: ({})
   property var queue: ({ items: [], automix: [], index: -1, more: false, version: 0 })
-  property var offline: ({
-    trackIds: [],
-    tracks: [],
-    collections: [],
-    totalBytes: 0,
-    trackCount: 0,
-    maxBytes: 2147483648,
-    downloading: false,
-    pendingCount: 0,
-    activeVideoId: "",
-    completedCount: 0,
-    totalQueued: 0,
-    failedCount: 0,
-    lastError: ""
-  })
+  property var offline: ({})
   property var _offlineTrackSet: ({})
   property var _offlineCollectionMap: ({})
 
@@ -136,10 +102,6 @@ Item {
   readonly property int offlineTrackCount: Number(offline.trackCount) || 0
   readonly property real offlineTotalBytes: Number(offline.totalBytes) || 0
   readonly property bool offlineDownloading: offline.downloading === true
-  readonly property int offlinePendingCount: Number(offline.pendingCount) || 0
-  readonly property int offlineCompletedCount: Number(offline.completedCount) || 0
-  readonly property int offlineTotalQueued: Number(offline.totalQueued) || 0
-  readonly property string offlineLastError: String(offline.lastError || "")
 
   function applyOffline(data) {
     if (!data || typeof data !== "object") return
@@ -214,7 +176,7 @@ Item {
   }
 
   // ---- Album colour extraction & desktop frosted glass -------------------
-  readonly property bool albumColorsEnabled: String(setting("albumColors", true)) !== "false"
+  readonly property bool albumColorsEnabled: settingBool("albumColors", true)
   readonly property alias albumColor: colorSampler
   readonly property alias glass: glassBlur
 
@@ -250,7 +212,13 @@ Item {
       if (!nm) continue
       if (typeof AudioNodes !== "undefined" && AudioNodes.platformHides && AudioNodes.platformHides(nm, names)) continue
       const label = String(n.nickname || n.description || nm)
-      out.push({ name: nm, label: label, isDefault: nm === defName })
+      const isDef = nm === defName
+      out.push({
+        name: nm,
+        label: label,
+        isDefault: isDef,
+        chosen: (selectedSink && selectedSink === nm) || (!selectedSink && isDef)
+      })
     }
     return out
   }
@@ -360,7 +328,7 @@ Item {
   }
 
   function maybeNotifyTrack(nextPlayer) {
-    if (String(setting("notify", true)) === "false") return
+    if (!settingBool("notify", true)) return
     if (!nextPlayer || !nextPlayer.videoId || !nextPlayer.playing || nextPlayer.ad) return
     if (nextPlayer.videoId === _lastNotifiedId) return
     _lastNotifiedId = nextPlayer.videoId
@@ -382,7 +350,7 @@ Item {
   }
 
   // ---- Conflict-safe runtime Hyprland global hotkeys ---------------------
-  readonly property bool wantGlobalKeys: String(setting("globalKeys", true)) !== "false"
+  readonly property bool wantGlobalKeys: settingBool("globalKeys", true)
 
   onWantGlobalKeysChanged: syncGlobalKeys()
 
@@ -515,9 +483,9 @@ Item {
       root.syncDaemonConfig()
       root.syncVisualizerSubscription()
 
-      if (root.engine.status === "stopped" && String(root.setting("autostart", false)) === "true") {
+      if (root.engine.status === "stopped" && root.settingBool("autostart", false)) {
         root.startEngine()
-      } else if (root.engineReady && root.signedIn && !root.accountDetails.name) {
+      } else if (root.engineReady && root.signedIn && !root.account.name) {
         root.refreshAccountDetails()
       }
     })
@@ -528,11 +496,10 @@ Item {
     const xfadeParsed = Number(setting("crossfadeSecs", 0))
     const offlineMaxParsed = Number(setting("offlineMaxMb", 2048))
     rpc("start.set", {
-      startPaused: String(setting("startPaused", false)) === "true",
-      startVolume: String(setting("startVolume", "last")),
-      normalizeLoudness: String(setting("normalizeLoudness", true)) !== "false",
+      startVolume: settingStr("startVolume", "last"),
+      normalizeLoudness: settingBool("normalizeLoudness", true),
       crossfadeSecs: isNaN(xfadeParsed) ? 0 : Math.max(0, Math.min(12, Math.round(xfadeParsed))),
-      trimSilence: String(setting("trimSilence", false)) === "true",
+      trimSilence: settingBool("trimSilence", false),
       offlineMaxMb: isNaN(offlineMaxParsed) ? 2048 : Math.max(0, Math.round(offlineMaxParsed))
     })
     applySavedEq()
@@ -540,11 +507,12 @@ Item {
 
   function applySavedEq() {
     if (!connected || !engineReady) return
-    const enabled = String(setting("eqEnabled", false)) === "true"
-    const loudness = String(setting("eqLoudness", false)) === "true"
-    const preamp = Number(setting("eqPreamp", 0)) || 0
-    const bands = Model.parseEqBands(setting("eqBands", "[0,0,0,0,0,0,0,0,0,0]"))
-    rpc("eq.set", { enabled: enabled, bands: bands, preamp: preamp, loudness: loudness })
+    rpc("eq.set", {
+      enabled: settingBool("eqEnabled", false),
+      bands: Model.parseEqBands(setting("eqBands", "[0,0,0,0,0,0,0,0,0,0]")),
+      preamp: Number(setting("eqPreamp", 0)) || 0,
+      loudness: settingBool("eqLoudness", false)
+    })
   }
 
   function applyEqPreset(key) {
@@ -582,15 +550,6 @@ Item {
       }
     } else if (msg.event === "account" && msg.data) {
       account = msg.data
-      if (account.signedIn) {
-        accountDetails = ({
-          name: account.name || "",
-          email: account.email || "",
-          avatar: account.avatar || ""
-        })
-      } else {
-        accountDetails = ({ name: "", email: "", avatar: "" })
-      }
     } else if (msg.event === "channels" && msg.data) {
       channels = Array.isArray(msg.data) ? msg.data : []
     } else if (msg.event === "player" && msg.data) {
@@ -679,7 +638,6 @@ Item {
   function queueMove(fromIdx, toIdx, cb) { rpc("queue.move", { from: fromIdx, to: toIdx }, cb) }
   function queueRemove(idx, automix, cb) { rpc("queue.remove", { index: idx, automix: !!automix }, cb) }
   function queueJump(idx, automix, cb) { rpc("queue.jump", { index: idx, automix: !!automix }, cb) }
-  function queueMore(cb) { rpc("queue.more", {}, cb) }
   function refreshQueue(cb) {
     rpc("queue", {}, function(ok, data, err) {
       if (ok && data) root.queue = data
@@ -687,7 +645,6 @@ Item {
     })
   }
 
-  function fetchHome(cb) { rpc("home", {}, cb) }
   function fetchLibrary(section, cb) { rpc("library", { section: section }, cb) }
 
   // Cached user playlists for instant Command Palette access (cleared on account switch)
@@ -740,35 +697,15 @@ Item {
     if (continuation) args.continuation = continuation
     rpc("browse", args, cb)
   }
-  function fetchSearch(q, filter, cb) {
-    const args = { q: q }
-    if (filter) args.filter = filter
-    rpc("search", args, cb)
-  }
-  function fetchSuggestions(q, cb) { rpc("suggest", { q: q }, cb) }
-  function fetchLyrics(videoId, cb) { rpc("lyrics", { videoId: videoId }, cb) }
-  function fetchPlaylistOptions(videoId, cb) { rpc("playlist.options", { videoId: videoId }, cb) }
-  function addToPlaylist(playlistId, videoId, force, cb) {
-    rpc("playlist.add", { playlistId: playlistId, videoId: videoId, force: !!force }, cb)
-  }
-  function createPlaylist(title, videoIds, cb) {
-    const args = { title: title }
-    if (videoIds && videoIds.length) args.videoIds = videoIds
-    rpc("playlist.create", args, cb)
-  }
 
   function beginSignIn(cb) { rpc("signin.begin", {}, cb) }
-  function cancelSignIn(cb) { rpc("signin.cancel", {}, cb) }
   function listAccounts(cb) {
     rpc("account.list", {}, function(ok, data, err) {
       if (ok && data && Array.isArray(data.accounts)) root.channels = data.accounts
       if (cb) cb(ok, data, err)
     })
   }
-  function selectAccount(pageId, cb) { rpc("account.select", { pageId: pageId || "" }, cb) }
-  function signOut(cb) { rpc("signout", {}, cb) }
   function clearArtCache(cb) { rpc("cache.clear", {}, cb) }
-  function eraseProfile(cb) { rpc("profile.erase", {}, cb) }
 
   function offlineRpc(op, args, cb) {
     rpc(op, args || {}, function(ok, data, err) {
@@ -821,11 +758,9 @@ Item {
     rpc("offline.play", args, cb)
   }
 
-  function clearOfflineCache(cb) { offlineRpc("offline.clear", {}, cb) }
-
   function refreshAccountDetails(cb) {
     rpc("account.info", {}, function(ok, data, err) {
-      if (ok && data) root.accountDetails = data
+      if (ok && data) root.account = Object.assign({}, root.account, data)
       if (cb) cb(ok, data, err)
     })
   }
