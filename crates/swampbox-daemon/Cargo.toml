@@ -12,6 +12,7 @@ hex.workspace = true
 libc.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
+rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true

@@ -1,17 +1,16 @@
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use reqwest::header;
+use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::auth::{CHROME_UA, YTM_ORIGIN};
@@ -19,74 +18,77 @@ use crate::auth::{CHROME_UA, YTM_ORIGIN};
 const SOLVER_LIB_JS: &str = include_str!("../assets/ejs/yt.solver.lib.min.js");
 const SOLVER_CORE_JS: &str = include_str!("../assets/ejs/yt.solver.core.min.js");
 const PLAYER_META_TTL: Duration = Duration::from_hours(6);
+const WORKER_IDLE_TTL: Duration = Duration::from_secs(30);
+const WORKER_THREAD_STACK: usize = 8 * 1024 * 1024;
+const QJS_MAX_STACK: usize = 4 * 1024 * 1024;
+const QJS_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
-const WORKER_SCRIPT: &str = r"
-'use strict';
-const fs = require('fs');
-const vm = require('vm');
-const readline = require('readline');
-
-const [libPath, corePath] = process.argv.slice(2);
-const sandbox = { console, URL, URLSearchParams, TextEncoder, TextDecoder, structuredClone };
-sandbox.globalThis = sandbox;
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(libPath, 'utf8'), sandbox);
-vm.runInContext('const __l = lib.lib || lib.default || lib; Object.assign(globalThis, __l); globalThis.require = (m) => __l[m];', sandbox);
-vm.runInContext(fs.readFileSync(corePath, 'utf8'), sandbox);
-const jsc = sandbox.jsc.default || sandbox.jsc;
-
-let preprocessed = '';
-let loadedPath = '';
-let idleTimer = null;
-
-function bumpIdle() {
-  if (idleTimer) clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => process.exit(0), 30000);
-  if (idleTimer.unref) idleTimer.unref();
+const BOOTSTRAP_PRELUDE_JS: &str = r"
+if (typeof globalThis.console === 'undefined') {
+  const noop = () => {};
+  globalThis.console = { log: noop, warn: noop, error: noop, info: noop, debug: noop };
 }
-bumpIdle();
-
-function reply(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
-}
-
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-  bumpIdle();
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  try {
-    const req = JSON.parse(trimmed);
-    if (req.op === 'preprocess') {
-      const playerJs = fs.readFileSync(req.player_path, 'utf8');
-      const res = jsc({ type: 'player', player: playerJs, requests: [], output_preprocessed: true });
-      if (res.type !== 'result' || !res.preprocessed_player) {
-        return reply({ ok: false, error: res.error || 'preprocess failed' });
-      }
-      preprocessed = res.preprocessed_player;
-      loadedPath = req.out_path;
-      fs.writeFileSync(req.out_path, preprocessed, 'utf8');
-      return reply({ ok: true, bytes: preprocessed.length });
+if (typeof globalThis.structuredClone === 'undefined') {
+  globalThis.structuredClone = function structuredClone(val) {
+    if (val === null || typeof val !== 'object') return val;
+    if (Array.isArray(val)) return val.map(structuredClone);
+    if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+    if (val instanceof Date) return new Date(val.getTime());
+    const out = {};
+    for (const k of Object.keys(val)) {
+      out[k] = structuredClone(val[k]);
     }
-    if (req.op === 'load') {
-      if (loadedPath !== req.preprocessed_path || !preprocessed) {
-        preprocessed = fs.readFileSync(req.preprocessed_path, 'utf8');
-        loadedPath = req.preprocessed_path;
+    return out;
+  };
+}
+";
+
+const BOOTSTRAP_WIRE_LIB_JS: &str = r"
+const __l = lib.lib || lib.default || lib;
+Object.assign(globalThis, __l);
+globalThis.require = (m) => __l[m];
+";
+
+const BOOTSTRAP_HANDLER_JS: &str = r"
+const __jsc = jsc.default || jsc;
+let __preprocessed = '';
+let __loadedKey = '';
+
+globalThis.__swampbox_handle = function(rawReq) {
+  try {
+    const req = JSON.parse(rawReq);
+    if (req.op === 'preprocess') {
+      const res = __jsc({
+        type: 'player',
+        player: req.player,
+        requests: [],
+        output_preprocessed: true,
+      });
+      if (res.type !== 'result' || !res.preprocessed_player) {
+        return JSON.stringify({ ok: false, error: res.error || 'preprocess failed' });
       }
-      return reply({ ok: true });
+      __preprocessed = res.preprocessed_player;
+      __loadedKey = req.cache_key || '';
+      return JSON.stringify({ ok: true, preprocessed: __preprocessed });
     }
     if (req.op === 'solve') {
-      if (req.preprocessed_path && (loadedPath !== req.preprocessed_path || !preprocessed)) {
-        preprocessed = fs.readFileSync(req.preprocessed_path, 'utf8');
-        loadedPath = req.preprocessed_path;
+      if (typeof req.preprocessed === 'string' && req.preprocessed.length > 0) {
+        __preprocessed = req.preprocessed;
+        __loadedKey = req.cache_key || '';
       }
-      if (!preprocessed) return reply({ ok: false, error: 'no preprocessed player loaded' });
+      if (!__preprocessed) {
+        return JSON.stringify({ ok: false, error: 'no preprocessed player loaded' });
+      }
       const requests = [];
       if (req.n) requests.push({ type: 'n', challenges: [req.n] });
       if (req.sig) requests.push({ type: 'sig', challenges: [req.sig] });
-      const res = jsc({ type: 'preprocessed', preprocessed_player: preprocessed, requests });
+      const res = __jsc({
+        type: 'preprocessed',
+        preprocessed_player: __preprocessed,
+        requests,
+      });
       if (res.type !== 'result') {
-        return reply({ ok: false, error: res.error || 'solve failed' });
+        return JSON.stringify({ ok: false, error: res.error || 'solve failed' });
       }
       let outN = null;
       let outSig = null;
@@ -95,16 +97,17 @@ rl.on('line', (line) => {
           if (req.n && item.data[req.n]) outN = item.data[req.n];
           if (req.sig && item.data[req.sig]) outSig = item.data[req.sig];
         } else if (item.type === 'error') {
-          return reply({ ok: false, error: item.error || 'challenge error' });
+          return JSON.stringify({ ok: false, error: item.error || 'challenge error' });
         }
       }
-      return reply({ ok: true, n: outN, sig: outSig });
+      return JSON.stringify({ ok: true, n: outN, sig: outSig });
     }
-    return reply({ ok: false, error: 'unknown op' });
+    return JSON.stringify({ ok: false, error: 'unknown op' });
   } catch (err) {
-    return reply({ ok: false, error: String(err && err.message ? err.message : err) });
+    const msg = err && err.message ? err.message : String(err);
+    return JSON.stringify({ ok: false, error: msg });
   }
-});
+};
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,27 +122,28 @@ struct CachedMeta {
     checked_at: Instant,
 }
 
-struct WorkerProc {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+enum WorkerJob {
+    Preprocess {
+        cache_key: String,
+        player_js: String,
+        reply: oneshot::Sender<Result<String>>,
+    },
+    Solve {
+        cache_key: String,
+        preprocessed_path: PathBuf,
+        n_val: Option<String>,
+        sig_val: Option<String>,
+        reply: oneshot::Sender<Result<(Option<String>, Option<String>)>>,
+    },
 }
 
-/// Official `yt-dlp/ejs 0.9.0` solver driven by an idle-exiting Node V8 worker.
-/// Zero Python, zero `yt-dlp` CLI, and 0 MB RAM 30s after the last track solve.
+/// Official `yt-dlp/ejs` solver driven by an embedded, idle-exiting QuickJS (`rquickjs`) thread.
+/// Zero Node.js, zero Python, zero `yt-dlp` CLI, and 0 MB JS heap 30s after the last track solve.
 #[derive(Debug, Clone)]
 pub struct EjsSolver {
     cache_dir: PathBuf,
     meta: Arc<Mutex<Option<CachedMeta>>>,
-    worker: Arc<Mutex<Option<WorkerProc>>>,
-}
-
-impl std::fmt::Debug for WorkerProc {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorkerProc")
-            .field("pid", &self.child.id())
-            .finish_non_exhaustive()
-    }
+    worker_tx: Arc<StdMutex<Option<mpsc::Sender<WorkerJob>>>>,
 }
 
 impl std::fmt::Debug for CachedMeta {
@@ -156,7 +160,7 @@ impl EjsSolver {
         Self {
             cache_dir: cache_dir.join("ejs"),
             meta: Arc::new(Mutex::new(None)),
-            worker: Arc::new(Mutex::new(None)),
+            worker_tx: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -241,18 +245,8 @@ impl EjsSolver {
             })?;
 
         let sts = extract_sts(&base_js).unwrap_or(20000);
-        let raw_js_path = self.cache_dir.join(format!("{js_hash}.raw.js"));
-        fs::write(&raw_js_path, &base_js)?;
-
-        let pre_res = self
-            .worker_rpc(json!({
-                "op": "preprocess",
-                "player_path": raw_js_path.display().to_string(),
-                "out_path": pre_path.display().to_string(),
-            }))
-            .await;
-        let _ = fs::remove_file(&raw_js_path);
-        pre_res?;
+        let preprocessed = self.preprocess_player(js_hash.clone(), base_js).await?;
+        fs::write(&pre_path, &preprocessed)?;
 
         let meta = PlayerMeta {
             js_hash,
@@ -267,7 +261,22 @@ impl EjsSolver {
         Ok(meta)
     }
 
-    /// Solve `n` and/or `sig` challenges in ~55ms using the warm (or auto-respawned) Node worker.
+    async fn preprocess_player(&self, cache_key: String, player_js: String) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        self.dispatch(WorkerJob::Preprocess {
+            cache_key,
+            player_js,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(45), rx)
+            .await
+            .map_err(|_| SwampboxError::new(ErrorCode::AudioFailed, "ejs preprocess timed out"))?
+            .map_err(|_| {
+                SwampboxError::new(ErrorCode::AudioFailed, "ejs worker exited unexpectedly")
+            })?
+    }
+
+    /// Solve `n` and/or `sig` challenges using the embedded QuickJS worker.
     pub async fn solve(
         &self,
         meta: &PlayerMeta,
@@ -277,151 +286,260 @@ impl EjsSolver {
         if n_val.is_none() && sig_val.is_none() {
             return Ok((None, None));
         }
-        let resp = self
-            .worker_rpc(json!({
-                "op": "solve",
-                "preprocessed_path": meta.preprocessed_path.display().to_string(),
-                "n": n_val,
-                "sig": sig_val,
-            }))
-            .await?;
+        let (tx, rx) = oneshot::channel();
+        self.dispatch(WorkerJob::Solve {
+            cache_key: meta.js_hash.clone(),
+            preprocessed_path: meta.preprocessed_path.clone(),
+            n_val: n_val.map(str::to_string),
+            sig_val: sig_val.map(str::to_string),
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .map_err(|_| SwampboxError::new(ErrorCode::AudioFailed, "ejs solve timed out"))?
+            .map_err(|_| {
+                SwampboxError::new(ErrorCode::AudioFailed, "ejs worker exited unexpectedly")
+            })?
+    }
 
+    fn dispatch(&self, job: WorkerJob) -> Result<()> {
+        let mut guard = self
+            .worker_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(tx) = guard.as_ref() {
+            match tx.send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(unsent)) => {
+                    *guard = None;
+                    let new_tx = spawn_quickjs_worker()?;
+                    new_tx.send(unsent).map_err(|_| {
+                        SwampboxError::new(ErrorCode::AudioFailed, "ejs worker failed to start")
+                    })?;
+                    *guard = Some(new_tx);
+                    return Ok(());
+                }
+            }
+        }
+
+        let new_tx = spawn_quickjs_worker()?;
+        new_tx.send(job).map_err(|_| {
+            SwampboxError::new(ErrorCode::AudioFailed, "ejs worker failed to start")
+        })?;
+        *guard = Some(new_tx);
+        Ok(())
+    }
+}
+
+fn spawn_quickjs_worker() -> Result<mpsc::Sender<WorkerJob>> {
+    let (tx, rx) = mpsc::channel::<WorkerJob>();
+    thread::Builder::new()
+        .name("swampbox-ejs".to_string())
+        .stack_size(WORKER_THREAD_STACK)
+        .spawn(move || run_quickjs_worker(&rx))
+        .map_err(|e| {
+            SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("spawn quickjs ejs thread: {e}"),
+            )
+        })?;
+    debug!("spawned idle-exiting embedded QuickJS EJS worker thread");
+    Ok(tx)
+}
+
+fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
+    let engine = match QuickJsEngine::new() {
+        Ok(engine) => engine,
+        Err(err) => {
+            warn!("failed to initialize embedded QuickJS EJS engine: {err}");
+            // Drain any already-queued job so callers receive the real error immediately.
+            while let Ok(job) = rx.try_recv() {
+                let msg = err.to_string();
+                match job {
+                    WorkerJob::Preprocess { reply, .. } => {
+                        let _ = reply.send(Err(SwampboxError::new(ErrorCode::AudioFailed, msg)));
+                    }
+                    WorkerJob::Solve { reply, .. } => {
+                        let _ = reply.send(Err(SwampboxError::new(ErrorCode::AudioFailed, msg)));
+                    }
+                }
+            }
+            return;
+        }
+    };
+
+    let mut loaded_key = String::new();
+    loop {
+        match rx.recv_timeout(WORKER_IDLE_TTL) {
+            Ok(WorkerJob::Preprocess {
+                cache_key,
+                player_js,
+                reply,
+            }) => {
+                let started = Instant::now();
+                let res = engine.preprocess(&cache_key, &player_js);
+                if res.is_ok() {
+                    loaded_key = cache_key;
+                    debug!(
+                        "QuickJS EJS preprocess completed in {}ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+                let _ = reply.send(res);
+            }
+            Ok(WorkerJob::Solve {
+                cache_key,
+                preprocessed_path,
+                n_val,
+                sig_val,
+                reply,
+            }) => {
+                let started = Instant::now();
+                let preprocessed = if loaded_key == cache_key {
+                    None
+                } else {
+                    match fs::read_to_string(&preprocessed_path) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            let _ = reply.send(Err(SwampboxError::new(
+                                ErrorCode::AudioFailed,
+                                format!("read preprocessed player: {e}"),
+                            )));
+                            continue;
+                        }
+                    }
+                };
+                let res = engine.solve(
+                    &cache_key,
+                    preprocessed.as_deref(),
+                    n_val.as_deref(),
+                    sig_val.as_deref(),
+                );
+                if res.is_ok() {
+                    loaded_key = cache_key;
+                    debug!(
+                        "QuickJS EJS solve completed in {}ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+                let _ = reply.send(res);
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                debug!("QuickJS EJS worker idle-exited (0 MB JS heap)");
+                break;
+            }
+        }
+    }
+}
+
+struct QuickJsEngine {
+    _runtime: Runtime,
+    context: Context,
+}
+
+impl QuickJsEngine {
+    fn new() -> Result<Self> {
+        let runtime = Runtime::new().map_err(|e| {
+            SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs runtime: {e}"))
+        })?;
+        runtime.set_max_stack_size(QJS_MAX_STACK);
+        runtime.set_memory_limit(QJS_MEMORY_LIMIT);
+
+        let context = Context::full(&runtime).map_err(|e| {
+            SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs context: {e}"))
+        })?;
+
+        context.with(|ctx| -> Result<()> {
+            for (label, script) in [
+                ("prelude", BOOTSTRAP_PRELUDE_JS),
+                ("yt.solver.lib", SOLVER_LIB_JS),
+                ("wire_lib", BOOTSTRAP_WIRE_LIB_JS),
+                ("yt.solver.core", SOLVER_CORE_JS),
+                ("handler", BOOTSTRAP_HANDLER_JS),
+            ] {
+                ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| {
+                    SwampboxError::new(
+                        ErrorCode::AudioFailed,
+                        format!("quickjs bootstrap ({label}): {e}"),
+                    )
+                })?;
+            }
+            Ok(())
+        })?;
+
+        Ok(Self {
+            _runtime: runtime,
+            context,
+        })
+    }
+
+    fn call_handler(&self, payload: &Value) -> Result<Value> {
+        let raw_req = serde_json::to_string(payload)?;
+        let raw_resp: String = self.context.with(|ctx| {
+            let func: Function =
+                ctx.globals()
+                    .get("__swampbox_handle")
+                    .catch(&ctx)
+                    .map_err(|e| {
+                        SwampboxError::new(
+                            ErrorCode::AudioFailed,
+                            format!("quickjs missing handler: {e}"),
+                        )
+                    })?;
+            func.call::<_, String>((raw_req,)).catch(&ctx).map_err(|e| {
+                SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs call: {e}"))
+            })
+        })?;
+
+        let val: Value = serde_json::from_str(&raw_resp).map_err(|e| {
+            SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs json: {e}"))
+        })?;
+        if val.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(val);
+        }
+        let err_msg = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("ejs solve failed");
+        Err(SwampboxError::new(ErrorCode::AudioFailed, err_msg))
+    }
+
+    fn preprocess(&self, cache_key: &str, player_js: &str) -> Result<String> {
+        let resp = self.call_handler(&json!({
+            "op": "preprocess",
+            "cache_key": cache_key,
+            "player": player_js,
+        }))?;
+        resp.get("preprocessed")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SwampboxError::new(
+                    ErrorCode::AudioFailed,
+                    "ejs preprocess returned empty output",
+                )
+            })
+    }
+
+    fn solve(
+        &self,
+        cache_key: &str,
+        preprocessed: Option<&str>,
+        n_val: Option<&str>,
+        sig_val: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let resp = self.call_handler(&json!({
+            "op": "solve",
+            "cache_key": cache_key,
+            "preprocessed": preprocessed,
+            "n": n_val,
+            "sig": sig_val,
+        }))?;
         let out_n = resp.get("n").and_then(Value::as_str).map(str::to_string);
         let out_sig = resp.get("sig").and_then(Value::as_str).map(str::to_string);
         Ok((out_n, out_sig))
     }
-
-    async fn worker_rpc(&self, req: Value) -> Result<Value> {
-        let mut guard = self.worker.lock().await;
-        let mut line = serde_json::to_string(&req)?;
-        line.push('\n');
-
-        // Try existing worker; if it idle-exited, transparently respawn once.
-        for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.spawn_worker()?);
-            }
-            let Some(proc) = guard.as_mut() else {
-                unreachable!();
-            };
-
-            let write_ok = proc.stdin.write_all(line.as_bytes()).await.is_ok()
-                && proc.stdin.flush().await.is_ok();
-            let mut reply = String::new();
-            let read_ok = write_ok
-                && matches!(
-                    tokio::time::timeout(Duration::from_secs(15), proc.stdout.read_line(&mut reply))
-                        .await,
-                    Ok(Ok(n)) if n > 0
-                );
-
-            if read_ok {
-                let val: Value = serde_json::from_str(reply.trim()).map_err(|e| {
-                    SwampboxError::new(ErrorCode::AudioFailed, format!("ejs worker json: {e}"))
-                })?;
-                if val.get("ok").and_then(Value::as_bool) == Some(true) {
-                    return Ok(val);
-                }
-                let err_msg = val
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ejs solve failed");
-                return Err(SwampboxError::new(ErrorCode::AudioFailed, err_msg));
-            }
-
-            // Worker died or idle-exited; drop and retry once.
-            if let Some(mut dead) = guard.take() {
-                let _ = dead.child.kill().await;
-                let _ = dead.child.wait().await;
-            }
-            if attempt == 1 {
-                warn!("ejs worker failed after retry");
-            }
-        }
-
-        Err(SwampboxError::new(
-            ErrorCode::AudioFailed,
-            "ejs worker did not respond",
-        ))
-    }
-
-    fn spawn_worker(&self) -> Result<WorkerProc> {
-        fs::create_dir_all(&self.cache_dir)?;
-        let lib_path = self.cache_dir.join("yt.solver.lib.min.js");
-        let core_path = self.cache_dir.join("yt.solver.core.min.js");
-        let worker_path = self.cache_dir.join("worker.cjs");
-
-        ensure_asset(&lib_path, SOLVER_LIB_JS)?;
-        ensure_asset(&core_path, SOLVER_CORE_JS)?;
-        ensure_asset(&worker_path, WORKER_SCRIPT)?;
-
-        let node = find_node_binary().ok_or_else(|| {
-            SwampboxError::new(
-                ErrorCode::AudioFailed,
-                "node runtime not found (required for yt-dlp/ejs solver)",
-            )
-        })?;
-
-        let mut child = Command::new(&node)
-            .arg(&worker_path)
-            .arg(&lib_path)
-            .arg(&core_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                SwampboxError::new(
-                    ErrorCode::AudioFailed,
-                    format!("spawn node ejs worker: {e}"),
-                )
-            })?;
-
-        let stdin = child.stdin.take().ok_or_else(|| {
-            SwampboxError::new(ErrorCode::AudioFailed, "ejs worker missing stdin")
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            SwampboxError::new(ErrorCode::AudioFailed, "ejs worker missing stdout")
-        })?;
-
-        debug!("spawned idle-exiting node EJS worker ({})", node.display());
-        Ok(WorkerProc {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        })
-    }
-}
-
-fn ensure_asset(path: &Path, contents: &str) -> std::io::Result<()> {
-    if fs::metadata(path).is_ok_and(|m| m.len() == contents.len() as u64) {
-        return Ok(());
-    }
-    fs::write(path, contents)
-}
-
-fn find_node_binary() -> Option<PathBuf> {
-    if let Ok(path_var) = env::var("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join("node");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let fallbacks: Vec<PathBuf> = [
-        home.as_ref()
-            .map(|h| h.join(".local/share/mise/shims/node")),
-        home.as_ref().map(|h| h.join(".nvm/current/bin/node")),
-        Some(PathBuf::from("/usr/bin/node")),
-        Some(PathBuf::from("/usr/local/bin/node")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    fallbacks.into_iter().find(|p| p.is_file())
 }
 
 fn extract_js_url(html: &str) -> Option<String> {
@@ -472,5 +590,83 @@ mod tests {
         assert_eq!(url, "/s/player/abcd1234/player_ias.vflset/en_US/base.js");
         assert_eq!(extract_player_hash(&url), "abcd1234");
         assert_eq!(extract_sts("foo,signatureTimestamp:20789,bar"), Some(20789));
+    }
+
+    #[test]
+    fn embedded_quickjs_loads_ejs_and_solves_preprocessed_challenges() {
+        let engine = QuickJsEngine::new().expect("QuickJS should load yt-dlp/ejs bundles");
+        let mock_preprocessed = r"
+            _result.n = (val) => 'solved_n_' + val;
+            _result.sig = (val) => val.split('').reverse().join('');
+        ";
+        let (out_n, out_sig) = engine
+            .solve(
+                "test-key",
+                Some(mock_preprocessed),
+                Some("abc123"),
+                Some("xyz"),
+            )
+            .expect("QuickJS should solve n and sig challenges");
+        assert_eq!(out_n.as_deref(), Some("solved_n_abc123"));
+        assert_eq!(out_sig.as_deref(), Some("zyx"));
+
+        // Second call reuses cached preprocessed player inside QuickJS without re-sending it.
+        let (out_n2, out_sig2) = engine
+            .solve("test-key", None, Some("second"), None)
+            .expect("QuickJS should reuse cached preprocessed player");
+        assert_eq!(out_n2.as_deref(), Some("solved_n_second"));
+        assert_eq!(out_sig2, None);
+    }
+
+    #[tokio::test]
+    async fn ejs_solver_dispatches_to_quickjs_worker_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pre_path = tmp.path().join("mock.pre.js");
+        fs::write(
+            &pre_path,
+            "_result.n = (v) => 'n:' + v; _result.sig = (v) => 's:' + v;",
+        )
+        .unwrap();
+        let solver = EjsSolver::new(tmp.path());
+        let meta = PlayerMeta {
+            js_hash: "mockhash".to_string(),
+            sts: 20000,
+            preprocessed_path: pre_path,
+        };
+        let (n, sig) = solver
+            .solve(&meta, Some("hello"), Some("world"))
+            .await
+            .unwrap();
+        assert_eq!(n.as_deref(), Some("n:hello"));
+        assert_eq!(sig.as_deref(), Some("s:world"));
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live YouTube Music to verify real base.js preprocess and n-challenge solve"]
+    async fn live_youtube_base_js_preprocess_and_solve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let solver = EjsSolver::new(tmp.path());
+        let http = reqwest::Client::new();
+
+        let t0 = Instant::now();
+        let meta = solver
+            .ensure_player(&http, "")
+            .await
+            .expect("live ensure_player + QuickJS preprocess should succeed");
+        let pre_ms = t0.elapsed().as_millis();
+
+        let t1 = Instant::now();
+        let (solved_n, _) = solver
+            .solve(&meta, Some("test_n_challenge_12345"), None)
+            .await
+            .expect("live QuickJS n-challenge solve should succeed");
+        let solve_ms = t1.elapsed().as_millis();
+
+        let out = solved_n.expect("solved n should be Some");
+        assert!(!out.is_empty() && out != "test_n_challenge_12345");
+        eprintln!(
+            "LIVE OK: hash={} sts={} preprocess={}ms solve={}ms out={out}",
+            meta.js_hash, meta.sts, pre_ms, solve_ms
+        );
     }
 }

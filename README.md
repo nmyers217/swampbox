@@ -28,9 +28,8 @@ Most third-party Youtube Music desktop music players wrap a full web browser in 
 
 ### What you need
 - 🖥️ **Omarchy 4.5+** (PipeWire and Opus are already included)
-- 🦀 **Rust (`cargo`)** *(optional on `x86_64`)* — `bin/swampbox` downloads the matching prebuilt binary from GitHub Releases automatically, falling back to `cargo build` only if no matching release is available (`mise use -g rust@stable`, `rustup`, or `pacman -S rust`)
-- 🟢 **Node.js (`node`)** for resolving YouTube Music audio streams (`mise use -g node@lts` or `pacman -S nodejs`)
 - 🌐 **A Chromium-based browser** (`chromium`, `brave`, `chrome`, or `vivaldi`) — only opened once when you sign in to Google, then closed immediately
+- 🦀 **Rust (`cargo`)** *(optional on `x86_64`)* — `bin/swampbox` downloads the matching prebuilt binary from GitHub Releases automatically, falling back to `cargo build` only if no matching release is available (`mise use -g rust@stable`, `rustup`, or `pacman -S rust`)
 
 ### Install in two commands
 
@@ -106,7 +105,7 @@ Measured during active 395 kbps Opus playback on Arch / Omarchy:
 | :--- | :--- | :--- |
 | **Playing RAM** | ~500–730 MB RSS | **15.6 MB RSS** (`9.9 MB PSS` · `4.7 MB PrivateDirty`) |
 | **Idle RAM** | ~300 MB RSS | **9.2 MB RSS** (`5.8 MB PSS` · `1.4 MB PrivateDirty`) |
-| **Binary size** | ~150+ MB | **5.7 MB** (single stripped Rust binary, fat LTO) |
+| **Binary size** | ~150+ MB | **6.6 MB** (single stripped Rust binary with embedded QuickJS, fat LTO) |
 | **Shared libs (`ldd`)** | 200+ | **7** (`libpipewire-0.3`, `libopus`, `libc`, `libm`, `libgcc_s`, `ld-linux`, `vdso`) |
 | **Track start** | ~1–2 s | **~200–300 ms** |
 
@@ -126,7 +125,7 @@ BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
 ```
 
 - 🔊 **Audio pipeline:** Streams 256 KB HTTP byte-range chunks (`reqwest`) into `symphonia` (`mkv`, `isomp4`, `aac`) and `libopus`, pre-buffers the next track ~15 s before track end for sample-accurate gapless ring handoff, and feeds a 256 KB lock-free SPSC ring buffer into a real-time `libpipewire-0.3` playback node (`Swampbox`, `media.role=Music`). EQ, preamp, per-track `loudnessDb` normalization, smooth gain ramping, and optional RMS loudness compression run in pure Rust inside the audio callback.
-- 🧩 **Stream solving:** Bundles official Unlicense `yt-dlp/ejs` and wakes a tiny Node worker only when resolving a track URL, exiting automatically after 30 seconds of idle time (`0 MB` steady-state RAM).
+- 🧩 **Stream solving:** Bundles official Unlicense `yt-dlp/ejs` inside an embedded QuickJS (`rquickjs`) worker thread that runs only when resolving a track URL and exits after 30 seconds of idle time (`0 MB` steady-state JS heap, zero Node.js or Python dependency).
 - 🔒 **Privacy & local files:** Session cookies and playback state are stored `0600` under `~/.local/share/ogremagi.swampbox/`. Caches live in `~/.cache/ogremagi.swampbox/`, and the RPC socket (`0600`) lives in `/run/user/$UID/ogremagi.swampbox/bridge.sock`. The artwork proxy binds strictly to `127.0.0.1` and allowlists YouTube/Google HTTPS image hosts. Zero telemetry.
 
 ### 💻 CLI
