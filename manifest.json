@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ogremagi.swampbox",
   "name": "Swampbox",
-  "version": "3.2.1",
+  "version": "3.3.0",
   "author": "ogremagi",
   "description": "YouTube Music in the Omarchy bar — lightweight native Rust audio engine, PipeWire output, 10-band EQ, HiDPI mini-player, and keyboard library panel",
   "kinds": ["bar-widget", "service"],

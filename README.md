@@ -27,7 +27,8 @@ Most third-party Youtube Music desktop music players wrap a full web browser in 
 - 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, cycle between a spinning CD wheel, Cover Flow, and a dedicated **live audio visualizer** showcase, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
 - 🌊 **Live audio visualizer:** Real-time **Spectrum**, **Waveform**, and **Radial Halo** modes fed directly from the PipeWire audio tap (on-demand 30 Hz FFT with 60 fps interpolation, zero CPU/IPC when closed or paused) — integrated seamlessly behind the frosted-glass card across every size and view, or as a full-height showcase.
 - 🎶 **Gapless, crossfade & balanced sound:** Pre-resolves and buffers the next track early for seamless gapless transitions and instant skips, with optional **equal-power track crossfade** (2–12 s) and **leading/trailing silence trimming** in Settings, per-track `-14 LUFS` loudness normalization (`loudnessDb`), and automatic healing of expired stream URLs after long pauses.
-- 📚 **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with full `Tab` / arrow-key navigation across every control, synced lyrics, and save-to-playlist support.
+- 📚 **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with synced lyrics and save-to-playlist support.
+- ⌨️ **Keyboard-first control:** Full `Tab` / arrow-key navigation across every control, a fuzzy-search **Command Palette** (`Ctrl + K` or `:`) for tabs, playlists, EQ presets, PipeWire outputs, sleep timer, visualizer modes, and actions, plus Vimium-style **Hint Mode** (`f` or `Ctrl + J`) with prefix-free home-row badges and a contextual shortcut strip.
 - 🎧 **Picks up where you left off:** Remembers your song, queue, timestamp, volume, and equalizer settings across restarts. Works naturally with media keys, Bluetooth headphones, and YouTube Brand Accounts / channels.
 
 ---
@@ -96,6 +97,8 @@ omarchy restart shell
 | `Enter` / `Space` | Activate focused control, toggle switch, or play/open highlighted item *(or Play/Pause when no control is focused)* |
 | `↑` `↓` `←` `→` *(or `j` / `k`)* | Navigate lists, Home shelves, Library grids, Lyrics, and adjust focused sliders/EQ bands *(or seek/volume in Mini-Player)* |
 | `/` or `Ctrl + F` | Jump to search |
+| `:` or `Ctrl + K` | Open Command Palette (fuzzy-search tabs, playlists, EQ, outputs, sleep timer, visualizer & actions) |
+| `f` or `Ctrl + J` | Toggle Hint Mode (prefix-free home-row jump badges + contextual shortcut strip) |
 | `1`–`6` | Switch Library tabs (`Home`, `Library`, `Queue`, `Lyrics`, `History`, `Settings`) |
 | `Ctrl + ↑` / `↓` · `Delete` | Reorder / remove highlighted track in Queue |
 | `Backspace` / `Esc` | Go back / close dialog, drawer, or popup |
