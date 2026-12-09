@@ -93,7 +93,26 @@ pub fn collect<'a>(obj: &'a Value, key: &str) -> Vec<&'a Value> {
 }
 
 fn first<'a>(obj: &'a Value, key: &str) -> Option<&'a Value> {
-    collect(obj, key).into_iter().next()
+    fn rec<'a>(obj: &'a Value, key: &str, depth: usize) -> Option<&'a Value> {
+        if depth > 18 {
+            return None;
+        }
+        match obj {
+            Value::Array(a) => a.iter().find_map(|it| rec(it, key, depth + 1)),
+            Value::Object(map) => {
+                if let Some(v) = map.get(key)
+                    && !v.is_null()
+                {
+                    return Some(v);
+                }
+                map.values()
+                    .filter(|v| v.is_object() || v.is_array())
+                    .find_map(|v| rec(v, key, depth + 1))
+            }
+            _ => None,
+        }
+    }
+    rec(obj, key, 0)
 }
 
 fn page_type(be: &Value) -> &str {

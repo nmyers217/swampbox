@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{ErrorCode, Result, SwampboxError};
 use crate::model::{
@@ -63,32 +63,19 @@ impl ServerEvent {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct PlayArgs {
-    #[serde(default)]
     pub video_id: Option<String>,
-    #[serde(default)]
     pub playlist_id: Option<String>,
-    #[serde(default)]
     pub params: Option<String>,
-    #[serde(default)]
     pub shuffle: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct QueueAddArgs {
-    #[serde(default)]
     pub video_id: Option<String>,
-    #[serde(default)]
     pub playlist_id: Option<String>,
-    #[serde(default = "default_queue_mode")]
     pub mode: QueueAddMode,
-}
-
-fn default_queue_mode() -> QueueAddMode {
-    QueueAddMode::End
 }
 
 #[derive(Debug, Clone)]
@@ -148,8 +135,6 @@ pub enum Command {
     VisualizerSubscribe {
         enabled: bool,
     },
-
-    // Playback & InnerTube commands
     State,
     Transport {
         action: TransportAction,
@@ -230,10 +215,12 @@ pub enum Command {
     OfflineClear,
 }
 
+type JsonObj = Map<String, Value>;
+
 impl Command {
     pub fn parse(op: &str, raw_args: &Value) -> Result<Self> {
         let obj = match raw_args {
-            Value::Null => serde_json::Map::new(),
+            Value::Null => Map::new(),
             Value::Object(map) => map.clone(),
             _ => return Err(SwampboxError::bad_args("args must be an object")),
         };
@@ -276,7 +263,6 @@ impl Command {
             "visualizer.subscribe" => Ok(Self::VisualizerSubscribe {
                 enabled: opt_bool(&obj, "enabled")?.unwrap_or(true),
             }),
-
             "state" => Ok(Self::State),
             "transport" => Ok(Self::Transport {
                 action: parse_enum(&obj, "action")?,
@@ -322,10 +308,9 @@ impl Command {
                 } else {
                     req_str(&obj, "q", 200)?
                 };
-                let filter = if obj.get("filter").is_some_and(|v| !v.is_null() && v != "") {
-                    Some(parse_enum(&obj, "filter")?)
-                } else {
-                    None
+                let filter = match obj.get("filter") {
+                    Some(v) if !v.is_null() && v != "" => Some(parse_enum(&obj, "filter")?),
+                    _ => None,
                 };
                 Ok(Self::Search {
                     q,
@@ -412,42 +397,7 @@ impl Command {
             }),
             "account.info" => Ok(Self::AccountInfo),
             "offline.status" => Ok(Self::OfflineStatus),
-            "offline.pin" => {
-                let video_id = opt_id(&obj, "videoId", validate_video_id)?;
-                let collection_id = opt_id(&obj, "collectionId", validate_browse_id)?;
-                if video_id.is_none() && collection_id.is_none() {
-                    return Err(SwampboxError::bad_args(
-                        "offline.pin requires videoId or collectionId",
-                    ));
-                }
-                let track = obj
-                    .get("track")
-                    .filter(|v| !v.is_null())
-                    .cloned()
-                    .and_then(Track::from_value);
-                let mut tracks = Vec::new();
-                if let Some(arr) = obj.get("tracks").and_then(Value::as_array) {
-                    if arr.len() > 2000 {
-                        return Err(SwampboxError::bad_args("too many tracks"));
-                    }
-                    for item in arr {
-                        if let Some(t) = Track::from_value(item.clone()) {
-                            tracks.push(t);
-                        }
-                    }
-                }
-                Ok(Self::OfflinePin(Box::new(OfflinePinArgs {
-                    video_id,
-                    track,
-                    collection_id,
-                    kind: opt_str(&obj, "kind", 32)?,
-                    title: opt_str(&obj, "title", 256)?,
-                    subtitle: opt_str(&obj, "subtitle", 256)?,
-                    thumb: opt_str(&obj, "thumb", 2048)?,
-                    playlist_id: opt_id(&obj, "playlistId", validate_list_id)?,
-                    tracks,
-                })))
-            }
+            "offline.pin" => parse_offline_pin(&obj),
             "offline.unpin" => {
                 let video_id = opt_id(&obj, "videoId", validate_video_id)?;
                 let collection_id = opt_id(&obj, "collectionId", validate_browse_id)?;
@@ -475,7 +425,38 @@ impl Command {
     }
 }
 
-type JsonObj = serde_json::Map<String, Value>;
+fn parse_offline_pin(obj: &JsonObj) -> Result<Command> {
+    let video_id = opt_id(obj, "videoId", validate_video_id)?;
+    let collection_id = opt_id(obj, "collectionId", validate_browse_id)?;
+    if video_id.is_none() && collection_id.is_none() {
+        return Err(SwampboxError::bad_args(
+            "offline.pin requires videoId or collectionId",
+        ));
+    }
+    let track = obj
+        .get("track")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .and_then(Track::from_value);
+    let mut tracks = Vec::new();
+    if let Some(arr) = obj.get("tracks").and_then(Value::as_array) {
+        if arr.len() > 2000 {
+            return Err(SwampboxError::bad_args("too many tracks"));
+        }
+        tracks.extend(arr.iter().cloned().filter_map(Track::from_value));
+    }
+    Ok(Command::OfflinePin(Box::new(OfflinePinArgs {
+        video_id,
+        track,
+        collection_id,
+        kind: opt_str(obj, "kind", 32)?,
+        title: opt_str(obj, "title", 256)?,
+        subtitle: opt_str(obj, "subtitle", 256)?,
+        thumb: opt_str(obj, "thumb", 2048)?,
+        playlist_id: opt_id(obj, "playlistId", validate_list_id)?,
+        tracks,
+    })))
+}
 
 fn req_str(obj: &JsonObj, key: &str, max_len: usize) -> Result<String> {
     obj.get(key)
@@ -504,12 +485,9 @@ fn opt_bool(obj: &JsonObj, key: &str) -> Result<Option<bool>> {
 }
 
 fn req_usize(obj: &JsonObj, key: &str, max: usize) -> Result<usize> {
-    let val = obj
-        .get(key)
+    obj.get(key)
         .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-        .ok_or_else(|| SwampboxError::bad_args(key))?;
-    usize::try_from(val)
-        .ok()
+        .and_then(|v| usize::try_from(v).ok())
         .filter(|&v| v <= max)
         .ok_or_else(|| SwampboxError::bad_args(key))
 }
@@ -535,24 +513,21 @@ fn is_id_chars(s: &str) -> bool {
 }
 
 pub fn validate_video_id(s: &str) -> Result<()> {
-    if !(6..=20).contains(&s.len()) || !is_id_chars(s) {
-        return Err(SwampboxError::bad_args("videoId"));
-    }
-    Ok(())
+    ((6..=20).contains(&s.len()) && is_id_chars(s))
+        .then_some(())
+        .ok_or_else(|| SwampboxError::bad_args("videoId"))
 }
 
 pub fn validate_list_id(s: &str) -> Result<()> {
-    if !(2..=100).contains(&s.len()) || !is_id_chars(s) {
-        return Err(SwampboxError::bad_args("playlistId"));
-    }
-    Ok(())
+    ((2..=100).contains(&s.len()) && is_id_chars(s))
+        .then_some(())
+        .ok_or_else(|| SwampboxError::bad_args("playlistId"))
 }
 
 fn validate_browse_id(s: &str) -> Result<()> {
-    if s.is_empty() || s.len() > 128 || !is_id_chars(s) {
-        return Err(SwampboxError::bad_args("id"));
-    }
-    Ok(())
+    (!s.is_empty() && s.len() <= 128 && is_id_chars(s))
+        .then_some(())
+        .ok_or_else(|| SwampboxError::bad_args("id"))
 }
 
 fn req_id(obj: &JsonObj, key: &str, check: fn(&str) -> Result<()>) -> Result<String> {
@@ -580,7 +555,6 @@ fn parse_eq_config(obj: &JsonObj) -> Result<EqConfig> {
         .filter(|f| f.is_finite())
         .unwrap_or(0.0)
         .clamp(-12.0, 12.0);
-
     let mut bands = [0.0; 10];
     if let Some(arr) = obj.get("bands").and_then(Value::as_array) {
         if arr.len() != 10 {
@@ -624,16 +598,10 @@ mod tests {
     fn clamps_eq_bands_and_preamp() {
         let cmd = Command::parse(
             "eq.set",
-            &json!({
-                "enabled": true,
-                "preamp": 99.0,
-                "loudness": true,
-                "bands": [-50, 0, 1, 2, 3, 4, 5, 6, 7, 50]
-            }),
-        )
-        .unwrap();
+            &json!({"enabled": true, "preamp": 99.0, "loudness": true, "bands": [-50, 0, 1, 2, 3, 4, 5, 6, 7, 50]}),
+        ).unwrap();
         let Command::EqSet { eq } = cmd else {
-            panic!("expected EqSet");
+            panic!("expected EqSet")
         };
         assert_eq!(eq.preamp, 12.0);
         assert_eq!(eq.bands[0], -12.0);
