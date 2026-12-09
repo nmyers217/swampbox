@@ -1,6 +1,6 @@
 # 🎵 Swampbox
 
-The best way to use YouTube Music ever created — even better than opening it in a browser tab. Native, lightweight, and built right into your [Omarchy](https://omarchy.org) bar.
+Fixing everything wrong with YouTube Music on the desktop of the future — native, lightweight, and built right into your [Omarchy](https://omarchy.org) bar. The best way to use YouTube Music ever created, even better than opening it in a browser tab.
 
 > ✨ **Swampbox v4.0:** *Now with 50% less memory — and 100% of the music.*
 
@@ -23,7 +23,7 @@ The best way to use YouTube Music ever created — even better than opening it i
 
 ## ✨ What it does
 
-Keeping YouTube Music open in a browser tab — or an Electron wrapper — means losing track of your tab, settling for web-only controls, and quietly burning half a gigabyte of RAM all day. Swampbox is built to beat the browser tab at every level: it runs natively using roughly **11 MB of memory** while idle and **~15 MB** while playing, and gives you features the web player doesn't even have.
+Most desktop YouTube Music players wrap a full web browser in the background, quietly eating half a gigabyte of memory all day. Swampbox runs natively instead — using roughly **11 MB of memory** while idle and **~15 MB** while playing — so you can leave your music running all day without noticing it's there, while getting a faster, richer experience than YouTube Music in a browser tab.
 
 - 🎛️ **Right in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
 - 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, cycle between a spinning CD wheel, Cover Flow, and a full-size **live audio visualizer**, and pull open quick drawers for a **10-band equalizer**, **sleep timer** (with gentle fade-out), **audio output switcher**, and **Up Next queue**.
