@@ -10,7 +10,7 @@ Item {
 
   property var svc: null
   readonly property string ns: "swampbox-glass"
-  readonly property bool wantDesktopBlur: !!svc && String(svc.setting("desktopBlur", true)) === "true"
+  readonly property bool wantDesktopBlur: !!svc && svc.settingBool("desktopBlur", true)
 
   property bool hyprBlur: false
   property bool ours: false

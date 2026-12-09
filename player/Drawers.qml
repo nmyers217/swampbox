@@ -17,9 +17,9 @@ Item {
   visible: activeDrawer !== ""
   implicitHeight: activeDrawer === "" ? 0 : (drawerFrame.implicitHeight + 12)
 
-  readonly property bool eqEnabled: !!svc && String(svc.setting("eqEnabled", false)) === "true"
-  readonly property bool eqLoudness: !!svc && String(svc.setting("eqLoudness", false)) === "true"
-  readonly property string eqPreset: svc ? String(svc.setting("eqPreset", "flat")) : "flat"
+  readonly property bool eqEnabled: !!svc && svc.settingBool("eqEnabled", false)
+  readonly property bool eqLoudness: !!svc && svc.settingBool("eqLoudness", false)
+  readonly property string eqPreset: svc ? svc.settingStr("eqPreset", "flat") : "flat"
   readonly property real eqPreamp: svc ? (Number(svc.setting("eqPreamp", 0)) || 0) : 0
   readonly property var eqBands: svc ? Model.parseEqBands(svc.setting("eqBands", "[0,0,0,0,0,0,0,0,0,0]")) : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
