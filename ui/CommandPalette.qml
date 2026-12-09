@@ -14,6 +14,8 @@ Rectangle {
   property string surface: "library"   // "mini" | "library"
   property bool opened: false
   property int selectedIndex: 0
+  property real _lastMouseX: -1
+  property real _lastMouseY: -1
 
   signal openLibraryRequested(string tab, string subSection)
   signal openDetailRequested(string browseId)
@@ -29,6 +31,8 @@ Rectangle {
   function openPalette() {
     queryInput.text = ""
     selectedIndex = 0
+    _lastMouseX = -1
+    _lastMouseY = -1
     opened = true
     if (svc) svc.ensurePlaylists(false)
     Qt.callLater(function() {
@@ -988,7 +992,14 @@ Rectangle {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onEntered: root.selectedIndex = cmdRow.index
+              onPositionChanged: function(mouse) {
+                const pt = mapToItem(root, mouse.x, mouse.y)
+                if (root._lastMouseX >= 0 && (Math.abs(pt.x - root._lastMouseX) > 1 || Math.abs(pt.y - root._lastMouseY) > 1)) {
+                  root.selectedIndex = cmdRow.index
+                }
+                root._lastMouseX = pt.x
+                root._lastMouseY = pt.y
+              }
               onClicked: root.executeCommand(cmdRow.modelData)
             }
           }
