@@ -307,17 +307,20 @@ Item {
         radius: 9
         color: {
           if (rowDelegate.isFocused) return SwampTheme.Palette.selected
-          if (itemMouse.containsMouse) return SwampTheme.Palette.fillHover
+          if (rowHover.hovered) return SwampTheme.Palette.fillHover
           if (rowDelegate.isItem && rowDelegate.modelData.current) return SwampTheme.Palette.fill
           return "transparent"
         }
         border.width: rowDelegate.isFocused ? 1 : 0
         border.color: SwampTheme.Palette.accent
 
+        HoverHandler {
+          id: rowHover
+        }
+
         MouseArea {
           id: itemMouse
           anchors.fill: parent
-          hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
           onClicked: {
             root.cursor = rowDelegate.index
@@ -379,15 +382,16 @@ Item {
           Item {
             id: rightArea
             readonly property bool isOfflineTrack: !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId && root.svc.isTrackOffline(rowDelegate.modelData.item.videoId)
+            readonly property bool showActions: rowHover.hovered || rowDelegate.isFocused
             anchors.verticalCenter: parent.verticalCenter
-            width: (itemMouse.containsMouse || rowDelegate.isFocused)
+            width: showActions
               ? actionsRow.implicitWidth
               : (durRow.implicitWidth + 6)
             height: 28
 
             Row {
               id: durRow
-              visible: !(itemMouse.containsMouse || rowDelegate.isFocused)
+              visible: !rightArea.showActions
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               spacing: 6
@@ -412,7 +416,7 @@ Item {
 
             Row {
               id: actionsRow
-              visible: itemMouse.containsMouse || rowDelegate.isFocused
+              visible: rightArea.showActions
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               spacing: 2

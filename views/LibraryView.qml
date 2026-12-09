@@ -291,7 +291,7 @@ Item {
           role: "caption"
           color: (root.svc && root.svc.offlineLastError !== "" && !root.svc.offlineDownloading)
             ? SwampTheme.Palette.danger
-            : SwampTheme.Palette.textMuted
+            : SwampTheme.Palette.secondary
         }
       }
     }

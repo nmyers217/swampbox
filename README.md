@@ -28,7 +28,8 @@ Most third-party Youtube Music desktop music players wrap a full web browser in 
 - 🌊 **Live audio visualizer:** Real-time **Spectrum**, **Waveform**, and **Radial Halo** modes fed directly from the PipeWire audio tap (on-demand 30 Hz FFT with 60 fps interpolation, zero CPU/IPC when closed or paused) — integrated seamlessly behind the frosted-glass card across every size and view, or as a full-height showcase.
 - 🎶 **Gapless, crossfade & balanced sound:** Pre-resolves and buffers the next track early for seamless gapless transitions and instant skips, with optional **equal-power track crossfade** (2–12 s) and **leading/trailing silence trimming** in Settings, per-track `-14 LUFS` loudness normalization (`loudnessDb`), and automatic healing of expired stream URLs after long pauses.
 - 📚 **Full library & lyrics:** Browse Home, Liked Songs, Playlists, Albums, Artists, History, and live Search with synced lyrics and save-to-playlist support.
-- ⌨️ **Keyboard-first control:** Full `Tab` / arrow-key navigation across every control, a fuzzy-search **Command Palette** (`Ctrl + K` or `:`) for tabs, playlists, EQ presets, PipeWire outputs, sleep timer, visualizer modes, and actions, plus Vimium-style **Hint Mode** (`f` or `Ctrl + J`) with prefix-free home-row badges and a contextual shortcut strip.
+- 💾 **Offline track caching:** Pin Liked Songs, playlists, albums, or individual tracks locally for zero-network playback (with automatic artwork warming, reference-counted cleanup, configurable storage limits, and a dedicated **Library → Offline** tab).
+- ⌨️ **Keyboard-first control:** Full `Tab` / arrow-key navigation across every control, a fuzzy-search **Command Palette** (`Ctrl + K` or `:`) for tabs, playlists, EQ presets, PipeWire outputs, sleep timer, visualizer modes, offline actions, and playback controls, plus Vimium-style **Hint Mode** (`f` or `Ctrl + J`) with prefix-free home-row badges and a contextual shortcut strip.
 - 🎧 **Picks up where you left off:** Remembers your song, queue, timestamp, volume, and equalizer settings across restarts. Works naturally with media keys, Bluetooth headphones, and YouTube Brand Accounts / channels.
 
 ---
@@ -128,10 +129,10 @@ BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
    Service.qml  ──(Unix socket 0600, JSON-lines)──▶  swampbox daemon (Rust / tokio)
         │                                                ├── InnerTube API client (WEB_REMIX + ANDROID_MUSIC)
         │                                                ├── Stream resolver + idle-exiting yt-dlp/ejs worker
-        │                                                ├── Audio: HTTP range ─▶ symphonia + libopus
+        │                                                ├── Audio: HTTP range / local offline ─▶ symphonia + libopus
         │                                                │     └─▶ Lock-free ring ─▶ 10-band biquad EQ ─▶ PipeWire RT (+ PCM visualizer tap)
         ├── Quickshell.Services.Pipewire (sinks)         ├── Native D-Bus MPRIS2 (org.mpris.MediaPlayer2.swampbox)
-        └── notify-send (cached local art)               ├── Loopback LRU artwork cache (~/.cache/ogremagi.swampbox/art)
+        └── notify-send (cached local art)               ├── Loopback LRU artwork cache & offline audio store (~/.cache/ogremagi.swampbox/)
                                                          └── Session & playback state (0600 JSON, background cookie rotation)
 ```
 
@@ -149,6 +150,7 @@ swampbox toggle|open|close   # toggle the shell panel
 swampbox play-pause|next|prev|like
 swampbox volume 50|+5|-5     # set or adjust volume
 swampbox audio-move <sink>   # move PipeWire stream to a sink
+swampbox offline status|pin-current|pin-liked|play|clear  # manage offline cache
 swampbox call <op> [json]    # send any JSON-RPC op to the daemon
 swampbox events              # stream live push events
 swampbox quit                # stop the daemon cleanly
@@ -157,7 +159,7 @@ swampbox uninstall           # stop daemon & remove all local data/caches
 
 ### 📁 Repository layout & checks
 - `crates/swampbox-core` — shared models (`Track`, `EqConfig`, `StartConfig`), RPC parser, XDG paths
-- `crates/swampbox-daemon` — native audio player (`player/`, `pw_shim.c`), playback engine (`engine/`), InnerTube client, parsers (`parse.rs` + golden fixtures), bundled `yt-dlp/ejs`, auth, MPRIS2, art proxy, Unix socket server
+- `crates/swampbox-daemon` — native audio player (`player/`, `pw_shim.c`), playback engine (`engine/`), offline audio store (`offline.rs`), InnerTube client, parsers (`parse.rs` + golden fixtures), bundled `yt-dlp/ejs`, auth, MPRIS2, art proxy, Unix socket server
 - `crates/swampbox-cli` — single `swampbox` daemon + CLI binary
 - `manifest.json`, `Service.qml`, `BarWidget.qml`, `ui/`, `player/`, `panel/`, `views/`, `theme/`, `lib/`, `i18n/` — Omarchy 4.5+ QML plugin with live `Commons.Translations` localization
 - `bin/swampbox` — launcher wrapper (downloads verified prebuilt `x86_64` releases with `cargo build` fallback)
