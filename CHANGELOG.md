@@ -17,8 +17,8 @@ Measured live on Arch / Omarchy via `scripts/bench.sh` (signed in, track loaded,
 | **Open File Descriptors** | `36` | **`17`** | **-52.8%** |
 | **Release Binary (stripped, fat LTO)** | `6.53 MB` | **`4.82 MB`** | **-26.2% (-1.71 MB)** |
 | **Cargo Packages (`Cargo.lock`)** | `237` | **`170`** | **-67 crates (-28.3%)** |
-| **QML / JS LOC** | `10,194` | **`9,535`** | **-659 LOC** |
-| **Total First-Party LOC** | `23,509` | **`23,122`** *(13,058 Rust + 529 C + 9,535 QML/JS)* | **-387 LOC** |
+| **QML / JS LOC** | `10,194` | **`9,458`** | **-736 LOC** |
+| **Total First-Party LOC** | `23,509` | **`22,996`** *(13,009 Rust + 529 C + 9,458 QML/JS)* | **-513 LOC** |
 
 ### What Changed Under the Hood
 - **Single shared HTTP/TLS client + `current_thread` Tokio (2-thread blocking cap):** Deduplicated 3 separate `reqwest::Client` instances (and their duplicate TLS root stores/connection pools) into 1 shared client using `rustls-tls-native-roots` over HTTP/1.1 keep-alive, switched the daemon async runtime from `rt-multi-thread` to `current_thread`, and capped the blocking pool to 2 short-lived threads (audio decoding and PipeWire RT remain on their dedicated OS threads).
