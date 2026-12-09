@@ -9,8 +9,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,12 +28,92 @@ const MAX_REDIRECTS: usize = 10;
 const MAX_HEADERS: usize = 128;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 
-/// Characters left unencoded in query values (RFC 3986 unreserved: A-Z a-z 0-9 - . _ ~).
-const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
+const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+fn load_linux_root_certs() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(env_file) = std::env::var("SSL_CERT_FILE")
+        && !env_file.is_empty()
+    {
+        paths.push(PathBuf::from(env_file));
+    }
+    for p in SYSTEM_CA_BUNDLE_PATHS {
+        paths.push(PathBuf::from(p));
+    }
+
+    for path in paths {
+        if let Ok(pem) = std::fs::read_to_string(&path) {
+            let loaded = parse_pem_certs(&pem, &mut roots);
+            if loaded > 0 {
+                return roots;
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/etc/ssl/certs") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "pem" || e == "crt")
+                && let Ok(pem) = std::fs::read_to_string(&p)
+            {
+                parse_pem_certs(&pem, &mut roots);
+            }
+        }
+    }
+    roots
+}
+
+fn parse_pem_certs(pem: &str, roots: &mut RootCertStore) -> usize {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut count = 0usize;
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            break;
+        };
+        let body = &after_begin[..end];
+        if let Some(der) = decode_base64(body)
+            && roots.add(CertificateDer::from(der)).is_ok()
+        {
+            count += 1;
+        }
+        rest = &after_begin[end + END.len()..];
+    }
+    count
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val: u32 = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a') + 26,
+            b'0'..=b'9' => u32::from(b - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
 
 enum RawStream {
     Plain(TcpStream),
@@ -205,11 +284,7 @@ impl HttpInner {
     fn tls_connector(&self) -> TlsConnector {
         self.tls
             .get_or_init(|| {
-                let mut roots = RootCertStore::empty();
-                let loaded = rustls_native_certs::load_native_certs();
-                for cert in loaded.certs {
-                    let _ = roots.add(cert);
-                }
+                let roots = load_linux_root_certs();
                 #[allow(deprecated)] // ring avoids aws-lc-rs C/CMake build bloat
                 let provider = rustls::crypto::ring::default_provider();
                 let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
@@ -1062,15 +1137,64 @@ pub fn parse_form_urlencoded(input: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn decode_form_component(s: &str) -> String {
-    if s.contains('+') {
-        let replaced = s.replace('+', " ");
-        percent_decode_str(&replaced)
-            .decode_utf8_lossy()
-            .into_owned()
-    } else {
-        percent_decode_str(s).decode_utf8_lossy().into_owned()
+/// Percent-encode a string, leaving only RFC 3986 unreserved bytes (`A-Z a-z 0-9 - . _ ~`) raw.
+pub fn percent_encode_unreserved(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
     }
+    out
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a UTF-8 string strictly (returns `None` on invalid UTF-8).
+pub fn percent_decode_utf8(input: &str) -> Option<String> {
+    String::from_utf8(percent_decode_bytes(input)).ok()
+}
+
+fn decode_form_component(s: &str) -> String {
+    let replaced;
+    let src = if s.contains('+') {
+        replaced = s.replace('+', " ");
+        replaced.as_str()
+    } else {
+        s
+    };
+    String::from_utf8_lossy(&percent_decode_bytes(src)).into_owned()
 }
 
 /// Extract a decoded query parameter value from a URL.
@@ -1094,8 +1218,8 @@ pub fn set_or_append_query_param(
         Some((a, b)) => (a, Some(b)),
         None => (url, None),
     };
-    let enc_key = utf8_percent_encode(key, QUERY_ENCODE_SET).to_string();
-    let enc_val = utf8_percent_encode(val, QUERY_ENCODE_SET).to_string();
+    let enc_key = percent_encode_unreserved(key);
+    let enc_val = percent_encode_unreserved(val);
 
     let out = match without_frag.split_once('?') {
         Some((base, query)) => {

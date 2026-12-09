@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -6,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::http::HttpClient;
+use flate2::read::GzDecoder;
 use log::{debug, info, warn};
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde_json::{Value, json};
@@ -15,8 +17,23 @@ use tokio::sync::{Mutex, oneshot};
 use crate::auth::{CHROME_UA, YTM_ORIGIN};
 use crate::trim_heap;
 
-const SOLVER_LIB_JS: &str = include_str!("../assets/ejs/yt.solver.lib.min.js");
-const SOLVER_CORE_JS: &str = include_str!("../assets/ejs/yt.solver.core.min.js");
+const SOLVER_LIB_JS_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yt.solver.lib.min.js.gz"));
+const SOLVER_CORE_JS_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yt.solver.core.min.js.gz"));
+
+fn gunzip_str(bytes: &[u8]) -> Result<String> {
+    let mut out = String::new();
+    GzDecoder::new(bytes)
+        .read_to_string(&mut out)
+        .map_err(|e| {
+            SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("decompress solver asset: {e}"),
+            )
+        })?;
+    Ok(out)
+}
 const PLAYER_META_TTL: Duration = Duration::from_hours(6);
 const WORKER_IDLE_TTL: Duration = Duration::from_secs(30);
 const WORKER_THREAD_STACK: usize = 8 * 1024 * 1024;
@@ -433,12 +450,15 @@ impl QuickJsEngine {
             SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs context: {e}"))
         })?;
 
+        let solver_lib = gunzip_str(SOLVER_LIB_JS_GZ)?;
+        let solver_core = gunzip_str(SOLVER_CORE_JS_GZ)?;
+
         context.with(|ctx| -> Result<()> {
             for (label, script) in [
                 ("prelude", BOOTSTRAP_PRELUDE_JS),
-                ("yt.solver.lib", SOLVER_LIB_JS),
+                ("yt.solver.lib", solver_lib.as_str()),
                 ("wire_lib", BOOTSTRAP_WIRE_LIB_JS),
-                ("yt.solver.core", SOLVER_CORE_JS),
+                ("yt.solver.core", solver_core.as_str()),
                 ("handler", BOOTSTRAP_HANDLER_JS),
             ] {
                 ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| {

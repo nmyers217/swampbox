@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use log::{debug, warn};
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::{ART_ALLOWED_HOSTS, sha1_hex};
@@ -12,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, watch};
 
-use crate::http::{HttpClient, extract_https_host};
+use crate::http::{HttpClient, extract_https_host, percent_decode_utf8, percent_encode_unreserved};
 
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
@@ -89,9 +88,9 @@ impl ArtCache {
     fn unwrap_proxy_url(input: &str) -> String {
         if let Some(rest) = input.strip_prefix("http://127.0.0.1:")
             && let Some((_, encoded)) = rest.split_once("/art?u=")
-            && let Ok(decoded) = percent_decode_str(encoded).decode_utf8()
+            && let Some(decoded) = percent_decode_utf8(encoded)
         {
-            return decoded.into_owned();
+            return decoded;
         }
         input.to_string()
     }
@@ -100,7 +99,7 @@ impl ArtCache {
     pub fn proxy_url(&self, remote: &str) -> Option<String> {
         let unwrapped = Self::unwrap_proxy_url(remote);
         validate_art_url(&unwrapped).ok()?;
-        let encoded = utf8_percent_encode(&unwrapped, NON_ALPHANUMERIC).to_string();
+        let encoded = percent_encode_unreserved(&unwrapped);
         Some(format!("{}/art?u={encoded}", self.inner.base_url))
     }
 
@@ -316,7 +315,7 @@ async fn handle_http_connection(mut stream: TcpStream, cache: ArtCache) -> std::
     let Some(raw_query) = target.strip_prefix("/art?u=") else {
         return write_http_error(socket, 404, "Not Found").await;
     };
-    let Ok(decoded_url) = percent_decode_str(raw_query).decode_utf8() else {
+    let Some(decoded_url) = percent_decode_utf8(raw_query) else {
         return write_http_error(socket, 400, "Bad Request").await;
     };
 
