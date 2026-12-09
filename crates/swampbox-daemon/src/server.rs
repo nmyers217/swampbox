@@ -15,7 +15,6 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast};
 
 use crate::art::ArtCache;
-use crate::audio;
 use crate::engine::{BroadcastMsg, EngineController};
 
 /// Run the Swampbox daemon until `SIGTERM`, `SIGINT`, or `bridge.quit`.
@@ -212,52 +211,9 @@ async fn dispatch_request(
     let cmd = Command::parse(&req.op, &req.args)?;
 
     match cmd {
-        Command::Hello => Ok(engine.hello_payload().await),
         Command::BridgeQuit => {
             shutdown.notify_one();
             Ok(json!({ "quitting": true }))
-        }
-        Command::EngineStart => Ok(serde_json::to_value(engine.start().await?)?),
-        Command::EngineStop => {
-            engine.stop().await?;
-            Ok(json!({ "stopped": true }))
-        }
-        Command::EngineRestart => Ok(serde_json::to_value(engine.restart().await?)?),
-        Command::SigninBegin => {
-            engine.begin_signin().await?;
-            Ok(json!({ "started": true }))
-        }
-        Command::SigninCancel => {
-            engine.cancel_signin().await?;
-            Ok(json!({ "cancelled": true }))
-        }
-        Command::AccountList => Ok(json!({ "accounts": engine.list_accounts().await? })),
-        Command::AccountSelect { page_id } => {
-            Ok(serde_json::to_value(engine.select_account(page_id).await?)?)
-        }
-        Command::Signout => {
-            engine.signout().await?;
-            Ok(json!({ "signedOut": true }))
-        }
-        Command::Art { url } => {
-            let path = engine.art_cache().fetch_to_disk(&url).await?;
-            Ok(json!({
-                "path": path.display().to_string(),
-                "url": format!("file://{}", path.display()),
-            }))
-        }
-        Command::CacheClear => Ok(json!({ "removed": engine.art_cache().clear().await? })),
-        Command::ProfileErase => {
-            engine.erase_profile().await?;
-            Ok(json!({ "erased": true }))
-        }
-        Command::StartSet { config } => {
-            engine.set_start_config(config).await;
-            Ok(json!({ "saved": true }))
-        }
-        Command::AudioMove { sink } => {
-            let moved = audio::move_engine_streams(engine.current_pid(), &sink).await?;
-            Ok(json!({ "moved": moved, "sink": sink }))
         }
         Command::VisualizerSubscribe { enabled } => {
             let prev = viz_subscribed.swap(enabled, Ordering::AcqRel);

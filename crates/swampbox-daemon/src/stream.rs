@@ -216,26 +216,16 @@ impl StreamResolver {
         let cookies = self.auth.cookie_header_for("music.youtube.com").await;
         let meta = self.ejs.ensure_player(&self.http, &cookies).await?;
 
-        let mut req = self
-            .http
-            .post(format!("{YTM_ORIGIN}/youtubei/v1/player?prettyPrint=false"))
-            .timeout(Duration::from_secs(12))
-            .header(header::USER_AGENT, CHROME_UA)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ORIGIN, YTM_ORIGIN)
-            .header(header::REFERER, format!("{YTM_ORIGIN}/"));
-
-        if !cookies.is_empty() {
-            req = req.header(header::COOKIE, &cookies);
-        }
-        if let Some(auth_hdr) = self.auth.sapisidhash(YTM_ORIGIN).await {
-            req = req
-                .header(header::AUTHORIZATION, auth_hdr)
-                .header("X-Goog-AuthUser", self.auth.auth_user().await);
-            if let Some(page_id) = self.auth.page_id().await {
-                req = req.header("X-Goog-PageId", page_id);
-            }
-        }
+        let req = self
+            .auth
+            .apply_ytm_headers(
+                self.http
+                    .post(format!("{YTM_ORIGIN}/youtubei/v1/player?prettyPrint=false"))
+                    .timeout(Duration::from_secs(12))
+                    .header(header::CONTENT_TYPE, "application/json"),
+                true,
+            )
+            .await;
 
         let body = json!({
             "context": {

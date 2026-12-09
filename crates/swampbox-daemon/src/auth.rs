@@ -104,7 +104,7 @@ impl AuthStore {
             guard.visitor_data = Some(visitor);
             let snapshot = guard.clone();
             drop(guard);
-            let _ = write_session_0600(&self.path, &snapshot);
+            let _ = swampbox_core::write_json_0600(&self.path, &snapshot, true);
         }
     }
 
@@ -117,12 +117,12 @@ impl AuthStore {
             guard.page_id = cleaned;
             guard.clone()
         };
-        write_session_0600(&self.path, &snapshot)?;
+        swampbox_core::write_json_0600(&self.path, &snapshot, true)?;
         Ok(())
     }
 
     pub async fn replace_session(&self, session: SavedSession) -> Result<()> {
-        write_session_0600(&self.path, &session)?;
+        swampbox_core::write_json_0600(&self.path, &session, true)?;
         *self.inner.write().await = session;
         Ok(())
     }
@@ -177,10 +177,35 @@ impl AuthStore {
             }
             guard.clone()
         };
-        if let Err(e) = write_session_0600(&self.path, &snapshot) {
+        if let Err(e) = swampbox_core::write_json_0600(&self.path, &snapshot, true) {
             warn!("failed to persist updated session cookies: {e}");
         }
         count
+    }
+
+    /// Attach standard YouTube Music browser headers, cookies, SAPISIDHASH, AuthUser, and optional PageId.
+    pub async fn apply_ytm_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        include_page_id: bool,
+    ) -> reqwest::RequestBuilder {
+        req = req
+            .header(header::USER_AGENT, CHROME_UA)
+            .header(header::ORIGIN, YTM_ORIGIN)
+            .header(header::REFERER, format!("{YTM_ORIGIN}/"));
+        let cookies = self.cookie_header_for("music.youtube.com").await;
+        if !cookies.is_empty() {
+            req = req.header(header::COOKIE, cookies);
+        }
+        if let Some(auth_hdr) = self.sapisidhash(YTM_ORIGIN).await {
+            req = req
+                .header(header::AUTHORIZATION, auth_hdr)
+                .header("X-Goog-AuthUser", self.auth_user().await);
+            if include_page_id && let Some(page_id) = self.page_id().await {
+                req = req.header("X-Goog-PageId", page_id);
+            }
+        }
+        req
     }
 
     /// Refresh Google's short-lived rotating auth cookies (`__Secure-1PSIDTS` / `3PSIDTS`)
@@ -596,18 +621,6 @@ fn parse_set_cookie(raw: &str, default_domain: &str) -> Option<SavedCookie> {
         path,
         secure,
     })
-}
-
-fn write_session_0600(path: &Path, session: &SavedSession) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(session).map_err(std::io::Error::other)?;
-    fs::write(&tmp, data)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 #[cfg(test)]

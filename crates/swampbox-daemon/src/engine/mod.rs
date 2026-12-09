@@ -7,7 +7,7 @@ mod queue;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use log::{info, warn};
 use serde_json::{Value, json};
@@ -17,12 +17,14 @@ use swampbox_core::model::{
     AccountChannel, AccountSnapshot, EngineSnapshot, EngineStatus, EqConfig, RepeatMode,
     StartConfig, Track, TrackRef, TransportAction,
 };
+use swampbox_core::now_ms;
 use swampbox_core::protocol::{Command, PlayArgs, QueueAddArgs};
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use self::queue::{QueueState, shuffle_slice};
 use crate::art::ArtCache;
+use crate::audio;
 use crate::auth::{self, AuthStore};
 use crate::ejs::EjsSolver;
 use crate::innertube::InnerTube;
@@ -203,10 +205,6 @@ impl EngineController {
         &self.art
     }
 
-    pub fn current_pid(&self) -> u32 {
-        std::process::id()
-    }
-
     pub async fn set_start_config(&self, config: StartConfig) {
         if let Some(vol) = config.start_volume.as_percent() {
             let mut pb = self.playback.write().await;
@@ -257,7 +255,7 @@ impl EngineController {
             loop {
                 interval.tick().await;
                 if this.auth.is_signed_in().await
-                    && let Err(e) = this.auth.rotate_cookies(this.innertube.http()).await
+                    && let Err(e) = this.auth.rotate_cookies(&this.http).await
                 {
                     warn!("periodic RotateCookies failed: {e}");
                 }
@@ -465,7 +463,7 @@ impl EngineController {
                     if let Err(e) = this.auth.replace_session(session).await {
                         warn!("failed to save login session: {e}");
                     } else {
-                        let _ = this.auth.rotate_cookies(this.innertube.http()).await;
+                        let _ = this.auth.rotate_cookies(&this.http).await;
                         this.refresh_account_from_store(true).await;
                     }
                 }
@@ -628,9 +626,52 @@ impl EngineController {
         self.emit("account", serde_json::to_value(&snap).unwrap_or(json!({})));
     }
 
-    /// Dispatch playback and InnerTube operations natively in pure Rust.
+    /// Dispatch engine, account, playback, and InnerTube operations natively in pure Rust.
     pub async fn execute(&self, cmd: Command) -> Result<Value> {
         let mut out = match cmd {
+            Command::Hello => return Ok(self.hello_payload().await),
+            Command::EngineStart => return Ok(serde_json::to_value(self.start().await?)?),
+            Command::EngineStop => {
+                self.stop().await?;
+                return Ok(json!({ "stopped": true }));
+            }
+            Command::EngineRestart => return Ok(serde_json::to_value(self.restart().await?)?),
+            Command::SigninBegin => {
+                self.begin_signin().await?;
+                return Ok(json!({ "started": true }));
+            }
+            Command::SigninCancel => {
+                self.cancel_signin().await?;
+                return Ok(json!({ "cancelled": true }));
+            }
+            Command::AccountList => return Ok(json!({ "accounts": self.list_accounts().await? })),
+            Command::AccountSelect { page_id } => {
+                return Ok(serde_json::to_value(self.select_account(page_id).await?)?);
+            }
+            Command::Signout => {
+                self.signout().await?;
+                return Ok(json!({ "signedOut": true }));
+            }
+            Command::ProfileErase => {
+                self.erase_profile().await?;
+                return Ok(json!({ "erased": true }));
+            }
+            Command::Art { url } => {
+                let path = self.art.fetch_to_disk(&url).await?;
+                return Ok(json!({
+                    "path": path.display().to_string(),
+                    "url": format!("file://{}", path.display()),
+                }));
+            }
+            Command::CacheClear => return Ok(json!({ "removed": self.art.clear().await? })),
+            Command::StartSet { config } => {
+                self.set_start_config(config).await;
+                return Ok(json!({ "saved": true }));
+            }
+            Command::AudioMove { sink } => {
+                let moved = audio::move_engine_streams(std::process::id(), &sink).await?;
+                return Ok(json!({ "moved": moved, "sink": sink }));
+            }
             Command::EqSet { eq } => {
                 self.playback.write().await.eq = eq.clone();
                 let _ = self.send_player(PlayerCmd::SetEq(eq)).await;
@@ -727,7 +768,7 @@ impl EngineController {
             Command::OfflineUnpin(args) => self.handle_offline_unpin(args).await?,
             Command::OfflinePlay(args) => self.handle_offline_play(args).await?,
             Command::OfflineClear => self.offline.clear_all().await?,
-            _ => {
+            Command::BridgeQuit | Command::VisualizerSubscribe { .. } => {
                 return Err(SwampboxError::new(
                     ErrorCode::UnknownOp,
                     "unhandled command",
@@ -1510,10 +1551,4 @@ impl EngineController {
             data,
         });
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }

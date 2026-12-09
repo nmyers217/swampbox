@@ -14,6 +14,7 @@ use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::{CHROME_UA, YTM_ORIGIN};
+use crate::trim_heap;
 
 const SOLVER_LIB_JS: &str = include_str!("../assets/ejs/yt.solver.lib.min.js");
 const SOLVER_CORE_JS: &str = include_str!("../assets/ejs/yt.solver.core.min.js");
@@ -346,21 +347,6 @@ fn spawn_quickjs_worker() -> Result<mpsc::Sender<WorkerJob>> {
         })?;
     debug!("spawned idle-exiting embedded QuickJS EJS worker thread");
     Ok(tx)
-}
-
-#[cfg(target_env = "gnu")]
-#[allow(unsafe_code)]
-unsafe extern "C" {
-    fn malloc_trim(pad: usize) -> std::ffi::c_int;
-}
-
-#[inline]
-#[allow(unsafe_code)]
-fn trim_heap() {
-    #[cfg(target_env = "gnu")]
-    unsafe {
-        let _ = malloc_trim(0);
-    }
 }
 
 fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {

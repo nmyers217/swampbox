@@ -21,21 +21,7 @@ use self::dsp::{DspParams, loudness_norm_gain, mix_crossfade_frames};
 use self::http_source::{CancelToken, TrackErr};
 use self::pipewire::PipeWireOut;
 pub use self::visualizer::{VisualizerAnalyzer, VisualizerFrame, VisualizerTap};
-
-#[cfg(target_env = "gnu")]
-#[allow(unsafe_code)]
-unsafe extern "C" {
-    fn malloc_trim(pad: usize) -> std::ffi::c_int;
-}
-
-#[inline]
-#[allow(unsafe_code)]
-fn trim_heap() {
-    #[cfg(target_env = "gnu")]
-    unsafe {
-        let _ = malloc_trim(0);
-    }
-}
+use crate::trim_heap;
 
 // ---------------------------------------------------------------------------
 // Public Command / Event API

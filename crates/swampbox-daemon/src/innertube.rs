@@ -5,7 +5,7 @@ use reqwest::header;
 use serde_json::{Map, Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 
-use crate::auth::{AuthStore, CHROME_UA, YTM_ORIGIN};
+use crate::auth::{AuthStore, YTM_ORIGIN};
 
 const WEB_REMIX_VERSION: &str = "1.20250401.01.00";
 const ANDROID_MUSIC_VERSION: &str = "7.29.52";
@@ -19,14 +19,6 @@ pub struct InnerTube {
 impl InnerTube {
     pub fn new(http: reqwest::Client, auth: AuthStore) -> Self {
         Self { http, auth }
-    }
-
-    pub fn auth(&self) -> &AuthStore {
-        &self.auth
-    }
-
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
     }
 
     /// Perform a `WEB_REMIX` InnerTube POST to `https://music.youtube.com/youtubei/v1/<endpoint>`.
@@ -93,29 +85,16 @@ impl InnerTube {
             .header(header::CONTENT_TYPE, "application/json");
 
         if !mobile {
-            req = req
-                .header(header::USER_AGENT, CHROME_UA)
-                .header(header::ORIGIN, YTM_ORIGIN)
-                .header(header::REFERER, format!("{YTM_ORIGIN}/"))
+            req = self
+                .auth
+                .apply_ytm_headers(req, true)
+                .await
                 .header("X-Origin", YTM_ORIGIN)
                 .header("X-Youtube-Client-Name", "67")
                 .header("X-Youtube-Client-Version", WEB_REMIX_VERSION);
 
             if let Some(visitor) = self.auth.visitor_data().await {
                 req = req.header("X-Goog-Visitor-Id", visitor);
-            }
-
-            let cookies = self.auth.cookie_header_for("music.youtube.com").await;
-            if !cookies.is_empty() {
-                req = req.header(header::COOKIE, cookies);
-            }
-            if let Some(auth_hdr) = self.auth.sapisidhash(YTM_ORIGIN).await {
-                req = req
-                    .header(header::AUTHORIZATION, auth_hdr)
-                    .header("X-Goog-AuthUser", self.auth.auth_user().await);
-                if let Some(page_id) = self.auth.page_id().await {
-                    req = req.header("X-Goog-PageId", page_id);
-                }
             }
         }
 
@@ -170,23 +149,15 @@ impl InnerTube {
 
     /// Fetch the Google/YouTube Brand Account switcher list (`GET /getAccountSwitcherEndpoint`).
     pub async fn get_account_switcher(&self, timeout_secs: u64) -> Result<Value> {
-        let mut req = self
-            .http
-            .get(format!("{YTM_ORIGIN}/getAccountSwitcherEndpoint"))
-            .timeout(Duration::from_secs(timeout_secs))
-            .header(header::USER_AGENT, CHROME_UA)
-            .header(header::ORIGIN, YTM_ORIGIN)
-            .header(header::REFERER, format!("{YTM_ORIGIN}/"));
-
-        let cookies = self.auth.cookie_header_for("music.youtube.com").await;
-        if !cookies.is_empty() {
-            req = req.header(header::COOKIE, cookies);
-        }
-        if let Some(auth_hdr) = self.auth.sapisidhash(YTM_ORIGIN).await {
-            req = req
-                .header(header::AUTHORIZATION, auth_hdr)
-                .header("X-Goog-AuthUser", self.auth.auth_user().await);
-        }
+        let req = self
+            .auth
+            .apply_ytm_headers(
+                self.http
+                    .get(format!("{YTM_ORIGIN}/getAccountSwitcherEndpoint"))
+                    .timeout(Duration::from_secs(timeout_secs)),
+                false,
+            )
+            .await;
 
         let resp = req.send().await.map_err(|e| {
             SwampboxError::new(

@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::PLUGIN_ID;
+use crate::{PLUGIN_ID, create_dir_0700};
 
 const BROWSER_CANDIDATES: &[&str] = &[
     "/usr/bin/chromium",
@@ -108,13 +108,6 @@ pub fn pick_browser(configured: Option<&str>) -> Option<PathBuf> {
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-}
-
-fn create_dir_0700(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {

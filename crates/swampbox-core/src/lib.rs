@@ -1,3 +1,10 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
 pub mod config;
 pub mod error;
 pub mod model;
@@ -81,6 +88,35 @@ pub fn sha1_hex(data: &[u8]) -> String {
         *dst = word.to_be_bytes();
     }
     hex_encode(&digest)
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+pub fn create_dir_0700(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+pub fn write_json_0600<T: Serialize>(path: &Path, val: &T, pretty: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let data = if pretty {
+        serde_json::to_vec_pretty(val)
+    } else {
+        serde_json::to_vec(val)
+    }
+    .map_err(std::io::Error::other)?;
+    fs::write(&tmp, data)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]

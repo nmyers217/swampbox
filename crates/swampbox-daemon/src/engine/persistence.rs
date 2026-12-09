@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use log::info;
 use serde::{Deserialize, Serialize};
 use swampbox_core::model::{EqConfig, RepeatMode, Track};
+use swampbox_core::{now_ms, write_json_0600};
 
-use super::{EngineController, now_ms};
+use super::EngineController;
 use crate::player::PlayerCmd;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,21 +70,7 @@ impl EngineController {
         };
 
         let path = self.playback_state_path();
-        let Ok(json) = serde_json::to_vec(&snap) else {
-            return;
-        };
-        let tmp = path.with_extension("json.tmp");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::write(&tmp, &json).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = write_json_0600(&path, &snap, false);
     }
 
     pub(super) async fn restore_playback_state(&self) {

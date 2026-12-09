@@ -1,10 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use log::{debug, info, warn};
 use reqwest::header;
@@ -12,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::error::{Result, SwampboxError};
 use swampbox_core::model::Track;
+use swampbox_core::{create_dir_0700, now_ms, write_json_0600};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinSet;
@@ -859,12 +859,6 @@ fn merge_track_meta(dst: &mut Track, src: &Track) {
     }
 }
 
-fn create_dir_0700(path: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
 fn cleanup_part_files(tracks_dir: &Path) {
     let Ok(entries) = fs::read_dir(tracks_dir) else {
         return;
@@ -885,13 +879,7 @@ fn load_index(path: &Path) -> OfflineIndex {
 }
 
 fn save_index(path: &Path, index: &OfflineIndex) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(index)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp, data)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_json_0600(path, index, true)
 }
 
 fn prune_missing_files(index: &mut OfflineIndex, tracks_dir: &Path) -> usize {
@@ -900,12 +888,6 @@ fn prune_missing_files(index: &mut OfflineIndex, tracks_dir: &Path) -> usize {
         .tracks
         .retain(|_, entry| tracks_dir.join(&entry.file_name).is_file());
     before.saturating_sub(index.tracks.len())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]
