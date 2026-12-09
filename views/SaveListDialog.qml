@@ -74,21 +74,20 @@ Rectangle {
     })
   }
 
+  function closeDialog() {
+    track = null
+    closed()
+  }
+
   Timer {
     id: closeDelay
     interval: 900
-    onTriggered: {
-      root.track = null
-      root.closed()
-    }
+    onTriggered: root.closeDialog()
   }
 
   MouseArea {
     anchors.fill: parent
-    onClicked: {
-      root.track = null
-      root.closed()
-    }
+    onClicked: root.closeDialog()
   }
 
   Rectangle {
@@ -132,10 +131,7 @@ Rectangle {
           glyph: "close"
           glyphSize: 14
           circular: true
-          onClicked: {
-            root.track = null
-            root.closed()
-          }
+          onClicked: root.closeDialog()
         }
       }
 
@@ -168,8 +164,7 @@ Rectangle {
             clip: true
             onAccepted: root.createNew()
             Keys.onEscapePressed: function(event) {
-              root.track = null
-              root.closed()
+              root.closeDialog()
               event.accepted = true
             }
 
@@ -233,10 +228,15 @@ Rectangle {
           color: plItem.activeFocus ? SwampTheme.Palette.selected : (plMouse.containsMouse ? SwampTheme.Palette.fillHover : SwampTheme.Palette.fill)
           border.width: plItem.activeFocus ? 2 : 0
           border.color: SwampTheme.Palette.accent
-          Keys.onReturnPressed: function(event) { root.addTo(modelData.playlistId, modelData.title, false); event.accepted = true }
-          Keys.onEnterPressed: function(event) { root.addTo(modelData.playlistId, modelData.title, false); event.accepted = true }
-          Keys.onSpacePressed: function(event) { root.addTo(modelData.playlistId, modelData.title, false); event.accepted = true }
-          Keys.onEscapePressed: function(event) { root.track = null; root.closed(); event.accepted = true }
+          Keys.onPressed: function(event) {
+            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+              root.addTo(modelData.playlistId, modelData.title, false)
+              event.accepted = true
+            } else if (event.key === Qt.Key_Escape) {
+              root.closeDialog()
+              event.accepted = true
+            }
+          }
 
           Row {
             anchors.fill: parent
