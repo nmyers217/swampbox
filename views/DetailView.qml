@@ -65,6 +65,9 @@ Item {
   }
 
   readonly property string realPlaylistId: (detail && detail.playlistId) ? String(detail.playlistId) : ""
+  readonly property bool canPinOffline: !!detail && (detail.kind === "album" || detail.kind === "playlist") && browseId !== ""
+  readonly property bool isPinnedOffline: canPinOffline && !!svc && svc.isCollectionPinned(browseId)
+  readonly property var pinnedInfo: isPinnedOffline && svc ? svc.offlineCollection(browseId) : null
 
   Column {
     anchors.fill: parent
@@ -194,6 +197,38 @@ Item {
                 root.svc.startRadio(root.detail.radio)
               }
             }
+
+            UI.HitButton {
+              visible: root.canPinOffline
+              glyph: root.isPinnedOffline ? "check" : "download"
+              active: root.isPinnedOffline
+              label: {
+                if (!root.isPinnedOffline) return SwampTheme.Strings.t("offline.save")
+                if (root.pinnedInfo && root.pinnedInfo.cachedCount < root.pinnedInfo.totalCount) {
+                  return SwampTheme.Strings.t("offline.saving")
+                    .arg(root.pinnedInfo.cachedCount)
+                    .arg(root.pinnedInfo.totalCount)
+                }
+                return SwampTheme.Strings.t("offline.saved")
+              }
+              glyphSize: 13
+              onClicked: {
+                if (!root.svc || !root.detail) return
+                if (root.isPinnedOffline) {
+                  root.svc.unpinCollection(root.browseId)
+                } else {
+                  root.svc.pinCollection({
+                    collectionId: root.browseId,
+                    kind: root.detail.kind || "playlist",
+                    title: root.detail.title || "",
+                    subtitle: root.detail.author || Model.artistsText(root.detail.artists) || root.detail.subtitle || "",
+                    thumb: root.detail.thumb || "",
+                    playlistId: root.realPlaylistId,
+                    tracks: (!root.detail.continuation && Array.isArray(root.detail.tracks)) ? root.detail.tracks : []
+                  })
+                }
+              }
+            }
           }
         }
       }
@@ -202,6 +237,7 @@ Item {
     // Tracks or Artist sections
     RowList {
       id: rowList
+      svc: root.svc
       width: parent.width
       height: Math.max(120, parent.height - (root.detail ? 166 : 42) - (moreTracksBtn.visible ? 36 : 0))
       rows: root.rows

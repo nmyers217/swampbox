@@ -51,20 +51,43 @@ Column {
         role: "caption"
       }
 
-      Rectangle {
-        visible: !!root.svc && root.svc.qualityText !== "" && !root.compact
+      Row {
+        visible: !!root.svc && (root.svc.qualityText !== "" || root.svc.offlinePlaying) && !root.compact
         anchors.centerIn: parent
-        width: qualText.implicitWidth + 10
-        height: 16
-        radius: 4
-        color: SwampTheme.Palette.fill
+        spacing: 4
 
-        UI.CrispText {
-          id: qualText
-          anchors.centerIn: parent
-          text: root.svc ? root.svc.qualityText : ""
-          role: "caption"
-          font.pixelSize: 10
+        Rectangle {
+          visible: !!root.svc && root.svc.offlinePlaying
+          width: offlineLbl.implicitWidth + 10
+          height: 16
+          radius: 4
+          color: SwampTheme.Palette.accentSoft
+
+          UI.CrispText {
+            id: offlineLbl
+            anchors.centerIn: parent
+            text: SwampTheme.Strings.t("offline.badge")
+            role: "caption"
+            color: SwampTheme.Palette.accent
+            font.pixelSize: 9
+            font.weight: Font.Bold
+          }
+        }
+
+        Rectangle {
+          visible: !!root.svc && root.svc.qualityText !== ""
+          width: qualText.implicitWidth + 10
+          height: 16
+          radius: 4
+          color: SwampTheme.Palette.fill
+
+          UI.CrispText {
+            id: qualText
+            anchors.centerIn: parent
+            text: root.svc ? root.svc.qualityText : ""
+            role: "caption"
+            font.pixelSize: 10
+          }
         }
       }
 

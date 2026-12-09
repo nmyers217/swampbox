@@ -105,6 +105,7 @@ Item {
 
     RowList {
       id: rowList
+      svc: root.svc
       width: parent.width
       height: Math.max(120, parent.height - 34)
       rows: root.rows

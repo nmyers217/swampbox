@@ -1,7 +1,9 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{c_float, c_int, c_uchar};
+use std::fs::File;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -157,19 +159,40 @@ impl ActiveTrack {
         cancel_notify: Arc<Notify>,
         seek_secs: f64,
     ) -> std::result::Result<Self, TrackErr> {
-        let src = HttpRangeSource::open(
-            client.clone(),
-            rt.clone(),
-            url,
-            user_agent,
-            cancel,
-            cancel_notify,
-        )?;
-        let mss = MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default());
+        let (mss, hint) = if let Some(local_path) = url.strip_prefix("file://") {
+            let path = Path::new(local_path);
+            let file = File::open(path).map_err(|e| {
+                TrackErr::Failed(SwampboxError::new(
+                    ErrorCode::AudioFailed,
+                    format!("open offline file: {e}"),
+                ))
+            })?;
+            let mut h = Hint::new();
+            if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                h.with_extension(ext);
+            }
+            (
+                MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default()),
+                h,
+            )
+        } else {
+            let src = HttpRangeSource::open(
+                client.clone(),
+                rt.clone(),
+                url,
+                user_agent,
+                cancel,
+                cancel_notify,
+            )?;
+            (
+                MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default()),
+                Hint::new(),
+            )
+        };
 
         let probed = symphonia::default::get_probe()
             .format(
-                &Hint::new(),
+                &hint,
                 mss,
                 &FormatOptions {
                     enable_gapless: true,

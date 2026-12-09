@@ -44,6 +44,8 @@ UI.GlassPopup {
         if (initialTab) tab = initialTab
         if (tab === "settings" && initialSettingsSection) {
           settingsView.section = initialSettingsSection
+        } else if (tab === "library" && initialSettingsSection) {
+          libraryView.loadSection(initialSettingsSection, false)
         }
         Qt.callLater(function() { keyRoot.forceActiveFocus() })
       }
@@ -457,6 +459,7 @@ UI.GlassPopup {
         } else {
           root.tab = tab || "home"
           if (root.tab === "settings" && sub) settingsView.section = sub
+          else if (root.tab === "library" && sub) libraryView.loadSection(sub, false)
           keyRoot.forceActiveFocus()
         }
       }

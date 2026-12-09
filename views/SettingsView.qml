@@ -13,6 +13,7 @@ Item {
   property string section: "account"
   property bool signOutArmed: false
   property bool eraseArmed: false
+  property bool clearOfflineArmed: false
   property string actionNote: ""
 
   readonly property var navSections: [
@@ -134,6 +135,7 @@ Item {
     onTriggered: {
       root.signOutArmed = false
       root.eraseArmed = false
+      root.clearOfflineArmed = false
     }
   }
 
@@ -589,6 +591,81 @@ Item {
             }
           }
 
+          // Offline Audio Cache section
+          Rectangle {
+            width: parent.width
+            height: offlineCol.implicitHeight + 16
+            radius: 10
+            color: SwampTheme.Palette.fill
+            border.width: 1
+            border.color: SwampTheme.Palette.hairline
+
+            Column {
+              id: offlineCol
+              anchors.fill: parent
+              anchors.margins: 8
+              spacing: 8
+
+              Row {
+                width: parent.width
+                spacing: 8
+
+                UI.CrispText {
+                  text: SwampTheme.Strings.t("settings.engine.offlineHeading")
+                  role: "body"
+                  font.weight: Font.Bold
+                }
+
+                UI.CrispText {
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.svc
+                    ? SwampTheme.Strings.t("settings.engine.offlineUsage")
+                        .arg(Model.formatBytes(root.svc.offlineTotalBytes))
+                        .arg(root.svc.offlineTrackCount)
+                    : ""
+                  role: "caption"
+                }
+              }
+
+              ChoiceGroup {
+                heading: SwampTheme.Strings.t("settings.engine.offlineLimit")
+                settingKey: "offlineMaxMb"
+                fallback: "2048"
+                options: [
+                  { value: "500", label: "500 MB" },
+                  { value: "1024", label: "1 GB" },
+                  { value: "2048", label: "2 GB" },
+                  { value: "5120", label: "5 GB" },
+                  { value: "0", label: SwampTheme.Strings.t("settings.engine.offlineUnlimited") }
+                ]
+              }
+
+              UI.HitButton {
+                visible: !!root.svc && (root.svc.offlineTrackCount > 0 || root.svc.offlineDownloading)
+                glyph: "download"
+                glyphSize: 13
+                label: root.clearOfflineArmed
+                  ? SwampTheme.Strings.t("settings.engine.confirmClearOffline")
+                  : SwampTheme.Strings.t("settings.engine.clearOfflineCache")
+                foreground: root.clearOfflineArmed ? SwampTheme.Palette.danger : SwampTheme.Palette.text
+                onClicked: {
+                  if (!root.svc) return
+                  if (!root.clearOfflineArmed) {
+                    root.clearOfflineArmed = true
+                    disarmTimer.restart()
+                    return
+                  }
+                  root.clearOfflineArmed = false
+                  root.svc.clearOfflineCache(function(ok) {
+                    root.actionNote = ok
+                      ? SwampTheme.Strings.t("settings.engine.offlineCleared")
+                      : SwampTheme.Strings.t("settings.engine.clearCacheFailed")
+                  })
+                }
+              }
+            }
+          }
+
           Flow {
             width: parent.width
             spacing: 6
@@ -635,6 +712,7 @@ Item {
                   return
                 }
                 root.eraseArmed = false
+      root.clearOfflineArmed = false
                 root.svc.eraseProfile(function(ok) {
                   root.actionNote = ok
                     ? SwampTheme.Strings.t("settings.engine.sessionCleared")

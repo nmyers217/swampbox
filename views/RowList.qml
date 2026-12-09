@@ -15,6 +15,7 @@ Item {
   //   { grid: true, items: [...] }
   //   { item, label?, n?, queueIndex?, current?, automix? }
   property var rows: []
+  property var svc: null
   property int cursor: -1
   property int colCursor: 0
   property bool queueMode: false
@@ -374,22 +375,39 @@ Item {
             }
           }
 
-          // Right side: hover actions OR duration
+          // Right side: hover actions OR offline badge + duration
           Item {
             id: rightArea
+            readonly property bool isOfflineTrack: !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId && root.svc.isTrackOffline(rowDelegate.modelData.item.videoId)
             anchors.verticalCenter: parent.verticalCenter
-            width: (itemMouse.containsMouse || rowDelegate.isFocused) ? actionsRow.implicitWidth : durText.implicitWidth + 6
+            width: (itemMouse.containsMouse || rowDelegate.isFocused)
+              ? actionsRow.implicitWidth
+              : (durRow.implicitWidth + 6)
             height: 28
 
-            UI.CrispText {
-              id: durText
+            Row {
+              id: durRow
               visible: !(itemMouse.containsMouse || rowDelegate.isFocused)
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              text: (rowDelegate.isItem && rowDelegate.modelData.item.duration > 0)
-                ? Model.fmtTime(rowDelegate.modelData.item.duration)
-                : ""
-              role: "caption"
+              spacing: 6
+
+              UI.Glyph {
+                visible: rightArea.isOfflineTrack
+                anchors.verticalCenter: parent.verticalCenter
+                name: "download"
+                size: 12
+                color: SwampTheme.Palette.accent
+              }
+
+              UI.CrispText {
+                id: durText
+                anchors.verticalCenter: parent.verticalCenter
+                text: (rowDelegate.isItem && rowDelegate.modelData.item.duration > 0)
+                  ? Model.fmtTime(rowDelegate.modelData.item.duration)
+                  : ""
+                role: "caption"
+              }
             }
 
             Row {
@@ -413,6 +431,24 @@ Item {
                 visible: root.queueMode && rowDelegate.isItem && !rowDelegate.modelData.current
                 glyph: "close"; tooltip: SwampTheme.Strings.t("row.removeFromQueue")
                 onClicked: root.removeQueueItem(rowDelegate.modelData.queueIndex, !!rowDelegate.modelData.automix)
+              }
+              RowBtn {
+                visible: !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.offlineCollectionId
+                glyph: "close"
+                tooltip: SwampTheme.Strings.t("offline.unpin")
+                onClicked: root.svc.unpinCollection(rowDelegate.modelData.item.offlineCollectionId)
+              }
+              RowBtn {
+                visible: !!root.svc && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId
+                glyph: rightArea.isOfflineTrack ? "check" : "download"
+                tooltip: rightArea.isOfflineTrack
+                  ? SwampTheme.Strings.t("row.unpinOffline")
+                  : SwampTheme.Strings.t("row.pinOffline")
+                onClicked: {
+                  const it = rowDelegate.modelData.item
+                  if (rightArea.isOfflineTrack) root.svc.unpinTrack(it.videoId)
+                  else root.svc.pinTrack(it)
+                }
               }
               RowBtn {
                 visible: !root.queueMode && rowDelegate.isItem && !!rowDelegate.modelData.item.videoId

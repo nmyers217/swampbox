@@ -4,7 +4,7 @@ use serde_json::Value;
 use crate::error::{ErrorCode, Result, SwampboxError};
 use crate::model::{
     EqConfig, LibrarySection, LikeStatus, QueueAddMode, RepeatMode, SearchFilter, StartConfig,
-    TransportAction,
+    Track, TransportAction,
 };
 
 pub const MAX_RPC_LINE_BYTES: usize = 1 << 20;
@@ -89,6 +89,32 @@ pub struct QueueAddArgs {
 
 fn default_queue_mode() -> QueueAddMode {
     QueueAddMode::End
+}
+
+#[derive(Debug, Clone)]
+pub struct OfflinePinArgs {
+    pub video_id: Option<String>,
+    pub track: Option<Track>,
+    pub collection_id: Option<String>,
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub thumb: Option<String>,
+    pub playlist_id: Option<String>,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OfflineUnpinArgs {
+    pub video_id: Option<String>,
+    pub collection_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OfflinePlayArgs {
+    pub collection_id: Option<String>,
+    pub video_id: Option<String>,
+    pub shuffle: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +223,11 @@ pub enum Command {
         eq: EqConfig,
     },
     AccountInfo,
+    OfflineStatus,
+    OfflinePin(Box<OfflinePinArgs>),
+    OfflineUnpin(OfflineUnpinArgs),
+    OfflinePlay(OfflinePlayArgs),
+    OfflineClear,
 }
 
 impl Command {
@@ -380,6 +411,62 @@ impl Command {
                 eq: parse_eq_config(&obj)?,
             }),
             "account.info" => Ok(Self::AccountInfo),
+            "offline.status" => Ok(Self::OfflineStatus),
+            "offline.pin" => {
+                let video_id = opt_id(&obj, "videoId", validate_video_id)?;
+                let collection_id = opt_id(&obj, "collectionId", validate_browse_id)?;
+                if video_id.is_none() && collection_id.is_none() {
+                    return Err(SwampboxError::bad_args(
+                        "offline.pin requires videoId or collectionId",
+                    ));
+                }
+                let track = obj
+                    .get("track")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .and_then(Track::from_value);
+                let mut tracks = Vec::new();
+                if let Some(arr) = obj.get("tracks").and_then(Value::as_array) {
+                    if arr.len() > 2000 {
+                        return Err(SwampboxError::bad_args("too many tracks"));
+                    }
+                    for item in arr {
+                        if let Some(t) = Track::from_value(item.clone()) {
+                            tracks.push(t);
+                        }
+                    }
+                }
+                Ok(Self::OfflinePin(Box::new(OfflinePinArgs {
+                    video_id,
+                    track,
+                    collection_id,
+                    kind: opt_str(&obj, "kind", 32)?,
+                    title: opt_str(&obj, "title", 256)?,
+                    subtitle: opt_str(&obj, "subtitle", 256)?,
+                    thumb: opt_str(&obj, "thumb", 2048)?,
+                    playlist_id: opt_id(&obj, "playlistId", validate_list_id)?,
+                    tracks,
+                })))
+            }
+            "offline.unpin" => {
+                let video_id = opt_id(&obj, "videoId", validate_video_id)?;
+                let collection_id = opt_id(&obj, "collectionId", validate_browse_id)?;
+                if video_id.is_none() && collection_id.is_none() {
+                    return Err(SwampboxError::bad_args(
+                        "offline.unpin requires videoId or collectionId",
+                    ));
+                }
+                Ok(Self::OfflineUnpin(OfflineUnpinArgs {
+                    video_id,
+                    collection_id,
+                }))
+            }
+            "offline.play" => Ok(Self::OfflinePlay(OfflinePlayArgs {
+                collection_id: opt_id(&obj, "collectionId", validate_browse_id)?,
+                video_id: opt_id(&obj, "videoId", validate_video_id)?,
+                shuffle: opt_bool(&obj, "shuffle")?.unwrap_or(false),
+            })),
+            "offline.clear" => Ok(Self::OfflineClear),
             _ => Err(SwampboxError::new(
                 ErrorCode::UnknownOp,
                 format!("unknown op: {op}"),
@@ -579,5 +666,35 @@ mod tests {
             Command::parse("visualizer.subscribe", &json!({})).unwrap(),
             Command::VisualizerSubscribe { enabled: true }
         ));
+    }
+
+    #[test]
+    fn parses_offline_commands() {
+        assert!(matches!(
+            Command::parse("offline.status", &json!({})).unwrap(),
+            Command::OfflineStatus
+        ));
+        assert!(matches!(
+            Command::parse("offline.clear", &json!({})).unwrap(),
+            Command::OfflineClear
+        ));
+        assert!(Command::parse("offline.pin", &json!({})).is_err());
+        assert!(Command::parse("offline.pin", &json!({"videoId": "dQw4w9WgXcQ"})).is_ok());
+        assert!(
+            Command::parse(
+                "offline.pin",
+                &json!({"collectionId": "liked", "kind": "liked", "title": "Liked Songs"})
+            )
+            .is_ok()
+        );
+        assert!(Command::parse("offline.unpin", &json!({})).is_err());
+        assert!(Command::parse("offline.unpin", &json!({"collectionId": "VLPL123"})).is_ok());
+        assert!(
+            Command::parse(
+                "offline.play",
+                &json!({"collectionId": "liked", "shuffle": true})
+            )
+            .is_ok()
+        );
     }
 }

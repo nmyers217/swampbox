@@ -197,6 +197,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_offline_max_mb() -> u64 {
+    2048
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StartConfig {
@@ -214,6 +218,8 @@ pub struct StartConfig {
     pub crossfade_secs: u8,
     #[serde(default)]
     pub trim_silence: bool,
+    #[serde(default = "default_offline_max_mb")]
+    pub offline_max_mb: u64,
 }
 
 impl Default for StartConfig {
@@ -226,6 +232,7 @@ impl Default for StartConfig {
             normalize_loudness: true,
             crossfade_secs: 0,
             trim_silence: false,
+            offline_max_mb: default_offline_max_mb(),
         }
     }
 }

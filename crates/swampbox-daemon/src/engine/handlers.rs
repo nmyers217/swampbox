@@ -4,8 +4,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::model::{LibrarySection, LikeStatus, SearchFilter, Track};
+use swampbox_core::protocol::{OfflinePinArgs, OfflinePlayArgs, OfflineUnpinArgs};
 
-use super::EngineController;
+use super::queue::shuffle_slice;
+use super::{EngineController, now_ms};
+use crate::offline::PinnedCollection;
 use crate::parse;
 
 const LIBRARY_PAGING_BUDGET: Duration = Duration::from_secs(30);
@@ -319,6 +322,211 @@ impl EngineController {
             .call("account/account_menu", json!({}), 10)
             .await?;
         Ok(parse::parse_account_info(&res))
+    }
+
+    pub(super) async fn handle_offline_pin(&self, args: OfflinePinArgs) -> Result<Value> {
+        if let Some(collection_id) = args.collection_id {
+            let mut kind = args.kind.unwrap_or_else(|| {
+                if collection_id == "liked" || collection_id == "LM" {
+                    "liked".to_string()
+                } else {
+                    "playlist".to_string()
+                }
+            });
+            let mut title = args.title.unwrap_or_default();
+            let mut subtitle = args.subtitle.unwrap_or_default();
+            let mut thumb = args.thumb.unwrap_or_default();
+            let mut playlist_id = args.playlist_id.unwrap_or_default();
+            let mut tracks = args.tracks;
+
+            if tracks.is_empty() {
+                if collection_id == "liked" || kind == "liked" {
+                    let lib = self.handle_library(LibrarySection::Songs).await?;
+                    if let Some(arr) = lib.get("tracks").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(t) = Track::from_value(item.clone()) {
+                                tracks.push(t);
+                            }
+                        }
+                    }
+                    if title.is_empty() {
+                        title = "Liked Songs".to_string();
+                    }
+                    if playlist_id.is_empty() {
+                        playlist_id = "LM".to_string();
+                    }
+                    kind = "liked".to_string();
+                } else {
+                    let first = self.handle_browse(&collection_id, None).await?;
+                    if title.is_empty()
+                        && let Some(t) = first.get("title").and_then(Value::as_str)
+                    {
+                        title = t.to_string();
+                    }
+                    if subtitle.is_empty()
+                        && let Some(s) = first
+                            .get("author")
+                            .or_else(|| first.get("subtitle"))
+                            .and_then(Value::as_str)
+                    {
+                        subtitle = s.to_string();
+                    }
+                    if thumb.is_empty()
+                        && let Some(u) = first.get("thumb").and_then(Value::as_str)
+                    {
+                        thumb = u.to_string();
+                    }
+                    if playlist_id.is_empty()
+                        && let Some(pid) = first.get("playlistId").and_then(Value::as_str)
+                    {
+                        playlist_id = pid.to_string();
+                    }
+                    if let Some(k) = first.get("kind").and_then(Value::as_str)
+                        && !k.is_empty()
+                    {
+                        kind = k.to_string();
+                    }
+                    if let Some(arr) = first.get("tracks").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(t) = Track::from_value(item.clone()) {
+                                tracks.push(t);
+                            }
+                        }
+                    }
+                    let mut cont = first
+                        .get("continuation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    for _ in 0..20 {
+                        if cont.is_empty() || Instant::now() >= deadline {
+                            break;
+                        }
+                        let Ok(more) = self.handle_browse(&collection_id, Some(&cont)).await else {
+                            break;
+                        };
+                        let before = tracks.len();
+                        if let Some(arr) = more.get("tracks").and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(t) = Track::from_value(item.clone()) {
+                                    tracks.push(t);
+                                }
+                            }
+                        }
+                        if tracks.len() == before {
+                            break;
+                        }
+                        cont = more
+                            .get("continuation")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                }
+            }
+
+            if tracks.is_empty() {
+                return Err(SwampboxError::new(
+                    ErrorCode::PageError,
+                    "no tracks found to cache offline",
+                ));
+            }
+            if title.is_empty() {
+                title = collection_id.clone();
+            }
+
+            let col = PinnedCollection {
+                id: collection_id,
+                kind,
+                title,
+                subtitle,
+                thumb,
+                playlist_id,
+                track_ids: Vec::new(),
+                pinned_at_ms: now_ms(),
+            };
+            return self.offline.pin_collection(col, tracks).await;
+        }
+
+        if let Some(vid) = args.video_id {
+            let track = if let Some(t) = args.track {
+                t
+            } else {
+                let from_q = self
+                    .queue
+                    .read()
+                    .await
+                    .items
+                    .iter()
+                    .find(|t| t.video_id == vid)
+                    .cloned();
+                from_q.unwrap_or_else(|| Track::minimal(&vid, "", ""))
+            };
+            return self.offline.pin_track(track).await;
+        }
+
+        Err(SwampboxError::bad_args(
+            "offline.pin requires videoId or collectionId",
+        ))
+    }
+
+    pub(super) async fn handle_offline_unpin(&self, args: OfflineUnpinArgs) -> Result<Value> {
+        if let Some(cid) = args.collection_id {
+            return self.offline.unpin_collection(&cid).await;
+        }
+        if let Some(vid) = args.video_id {
+            return self.offline.unpin_track(&vid).await;
+        }
+        Err(SwampboxError::bad_args(
+            "offline.unpin requires videoId or collectionId",
+        ))
+    }
+
+    pub(super) async fn handle_offline_play(&self, args: OfflinePlayArgs) -> Result<Value> {
+        let mut tracks = self
+            .offline
+            .tracks_for_playback(args.collection_id.as_deref())
+            .await;
+        if tracks.is_empty() {
+            return Err(SwampboxError::new(
+                ErrorCode::PageError,
+                "no offline tracks cached",
+            ));
+        }
+
+        let target_vid = args.video_id.as_deref().unwrap_or("");
+        if args.shuffle && tracks.len() > 1 {
+            if !target_vid.is_empty()
+                && let Some(pos) = tracks.iter().position(|t| t.video_id == target_vid)
+            {
+                tracks.swap(0, pos);
+                shuffle_slice(&mut tracks[1..], now_ms());
+            } else {
+                shuffle_slice(&mut tracks, now_ms());
+            }
+        }
+
+        let start_idx = if target_vid.is_empty() {
+            0
+        } else {
+            tracks
+                .iter()
+                .position(|t| t.video_id == target_vid)
+                .unwrap_or(0)
+        };
+
+        {
+            let mut q = self.queue.write().await;
+            q.items = tracks;
+            q.index = start_idx as i64;
+            q.continuation.clear();
+            q.playlist_id = args.collection_id.unwrap_or_else(|| "offline".to_string());
+            q.version += 1;
+        }
+        self.playback.write().await.shuffled = args.shuffle;
+        self.play_index(start_idx).await?;
+        Ok(self.build_player_json().await)
     }
 }
 

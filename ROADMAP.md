@@ -2,17 +2,14 @@
 
 A lightweight backlog of ideas for making Swampbox the best way to listen to YouTube Music on Omarchy.
 
-## Keyboard & Quality-of-Life Experiments
-
-- [ ] **Customizable global & in-app hotkeys** — Remap Hyprland global shortcuts and in-app keybindings directly in Settings.
-
 ## Desktop Polish & Power-User Features
 
 - [ ] **ListenBrainz / Last.fm scrobbling** — Optional toggle in Settings for lightweight native scrobbling.
 - [ ] **Discord Rich Presence** — Optional toggle over local Discord IPC.
-- [ ] **Offline track caching** — Pin liked songs or playlists locally for offline playback.
 
 ## Recently Shipped
+
+- [x] **Offline track caching** — Added a native disk-backed offline audio cache (`crates/swampbox-daemon/src/offline.rs`) with atomic `.part` downloads, reference-counted pinning/unpinning for individual tracks, Liked Songs, albums, and playlists, automatic artwork warming, configurable storage quotas (`500 MB`–`5 GB` / `Unlimited`), zero-network `file://` Symphonia playback & gapless prefetch, a dedicated **Offline** sub-tab in Library, Save Offline controls on track rows & album/playlist headers, an `OFFLINE` Mini-Player badge, Command Palette actions, and `swampbox offline` CLI subcommands.
 
 - [x] **Annotated quick-jump key hints (Hint Mode — `f` or `Ctrl+J`)** — Added a Vimium-style spatial jump overlay (`ui/HintOverlay.qml` + prefix-free `generateHintCodes`/`matchHints` in `lib/Model.js`) that discovers visible, viewport-clipped buttons, tabs, drawers, toggles, search inputs, list rows, and shelf/grid cards across Mini-Player and Library Panel, stamps compact home-row keycap badges with live prefix narrowing, and displays a compact context-aware shortcut strip at the bottom.
 - [x] **Command palette (`Ctrl+K` or `:`)** — Added a shared fuzzy-search launcher (`ui/CommandPalette.qml` + `fuzzyScore`/`filterCommands` in `lib/Model.js`) available in both Mini-Player and Library Panel to jump straight to tabs, settings sections, cached YouTube Music playlists, Mini-Player drawers, EQ presets, PipeWire audio outputs, sleep timer presets, visualizer/showcase modes, and playback or engine actions.

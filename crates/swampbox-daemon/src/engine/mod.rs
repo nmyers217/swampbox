@@ -27,6 +27,7 @@ use crate::auth::{self, AuthStore};
 use crate::ejs::EjsSolver;
 use crate::innertube::InnerTube;
 use crate::mpris::{MprisCommand, MprisHandle, MprisState};
+use crate::offline::OfflineStore;
 use crate::parse;
 use crate::player::{AudioPlayer, PlayerCmd, PlayerEvent, VisualizerAnalyzer, VisualizerFrame};
 use crate::stream::StreamResolver;
@@ -56,6 +57,7 @@ struct PlaybackState {
     repeat: RepeatMode,
     shuffled: bool,
     audio_itag: String,
+    offline_playing: bool,
     like_cache: HashMap<String, String>,
     eq: EqConfig,
     last_saved_ms: u64,
@@ -79,6 +81,7 @@ impl Default for PlaybackState {
             repeat: RepeatMode::None,
             shuffled: false,
             audio_itag: String::new(),
+            offline_playing: false,
             like_cache: HashMap::new(),
             eq: EqConfig::default(),
             last_saved_ms: 0,
@@ -117,6 +120,7 @@ pub struct EngineController {
     auth: AuthStore,
     innertube: InnerTube,
     streams: StreamResolver,
+    offline: OfflineStore,
     engine_snap: Arc<RwLock<EngineSnapshot>>,
     account_snap: Arc<RwLock<AccountSnapshot>>,
     channels: Arc<RwLock<Vec<AccountChannel>>>,
@@ -142,7 +146,16 @@ impl EngineController {
         let auth = AuthStore::load(paths.data_dir.join("session.json"));
         let innertube = InnerTube::new(http.clone(), auth.clone());
         let ejs = EjsSolver::new(&paths.cache_dir);
-        let streams = StreamResolver::new(http, auth.clone(), ejs);
+        let streams = StreamResolver::new(http.clone(), auth.clone(), ejs);
+        let offline = OfflineStore::new(
+            &paths.offline_cache_dir,
+            tuning.offline_cache_max_bytes,
+            tuning.offline_download_concurrency,
+            http,
+            streams.clone(),
+            art.clone(),
+            events_tx.clone(),
+        );
 
         let engine_snap = EngineSnapshot {
             status: EngineStatus::Stopped,
@@ -160,6 +173,7 @@ impl EngineController {
             auth,
             innertube,
             streams,
+            offline,
             engine_snap: Arc::new(RwLock::new(engine_snap)),
             account_snap: Arc::new(RwLock::new(AccountSnapshot::default())),
             channels: Arc::new(RwLock::new(Vec::new())),
@@ -210,6 +224,8 @@ impl EngineController {
         let _ = self
             .send_player(PlayerCmd::SetTrimSilence(config.trim_silence))
             .await;
+        self.offline
+            .set_max_bytes(config.offline_max_mb.saturating_mul(1024 * 1024));
         *self.start_cfg.write().await = config;
     }
 
@@ -219,6 +235,7 @@ impl EngineController {
         let channels = self.channels.read().await.clone();
         let player = self.build_player_json().await;
         let queue = self.build_queue_json().await;
+        let offline = self.offline.snapshot_json().await;
         json!({
             "artBaseUrl": self.art.base_url(),
             "engine": engine,
@@ -226,6 +243,7 @@ impl EngineController {
             "channels": channels,
             "player": player,
             "queue": queue,
+            "offline": offline,
         })
     }
 
@@ -726,6 +744,11 @@ impl EngineController {
                     .await?
             }
             Command::AccountInfo => self.handle_account_info().await?,
+            Command::OfflineStatus => self.offline.snapshot_json().await,
+            Command::OfflinePin(args) => self.handle_offline_pin(*args).await?,
+            Command::OfflineUnpin(args) => self.handle_offline_unpin(args).await?,
+            Command::OfflinePlay(args) => self.handle_offline_play(args).await?,
+            Command::OfflineClear => self.offline.clear_all().await?,
             _ => {
                 return Err(SwampboxError::new(
                     ErrorCode::UnknownOp,
@@ -842,9 +865,12 @@ impl EngineController {
         };
 
         if watch.queue.is_empty() && !video_id.is_empty() {
-            watch
-                .queue
-                .push(Track::minimal(video_id, playlist_id.clone(), params));
+            let fallback_track = self
+                .offline
+                .cached_track(video_id)
+                .await
+                .unwrap_or_else(|| Track::minimal(video_id, playlist_id.clone(), params));
+            watch.queue.push(fallback_track);
         }
 
         if watch.queue.is_empty() {
@@ -927,7 +953,10 @@ impl EngineController {
         self.broadcast_queue().await;
         self.broadcast_player().await;
 
-        let resolved = self.streams.resolve(&video_id).await?;
+        let (resolved, is_offline) = match self.offline.get_playable(&video_id).await {
+            Some(local) => (local, true),
+            None => (self.streams.resolve(&video_id).await?, false),
+        };
 
         // Fill in missing metadata from `/player` if track was played by raw videoId.
         {
@@ -951,6 +980,7 @@ impl EngineController {
         {
             let mut pb = self.playback.write().await;
             pb.audio_itag = resolved.itag.to_string();
+            pb.offline_playing = is_offline;
             if resolved.duration_secs > 0.0 {
                 pb.duration = resolved.duration_secs;
             }
@@ -967,13 +997,18 @@ impl EngineController {
         .await?;
         self.playback.write().await.track_loaded = true;
         self.save_playback_state().await;
-        self.spawn_like_status_refresh(video_id);
+        if !is_offline {
+            self.spawn_like_status_refresh(video_id);
+        }
 
         // Pre-warm next track's stream URL in background for instant track transitions.
         if let Some(nvid) = next_vid {
             let streams = self.streams.clone();
+            let offline = self.offline.clone();
             tokio::spawn(async move {
-                let _ = streams.resolve(&nvid).await;
+                if !offline.is_cached(&nvid).await {
+                    let _ = streams.resolve(&nvid).await;
+                }
             });
         }
 
@@ -1046,7 +1081,11 @@ impl EngineController {
 
         let this = self.clone();
         tokio::spawn(async move {
-            match this.streams.resolve(&next_vid).await {
+            let resolved_res = match this.offline.get_playable(&next_vid).await {
+                Some(local) => Ok(local),
+                None => this.streams.resolve(&next_vid).await,
+            };
+            match resolved_res {
                 Ok(resolved) => {
                     let still_target = this.playback.read().await.prefetched_next.as_ref()
                         == Some(&(next_idx, next_vid.clone()));
@@ -1134,6 +1173,7 @@ impl EngineController {
                     }
                 };
 
+                let is_offline = self.offline.is_cached(&video_id).await;
                 {
                     let mut pb = self.playback.write().await;
                     pb.position = 0.0;
@@ -1144,6 +1184,7 @@ impl EngineController {
                     pb.buffering = false;
                     pb.ended = false;
                     pb.track_loaded = true;
+                    pb.offline_playing = is_offline;
                     pb.at_ms = now_ms();
                     pb.prefetched_next = None;
                 }
@@ -1152,7 +1193,9 @@ impl EngineController {
                     self.save_playback_state().await;
                     self.broadcast_queue().await;
                     self.broadcast_player().await;
-                    self.spawn_like_status_refresh(video_id);
+                    if !is_offline {
+                        self.spawn_like_status_refresh(video_id);
+                    }
                 }
 
                 if need_more {
@@ -1452,6 +1495,7 @@ impl EngineController {
             "shuffle": pb.shuffled,
             "like": like,
             "audioItag": pb.audio_itag,
+            "offline": pb.offline_playing,
             "index": q.index,
             "queueLength": q.items.len(),
             "canNext": can_next,

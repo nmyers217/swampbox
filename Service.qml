@@ -88,12 +88,30 @@ Item {
     shuffle: false,
     like: "INDIFFERENT",
     audioItag: "",
+    offline: false,
     index: -1,
     queueLength: 0,
     canNext: false,
     canPrev: false
   })
   property var queue: ({ items: [], automix: [], index: -1, more: false, version: 0 })
+  property var offline: ({
+    trackIds: [],
+    tracks: [],
+    collections: [],
+    totalBytes: 0,
+    trackCount: 0,
+    maxBytes: 2147483648,
+    downloading: false,
+    pendingCount: 0,
+    activeVideoId: "",
+    completedCount: 0,
+    totalQueued: 0,
+    failedCount: 0,
+    lastError: ""
+  })
+  property var _offlineTrackSet: ({})
+  property var _offlineCollectionMap: ({})
 
   readonly property bool engineReady: engine.status === "ready"
   readonly property bool engineStarting: engine.status === "starting"
@@ -114,6 +132,43 @@ Item {
   readonly property bool shuffled: player.shuffle === true
   readonly property string likeStatus: player.like || "INDIFFERENT"
   readonly property string qualityText: Model.qualityLabel(player.audioItag)
+  readonly property bool offlinePlaying: player.offline === true
+  readonly property int offlineTrackCount: Number(offline.trackCount) || 0
+  readonly property real offlineTotalBytes: Number(offline.totalBytes) || 0
+  readonly property bool offlineDownloading: offline.downloading === true
+  readonly property int offlinePendingCount: Number(offline.pendingCount) || 0
+  readonly property int offlineCompletedCount: Number(offline.completedCount) || 0
+  readonly property int offlineTotalQueued: Number(offline.totalQueued) || 0
+  readonly property string offlineLastError: String(offline.lastError || "")
+
+  function applyOffline(data) {
+    if (!data || typeof data !== "object") return
+    offline = data
+    const tMap = {}
+    const ids = Array.isArray(data.trackIds) ? data.trackIds : []
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i]) tMap[String(ids[i])] = true
+    }
+    _offlineTrackSet = tMap
+    const cMap = {}
+    const cols = Array.isArray(data.collections) ? data.collections : []
+    for (let j = 0; j < cols.length; j++) {
+      if (cols[j] && cols[j].id) cMap[String(cols[j].id)] = cols[j]
+    }
+    _offlineCollectionMap = cMap
+  }
+
+  function isTrackOffline(videoId) {
+    return !!videoId && !!_offlineTrackSet[String(videoId)]
+  }
+
+  function isCollectionPinned(collectionId) {
+    return !!collectionId && !!_offlineCollectionMap[String(collectionId)]
+  }
+
+  function offlineCollection(collectionId) {
+    return collectionId ? (_offlineCollectionMap[String(collectionId)] || null) : null
+  }
 
   // Live position clock (ticks at 1 Hz only while playing and at least one UI surface observes it)
   property int positionObservers: 0
@@ -456,6 +511,7 @@ Item {
       if (data.channels) root.channels = data.channels
       if (data.player) root.player = data.player
       if (data.queue) root.queue = data.queue
+      if (data.offline) root.applyOffline(data.offline)
       root.syncDaemonConfig()
       root.syncVisualizerSubscription()
 
@@ -472,13 +528,15 @@ Item {
     const idleRaw = setting("idleStopMinutes", 10)
     const idleParsed = Number(idleRaw)
     const xfadeParsed = Number(setting("crossfadeSecs", 0))
+    const offlineMaxParsed = Number(setting("offlineMaxMb", 2048))
     rpc("start.set", {
       startPaused: String(setting("startPaused", false)) === "true",
       startVolume: String(setting("startVolume", "last")),
       idleStopMinutes: isNaN(idleParsed) ? 10 : Math.max(0, Math.round(idleParsed)),
       normalizeLoudness: String(setting("normalizeLoudness", true)) !== "false",
       crossfadeSecs: isNaN(xfadeParsed) ? 0 : Math.max(0, Math.min(12, Math.round(xfadeParsed))),
-      trimSilence: String(setting("trimSilence", false)) === "true"
+      trimSilence: String(setting("trimSilence", false)) === "true",
+      offlineMaxMb: isNaN(offlineMaxParsed) ? 2048 : Math.max(0, Math.round(offlineMaxParsed))
     })
     applySavedEq()
   }
@@ -568,6 +626,8 @@ Item {
       if (Array.isArray(msg.data.wave)) visualizerWave = msg.data.wave
     } else if (msg.event === "queue" && msg.data) {
       queue = msg.data
+    } else if (msg.event === "offline" && msg.data) {
+      applyOffline(msg.data)
     }
   }
 
@@ -719,6 +779,75 @@ Item {
   function signOut(cb) { rpc("signout", {}, cb) }
   function clearArtCache(cb) { rpc("cache.clear", {}, cb) }
   function eraseProfile(cb) { rpc("profile.erase", {}, cb) }
+
+  function refreshOffline(cb) {
+    rpc("offline.status", {}, function(ok, data, err) {
+      if (ok && data) root.applyOffline(data)
+      if (cb) cb(ok, data, err)
+    })
+  }
+
+  function pinTrack(trackOrVideoId, cb) {
+    let args = {}
+    if (typeof trackOrVideoId === "string") {
+      args.videoId = trackOrVideoId
+    } else if (trackOrVideoId && trackOrVideoId.videoId) {
+      args.videoId = String(trackOrVideoId.videoId)
+      args.track = trackOrVideoId
+    } else {
+      if (cb) cb(false, null, "missing videoId")
+      return
+    }
+    rpc("offline.pin", args, function(ok, data, err) {
+      if (ok && data) root.applyOffline(data)
+      if (cb) cb(ok, data, err)
+    })
+  }
+
+  function unpinTrack(videoId, cb) {
+    if (!videoId) return
+    rpc("offline.unpin", { videoId: String(videoId) }, function(ok, data, err) {
+      if (ok && data) root.applyOffline(data)
+      if (cb) cb(ok, data, err)
+    })
+  }
+
+  function pinCollection(opts, cb) {
+    if (!opts || !opts.collectionId) return
+    const args = { collectionId: String(opts.collectionId) }
+    if (opts.kind) args.kind = String(opts.kind)
+    if (opts.title) args.title = String(opts.title)
+    if (opts.subtitle) args.subtitle = String(opts.subtitle)
+    if (opts.thumb) args.thumb = String(opts.thumb)
+    if (opts.playlistId) args.playlistId = String(opts.playlistId)
+    if (Array.isArray(opts.tracks) && opts.tracks.length > 0) args.tracks = opts.tracks
+    rpc("offline.pin", args, function(ok, data, err) {
+      if (ok && data) root.applyOffline(data)
+      if (cb) cb(ok, data, err)
+    })
+  }
+
+  function unpinCollection(collectionId, cb) {
+    if (!collectionId) return
+    rpc("offline.unpin", { collectionId: String(collectionId) }, function(ok, data, err) {
+      if (ok && data) root.applyOffline(data)
+      if (cb) cb(ok, data, err)
+    })
+  }
+
+  function playOffline(collectionId, videoId, shuffle, cb) {
+    const args = { shuffle: !!shuffle }
+    if (collectionId) args.collectionId = String(collectionId)
+    if (videoId) args.videoId = String(videoId)
+    rpc("offline.play", args, cb)
+  }
+
+  function clearOfflineCache(cb) {
+    rpc("offline.clear", {}, function(ok, data, err) {
+      if (ok && data) root.applyOffline(data)
+      if (cb) cb(ok, data, err)
+    })
+  }
 
   function refreshAccountDetails(cb) {
     rpc("account.info", {}, function(ok, data, err) {

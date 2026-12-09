@@ -57,8 +57,34 @@ enum Sub {
     Events,
     /// Move the Swampbox PipeWire audio stream to a sink.
     AudioMove { sink: String },
+    /// Manage the offline audio cache (status, pin-liked, pin-current, play, clear).
+    Offline {
+        #[command(subcommand)]
+        action: OfflineSub,
+    },
     /// Stop the daemon and remove all local data, caches, and runtime files.
     Uninstall,
+}
+
+#[derive(Debug, Subcommand)]
+enum OfflineSub {
+    /// Show offline cache status and pinned collections.
+    Status,
+    /// Pin the currently playing track for offline playback.
+    PinCurrent,
+    /// Pin all Liked Songs for offline playback.
+    PinLiked,
+    /// Play cached offline tracks without network access.
+    Play {
+        /// Optional pinned collection ID (e.g. `liked` or playlist browse ID).
+        #[arg(long)]
+        collection: Option<String>,
+        /// Shuffle the offline queue.
+        #[arg(long)]
+        shuffle: bool,
+    },
+    /// Remove all cached offline tracks and pins.
+    Clear,
 }
 
 #[cfg(target_env = "gnu")]
@@ -205,6 +231,42 @@ async fn run(cmd: Sub, paths: Paths) -> Result<(), String> {
         Sub::AudioMove { sink } => {
             print_json(&rpc_call(&paths, "audio.move", json!({ "sink": sink })).await?)
         }
+        Sub::Offline { action } => match action {
+            OfflineSub::Status => print_json(&rpc_call(&paths, "offline.status", json!({})).await?),
+            OfflineSub::PinCurrent => {
+                let hello = rpc_call(&paths, "hello", json!({})).await?;
+                let vid = hello
+                    .pointer("/data/player/videoId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if vid.is_empty() {
+                    return Err("no track loaded".into());
+                }
+                print_json(&rpc_call(&paths, "offline.pin", json!({ "videoId": vid })).await?)
+            }
+            OfflineSub::PinLiked => print_json(
+                &rpc_call(
+                    &paths,
+                    "offline.pin",
+                    json!({ "collectionId": "liked", "kind": "liked", "title": "Liked Songs" }),
+                )
+                .await?,
+            ),
+            OfflineSub::Play {
+                collection,
+                shuffle,
+            } => {
+                let mut args = serde_json::Map::new();
+                if let Some(c) = collection {
+                    args.insert("collectionId".into(), Value::String(c));
+                }
+                if shuffle {
+                    args.insert("shuffle".into(), Value::Bool(true));
+                }
+                print_json(&rpc_call(&paths, "offline.play", Value::Object(args)).await?)
+            }
+            OfflineSub::Clear => print_json(&rpc_call(&paths, "offline.clear", json!({})).await?),
+        },
         Sub::Uninstall => run_uninstall(&paths).await,
     }
 }

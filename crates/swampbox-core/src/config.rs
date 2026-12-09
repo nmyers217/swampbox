@@ -18,6 +18,7 @@ pub struct Paths {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub art_cache_dir: PathBuf,
+    pub offline_cache_dir: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub profile_dir: PathBuf,
@@ -38,6 +39,7 @@ impl Paths {
         let data_dir = xdg_data.join(PLUGIN_ID);
         let cache_dir = env_path("SWAMPBOX_CACHE_DIR").unwrap_or_else(|| xdg_cache.join(PLUGIN_ID));
         let art_cache_dir = cache_dir.join("art");
+        let offline_cache_dir = cache_dir.join("offline");
         let state_dir = xdg_state.join(PLUGIN_ID);
         let runtime_dir =
             env_path("SWAMPBOX_RUNTIME_DIR").unwrap_or_else(|| xdg_runtime.join(PLUGIN_ID));
@@ -50,6 +52,7 @@ impl Paths {
             data_dir,
             cache_dir,
             art_cache_dir,
+            offline_cache_dir,
             state_dir,
             runtime_dir,
             profile_dir,
@@ -64,6 +67,7 @@ impl Paths {
             &self.data_dir,
             &self.cache_dir,
             &self.art_cache_dir,
+            &self.offline_cache_dir,
             &self.state_dir,
             &self.runtime_dir,
         ] {
@@ -79,6 +83,8 @@ pub struct DaemonTuning {
     pub signin_max_seconds: u64,
     pub art_cache_max_bytes: u64,
     pub art_fetch_concurrency: usize,
+    pub offline_cache_max_bytes: u64,
+    pub offline_download_concurrency: usize,
 }
 
 impl DaemonTuning {
@@ -88,6 +94,10 @@ impl DaemonTuning {
             signin_max_seconds: env_u64("SWAMPBOX_SIGNIN_MAX", 600, 10, 3600),
             art_cache_max_bytes: env_u64("SWAMPBOX_ART_CACHE_MB", 150, 10, 2000) * 1024 * 1024,
             art_fetch_concurrency: env_u64("SWAMPBOX_ART_CONCURRENCY", 4, 1, 16) as usize,
+            offline_cache_max_bytes: env_u64("SWAMPBOX_OFFLINE_CACHE_MB", 2048, 0, 102_400)
+                * 1024
+                * 1024,
+            offline_download_concurrency: env_u64("SWAMPBOX_OFFLINE_CONCURRENCY", 2, 1, 6) as usize,
         }
     }
 }

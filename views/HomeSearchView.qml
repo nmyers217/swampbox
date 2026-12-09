@@ -283,6 +283,7 @@ Item {
     // Results or Home shelves
     RowList {
       id: rowList
+      svc: root.svc
       width: parent.width
       height: Math.max(120, parent.height - y)
       rows: root.query !== "" ? root.searchRows : root.homeRows

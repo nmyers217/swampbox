@@ -74,6 +74,7 @@ Rectangle {
     const catSleep = SwampTheme.Strings.t("palette.cat.sleep")
     const catVis = SwampTheme.Strings.t("palette.cat.visualizer")
     const catApp = SwampTheme.Strings.t("palette.cat.appearance")
+    const catOffline = SwampTheme.Strings.t("palette.cat.offline")
     const catSettings = SwampTheme.Strings.t("palette.cat.settings")
 
     // ---- Playback ----
@@ -714,6 +715,75 @@ Rectangle {
         action: "clearCache",
         arg: ""
       })
+
+      // ---- Offline Caching ----
+      cmds.push({
+        id: "offline-open",
+        category: catOffline,
+        title: SwampTheme.Strings.t("palette.cmd.openOffline"),
+        subtitle: s.offlineTrackCount > 0
+          ? SwampTheme.Strings.t("offline.summary").arg(s.offlineTrackCount).arg(Model.formatBytes(s.offlineTotalBytes))
+          : "",
+        glyph: "download",
+        keywords: "offline cache downloaded local pinned library",
+        active: false,
+        action: "openTab",
+        arg: { tab: "library", sub: "offline" }
+      })
+      if (s.offlineTrackCount > 0) {
+        cmds.push({
+          id: "offline-play",
+          category: catOffline,
+          title: SwampTheme.Strings.t("palette.cmd.playOffline"),
+          subtitle: SwampTheme.Strings.t("offline.summary").arg(s.offlineTrackCount).arg(Model.formatBytes(s.offlineTotalBytes)),
+          glyph: "play",
+          keywords: "play offline local cached tracks",
+          active: false,
+          action: "playOffline",
+          arg: { shuffle: false }
+        })
+        cmds.push({
+          id: "offline-shuffle",
+          category: catOffline,
+          title: SwampTheme.Strings.t("palette.cmd.shuffleOffline"),
+          subtitle: SwampTheme.Strings.t("offline.summary").arg(s.offlineTrackCount).arg(Model.formatBytes(s.offlineTotalBytes)),
+          glyph: "shuffle",
+          keywords: "shuffle offline local cached tracks",
+          active: false,
+          action: "playOffline",
+          arg: { shuffle: true }
+        })
+      }
+      if (s.hasTrack && s.player && s.player.videoId) {
+        const curOff = s.isTrackOffline(s.player.videoId)
+        cmds.push({
+          id: "offline-pin-current",
+          category: catOffline,
+          title: curOff
+            ? SwampTheme.Strings.t("palette.cmd.unpinCurrentOffline")
+            : SwampTheme.Strings.t("palette.cmd.pinCurrentOffline"),
+          subtitle: s.trackTitle,
+          glyph: curOff ? "check" : "download",
+          keywords: "pin unpin save download offline current track song",
+          active: curOff,
+          action: curOff ? "unpinCurrentOffline" : "pinCurrentOffline",
+          arg: ""
+        })
+      }
+      if (s.signedIn) {
+        const likedOff = s.isCollectionPinned("liked")
+        cmds.push({
+          id: "offline-pin-liked",
+          category: catOffline,
+          title: SwampTheme.Strings.t("palette.cmd.pinLikedOffline"),
+          subtitle: likedOff ? SwampTheme.Strings.t("palette.state.active") : "",
+          glyph: likedOff ? "check" : "download",
+          keywords: "pin download liked songs offline cache",
+          active: likedOff,
+          action: "pinLikedOffline",
+          arg: ""
+        })
+      }
     }
 
     return cmds
@@ -779,6 +849,23 @@ Rectangle {
       root.feedback(SwampTheme.Strings.t("palette.toast.volume").arg(nextVol))
     } else if (act === "openTab") {
       root.openLibraryRequested(arg.tab || "home", arg.sub || "")
+    } else if (act === "playOffline" && s) {
+      s.playOffline("", "", !!(arg && arg.shuffle))
+      root.feedback(SwampTheme.Strings.t("palette.toast.playingOffline"))
+    } else if (act === "pinCurrentOffline" && s && s.player && s.player.videoId) {
+      s.pinTrack(s.player.videoId)
+      root.feedback(SwampTheme.Strings.t("palette.toast.pinnedOffline"))
+    } else if (act === "unpinCurrentOffline" && s && s.player && s.player.videoId) {
+      s.unpinTrack(s.player.videoId)
+      root.feedback(SwampTheme.Strings.t("palette.toast.unpinnedOffline"))
+    } else if (act === "pinLikedOffline" && s) {
+      s.pinCollection({
+        collectionId: "liked",
+        kind: "liked",
+        title: SwampTheme.Strings.t("library.tab.songs"),
+        playlistId: "LM"
+      })
+      root.feedback(SwampTheme.Strings.t("palette.toast.pinnedOffline"))
     } else if (act === "openMini") {
       root.openMiniRequested()
     } else if (act === "drawer") {
