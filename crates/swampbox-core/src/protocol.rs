@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::error::{Result, SwampboxError};
@@ -11,12 +11,30 @@ pub const BROWSE_ID: (usize, usize) = (1, 128);
 
 pub type JsonObj = Map<String, Value>;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcRequest {
     pub id: u64,
     pub op: String,
-    #[serde(default)]
     pub args: Value,
+}
+
+impl<'de> Deserialize<'de> for RpcRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| serde::de::Error::missing_field("id"))?;
+        let op = obj
+            .remove("op")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .ok_or_else(|| serde::de::Error::missing_field("op"))?;
+        let args = obj.remove("args").unwrap_or(Value::Null);
+        Ok(Self { id, op, args })
+    }
 }
 
 pub fn rpc_ok(id: u64, data: Value) -> Value {
@@ -36,10 +54,16 @@ pub fn rpc_err(id: u64, err: &SwampboxError) -> Value {
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ServerEvent {
     pub event: String,
     pub data: Value,
+}
+
+impl Serialize for ServerEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        json!({ "event": self.event, "data": self.data }).serialize(serializer)
+    }
 }
 
 impl ServerEvent {

@@ -1,7 +1,59 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value, json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
+macro_rules! string_enum {
+    ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+
+            pub fn parse_str(s: &str) -> Option<Self> {
+                match s {
+                    $($wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(deserializer)?;
+                Self::parse_str(&s)
+                    .ok_or_else(|| serde::de::Error::custom(format!("invalid {}: {s}", stringify!($name))))
+            }
+        }
+    };
+}
+
+fn j_str(obj: &Map<String, Value>, key: &str) -> String {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn j_bool(obj: &Map<String, Value>, key: &str, default: bool) -> bool {
+    obj.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn j_f64(obj: &Map<String, Value>, key: &str) -> f64 {
+    obj.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+fn j_u64(obj: &Map<String, Value>, key: &str, default: u64) -> u64 {
+    obj.get(key).and_then(Value::as_u64).unwrap_or(default)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EngineStatus {
     #[default]
     Stopped,
@@ -10,27 +62,41 @@ pub enum EngineStatus {
     Signin,
     Error,
 }
+string_enum!(EngineStatus {
+    Stopped => "stopped",
+    Starting => "starting",
+    Ready => "ready",
+    Signin => "signin",
+    Error => "error",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RepeatMode {
     #[default]
     None,
     All,
     One,
 }
+string_enum!(RepeatMode {
+    None => "NONE",
+    All => "ALL",
+    One => "ONE",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LikeStatus {
     Like,
     Dislike,
     #[default]
     Indifferent,
 }
+string_enum!(LikeStatus {
+    Like => "LIKE",
+    Dislike => "DISLIKE",
+    Indifferent => "INDIFFERENT",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportAction {
     Play,
     Pause,
@@ -38,9 +104,15 @@ pub enum TransportAction {
     Next,
     Previous,
 }
+string_enum!(TransportAction {
+    Play => "play",
+    Pause => "pause",
+    Toggle => "toggle",
+    Next => "next",
+    Previous => "previous",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibrarySection {
     Playlists,
     Songs,
@@ -48,16 +120,25 @@ pub enum LibrarySection {
     Artists,
     History,
 }
+string_enum!(LibrarySection {
+    Playlists => "playlists",
+    Songs => "songs",
+    Albums => "albums",
+    Artists => "artists",
+    History => "history",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueAddMode {
     Next,
     End,
 }
+string_enum!(QueueAddMode {
+    Next => "next",
+    End => "end",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchFilter {
     Songs,
     Videos,
@@ -65,9 +146,15 @@ pub enum SearchFilter {
     Artists,
     Playlists,
 }
+string_enum!(SearchFilter {
+    Songs => "songs",
+    Videos => "videos",
+    Albums => "albums",
+    Artists => "artists",
+    Playlists => "playlists",
+});
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct EngineSnapshot {
     pub status: EngineStatus,
     pub error: String,
@@ -76,8 +163,20 @@ pub struct EngineSnapshot {
     pub art_base_url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+impl Serialize for EngineSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json!({
+            "status": self.status,
+            "error": self.error,
+            "pid": self.pid,
+            "version": self.version,
+            "artBaseUrl": self.art_base_url,
+        })
+        .serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct AccountSnapshot {
     pub signed_in: bool,
     pub premium: bool,
@@ -87,8 +186,21 @@ pub struct AccountSnapshot {
     pub delegated_session_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default)]
+impl Serialize for AccountSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json!({
+            "signedIn": self.signed_in,
+            "premium": self.premium,
+            "name": self.name,
+            "email": self.email,
+            "avatar": self.avatar,
+            "delegatedSessionId": self.delegated_session_id,
+        })
+        .serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountChannel {
     pub name: String,
     pub handle: String,
@@ -97,21 +209,53 @@ pub struct AccountChannel {
     pub selected: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(default)]
+impl Serialize for AccountChannel {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json!({
+            "name": self.name,
+            "handle": self.handle,
+            "avatar": self.avatar,
+            "pageId": self.page_id,
+            "selected": self.selected,
+        })
+        .serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackRef {
     pub name: String,
     pub id: String,
+}
+
+impl TrackRef {
+    fn from_obj(obj: &Map<String, Value>) -> Self {
+        Self {
+            name: j_str(obj, "name"),
+            id: j_str(obj, "id"),
+        }
+    }
+}
+
+impl Serialize for TrackRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json!({ "name": self.name, "id": self.id }).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrackRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let obj = Map::<String, Value>::deserialize(deserializer)?;
+        Ok(Self::from_obj(&obj))
+    }
 }
 
 fn default_track_kind() -> String {
     "song".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Track {
-    #[serde(default = "default_track_kind")]
     pub kind: String,
     pub video_id: String,
     pub title: String,
@@ -121,10 +265,8 @@ pub struct Track {
     pub thumb: String,
     pub playlist_id: String,
     pub params: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub like_status: Option<String>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra: Map<String, Value>,
 }
 
 impl Default for Track {
@@ -140,13 +282,114 @@ impl Default for Track {
             playlist_id: String::new(),
             params: String::new(),
             like_status: None,
-            extra: serde_json::Map::new(),
+            extra: Map::new(),
         }
     }
 }
 
+impl Serialize for Track {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = Map::with_capacity(10 + self.extra.len());
+        map.insert("kind".into(), Value::String(self.kind.clone()));
+        map.insert("videoId".into(), Value::String(self.video_id.clone()));
+        map.insert("title".into(), Value::String(self.title.clone()));
+        map.insert(
+            "artists".into(),
+            Value::Array(
+                self.artists
+                    .iter()
+                    .map(|a| json!({ "name": a.name, "id": a.id }))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "album".into(),
+            self.album
+                .as_ref()
+                .map_or(Value::Null, |a| json!({ "name": a.name, "id": a.id })),
+        );
+        map.insert("duration".into(), json!(self.duration));
+        map.insert("thumb".into(), Value::String(self.thumb.clone()));
+        map.insert("playlistId".into(), Value::String(self.playlist_id.clone()));
+        map.insert("params".into(), Value::String(self.params.clone()));
+        if let Some(like) = &self.like_status {
+            map.insert("likeStatus".into(), Value::String(like.clone()));
+        }
+        for (k, v) in &self.extra {
+            map.insert(k.clone(), v.clone());
+        }
+        Value::Object(map).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Track {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let kind = obj
+            .remove("kind")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(default_track_kind);
+        let video_id = obj
+            .remove("videoId")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let title = obj
+            .remove("title")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let artists = obj
+            .remove("artists")
+            .and_then(|v| match v {
+                Value::Array(arr) => Some(
+                    arr.iter()
+                        .filter_map(Value::as_object)
+                        .map(TrackRef::from_obj)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let album = obj
+            .remove("album")
+            .and_then(|v| v.as_object().map(TrackRef::from_obj));
+        let duration = obj
+            .remove("duration")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let thumb = obj
+            .remove("thumb")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let playlist_id = obj
+            .remove("playlistId")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let params = obj
+            .remove("params")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let like_status = obj
+            .remove("likeStatus")
+            .and_then(|v| v.as_str().map(str::to_string));
+
+        Ok(Self {
+            kind,
+            video_id,
+            title,
+            artists,
+            album,
+            duration,
+            thumb,
+            playlist_id,
+            params,
+            like_status,
+            extra: obj,
+        })
+    }
+}
+
 impl Track {
-    pub fn from_value(value: serde_json::Value) -> Option<Self> {
+    pub fn from_value(value: Value) -> Option<Self> {
         let track: Self = serde_json::from_value(value).ok()?;
         (!track.video_id.is_empty()).then_some(track)
     }
@@ -173,8 +416,7 @@ impl Track {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EqConfig {
     pub enabled: bool,
     pub bands: [f64; 10],
@@ -182,39 +424,47 @@ pub struct EqConfig {
     pub loudness: bool,
 }
 
-const fn default_true() -> bool {
-    true
+impl Serialize for EqConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json!({
+            "enabled": self.enabled,
+            "bands": self.bands.as_slice(),
+            "preamp": self.preamp,
+            "loudness": self.loudness,
+        })
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EqConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let obj = Map::<String, Value>::deserialize(deserializer)?;
+        let mut bands = [0.0; 10];
+        if let Some(arr) = obj.get("bands").and_then(Value::as_array) {
+            for (dst, src) in bands.iter_mut().zip(arr.iter()) {
+                *dst = src.as_f64().unwrap_or(0.0);
+            }
+        }
+        Ok(Self {
+            enabled: j_bool(&obj, "enabled", false),
+            bands,
+            preamp: j_f64(&obj, "preamp"),
+            loudness: j_bool(&obj, "loudness", false),
+        })
+    }
 }
 
 const fn default_offline_max_mb() -> u64 {
     2048
 }
 
-fn de_start_volume<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<u8>, D::Error> {
-    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(match val {
-        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v.min(100) as u8),
-        Some(serde_json::Value::String(s)) => s.trim().parse::<u8>().ok().map(|v| v.min(100)),
-        _ => None,
-    })
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartConfig {
-    #[serde(default, deserialize_with = "de_start_volume")]
     pub start_volume: Option<u8>,
-    #[serde(default)]
     pub browser: String,
-    #[serde(default = "default_true")]
     pub normalize_loudness: bool,
-    #[serde(default)]
     pub crossfade_secs: u8,
-    #[serde(default)]
     pub trim_silence: bool,
-    #[serde(default = "default_offline_max_mb")]
     pub offline_max_mb: u64,
 }
 
@@ -228,6 +478,26 @@ impl Default for StartConfig {
             trim_silence: false,
             offline_max_mb: default_offline_max_mb(),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for StartConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let obj = Map::<String, Value>::deserialize(deserializer)?;
+        let start_volume = match obj.get("startVolume") {
+            Some(Value::Number(n)) => n.as_u64().map(|v| v.min(100) as u8),
+            Some(Value::String(s)) => s.trim().parse::<u8>().ok().map(|v| v.min(100)),
+            _ => None,
+        };
+        let crossfade_secs = j_u64(&obj, "crossfadeSecs", 0).min(u64::from(u8::MAX)) as u8;
+        Ok(Self {
+            start_volume,
+            browser: j_str(&obj, "browser"),
+            normalize_loudness: j_bool(&obj, "normalizeLoudness", true),
+            crossfade_secs,
+            trim_silence: j_bool(&obj, "trimSilence", false),
+            offline_max_mb: j_u64(&obj, "offlineMaxMb", default_offline_max_mb()),
+        })
     }
 }
 

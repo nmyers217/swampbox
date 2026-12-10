@@ -33,7 +33,7 @@ doc_markdown = "allow"
 libc = "0.2"
 log = "0.4"
 rquickjs-sys = { version = "0.15", features = ["disable-assertions"] }
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", default-features = false, features = ["std"] }
 serde_json = "1.0"
 tokio = { version = "1.44", features = ["io-util", "net", "rt", "sync", "time"] }
 

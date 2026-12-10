@@ -1,7 +1,8 @@
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+use serde_json::json;
 
 use super::ring::SpscRing;
 
@@ -80,10 +81,20 @@ impl VisualizerTap {
 }
 
 /// Compact visualizer snapshot serialized over Unix socket IPC (~200 bytes JSON).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisualizerFrame {
     pub bars: [u8; SPECTRUM_BARS],
     pub wave: [u8; WAVE_POINTS],
+}
+
+impl Serialize for VisualizerFrame {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json!({
+            "bars": self.bars.as_slice(),
+            "wave": self.wave.as_slice(),
+        })
+        .serialize(serializer)
+    }
 }
 
 impl VisualizerFrame {

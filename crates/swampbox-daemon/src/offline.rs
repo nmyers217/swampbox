@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use log::{debug, info, warn};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value, json};
 use swampbox_core::error::{Result, SwampboxError};
 use swampbox_core::model::Track;
 use swampbox_core::protocol::ServerEvent;
@@ -22,8 +22,7 @@ use crate::stream::{ResolvedStream, StreamResolver};
 const INDEX_VERSION: u32 = 1;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct OfflineTrackEntry {
     pub track: Track,
     pub file_name: String,
@@ -33,35 +32,190 @@ pub struct OfflineTrackEntry {
     pub duration_secs: f64,
     pub loudness_db: Option<f64>,
     pub downloaded_at_ms: u64,
-    #[serde(default)]
     pub pinned_direct: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl Serialize for OfflineTrackEntry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        json!({
+            "track": self.track,
+            "fileName": self.file_name,
+            "sizeBytes": self.size_bytes,
+            "mime": self.mime,
+            "itag": self.itag,
+            "durationSecs": self.duration_secs,
+            "loudnessDb": self.loudness_db,
+            "downloadedAtMs": self.downloaded_at_ms,
+            "pinnedDirect": self.pinned_direct,
+        })
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OfflineTrackEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let track: Track = obj
+            .remove("track")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .ok_or_else(|| serde::de::Error::missing_field("track"))?;
+        let file_name = obj
+            .get("fileName")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("fileName"))?
+            .to_string();
+        let size_bytes = obj.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
+        let mime = obj
+            .get("mime")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let itag = obj.get("itag").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let duration_secs = obj
+            .get("durationSecs")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let loudness_db = obj.get("loudnessDb").and_then(Value::as_f64);
+        let downloaded_at_ms = obj
+            .get("downloadedAtMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let pinned_direct = obj
+            .get("pinnedDirect")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(Self {
+            track,
+            file_name,
+            size_bytes,
+            mime,
+            itag,
+            duration_secs,
+            loudness_db,
+            downloaded_at_ms,
+            pinned_direct,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PinnedCollection {
     pub id: String,
     pub kind: String,
     pub title: String,
-    #[serde(default)]
     pub subtitle: String,
-    #[serde(default)]
     pub thumb: String,
-    #[serde(default)]
     pub playlist_id: String,
-    #[serde(default)]
     pub track_ids: Vec<String>,
     pub pinned_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl Serialize for PinnedCollection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "thumb": self.thumb,
+            "playlistId": self.playlist_id,
+            "trackIds": self.track_ids,
+            "pinnedAtMs": self.pinned_at_ms,
+        })
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PinnedCollection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("id"))?
+            .to_string();
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let subtitle = obj
+            .get("subtitle")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let thumb = obj
+            .get("thumb")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let playlist_id = obj
+            .get("playlistId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let track_ids = obj
+            .remove("trackIds")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let pinned_at_ms = obj.get("pinnedAtMs").and_then(Value::as_u64).unwrap_or(0);
+        Ok(Self {
+            id,
+            kind,
+            title,
+            subtitle,
+            thumb,
+            playlist_id,
+            track_ids,
+            pinned_at_ms,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 struct OfflineIndex {
     version: u32,
-    #[serde(default)]
     tracks: HashMap<String, OfflineTrackEntry>,
-    #[serde(default)]
     collections: HashMap<String, PinnedCollection>,
+}
+
+impl Serialize for OfflineIndex {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        json!({
+            "version": self.version,
+            "tracks": self.tracks,
+            "collections": self.collections,
+        })
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OfflineIndex {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let version = obj
+            .get("version")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(INDEX_VERSION)) as u32;
+        let tracks = obj
+            .remove("tracks")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let collections = obj
+            .remove("collections")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(Self {
+            version,
+            tracks,
+            collections,
+        })
+    }
 }
 
 impl Default for OfflineIndex {

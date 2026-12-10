@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 
 use log::info;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value, json};
 use swampbox_core::model::{AccountSnapshot, EqConfig, RepeatMode, Track};
 use swampbox_core::{now_ms, write_json_0600};
 
 use super::EngineController;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct PersistedPlayback {
     account_key: String,
     queue_items: Vec<Track>,
@@ -19,6 +20,72 @@ struct PersistedPlayback {
     repeat: RepeatMode,
     shuffled: bool,
     eq: EqConfig,
+}
+
+impl Serialize for PersistedPlayback {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json!({
+            "account_key": self.account_key,
+            "queue_items": self.queue_items,
+            "queue_index": self.queue_index,
+            "position": self.position,
+            "duration": self.duration,
+            "volume": self.volume,
+            "muted": self.muted,
+            "repeat": self.repeat,
+            "shuffled": self.shuffled,
+            "eq": self.eq,
+        })
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PersistedPlayback {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let account_key = obj
+            .get("account_key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("account_key"))?
+            .to_string();
+        let queue_items: Vec<Track> = obj
+            .remove("queue_items")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let queue_index = obj.get("queue_index").and_then(Value::as_i64).unwrap_or(-1);
+        let position = obj.get("position").and_then(Value::as_f64).unwrap_or(0.0);
+        let duration = obj.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+        let volume = obj
+            .get("volume")
+            .and_then(Value::as_u64)
+            .map_or(80, |v| v.min(100) as u8);
+        let muted = obj.get("muted").and_then(Value::as_bool).unwrap_or(false);
+        let repeat = obj
+            .get("repeat")
+            .and_then(Value::as_str)
+            .and_then(RepeatMode::parse_str)
+            .unwrap_or_default();
+        let shuffled = obj
+            .get("shuffled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let eq = obj
+            .remove("eq")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(Self {
+            account_key,
+            queue_items,
+            queue_index,
+            position,
+            duration,
+            volume,
+            muted,
+            repeat,
+            shuffled,
+            eq,
+        })
+    }
 }
 
 fn account_key(acct: &AccountSnapshot) -> String {

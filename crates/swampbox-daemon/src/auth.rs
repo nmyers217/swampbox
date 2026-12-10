@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::http::{HttpClient, HttpRequest, HttpResponse};
 use log::{debug, info, warn};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::{now_ms, sha1_hex, write_json_0600};
 use tokio::sync::{RwLock, oneshot};
@@ -21,23 +21,91 @@ pub const YTM_ORIGIN: &str = "https://music.youtube.com";
 const GOOGLE_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 pub const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedCookie {
     pub name: String,
     pub value: String,
     pub domain: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+impl Serialize for SavedCookie {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        json!({
+            "name": self.name,
+            "value": self.value,
+            "domain": self.domain,
+        })
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedCookie {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let obj = Map::<String, Value>::deserialize(deserializer)?;
+        Ok(Self {
+            name: obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            value: obj
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            domain: obj
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SavedSession {
-    #[serde(default)]
     pub cookies: Vec<SavedCookie>,
-    #[serde(default)]
     pub page_id: Option<String>,
-    #[serde(default = "default_auth_user")]
     pub auth_user: String,
-    #[serde(default)]
     pub visitor_data: Option<String>,
+}
+
+impl Serialize for SavedSession {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        json!({
+            "cookies": self.cookies,
+            "page_id": self.page_id,
+            "auth_user": self.auth_user,
+            "visitor_data": self.visitor_data,
+        })
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedSession {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let cookies = obj
+            .remove("cookies")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let page_id = obj
+            .remove("page_id")
+            .and_then(|v| v.as_str().map(str::to_string));
+        let auth_user = obj
+            .remove("auth_user")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(default_auth_user);
+        let visitor_data = obj
+            .remove("visitor_data")
+            .and_then(|v| v.as_str().map(str::to_string));
+        Ok(Self {
+            cookies,
+            page_id,
+            auth_user,
+            visitor_data,
+        })
+    }
 }
 
 fn default_auth_user() -> String {
