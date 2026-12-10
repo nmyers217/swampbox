@@ -323,7 +323,7 @@ static void test_server_rpc_events_and_hypr(void) {
     char *r2 = sb_cli_rpc_raw(&st.paths, "does.not.exist", "{}", cerr, sizeof(cerr));
     assert(r2 != NULL);
     assert(strstr(r2, "\"ok\":false") != NULL);
-    assert(strstr(r2, "\"code\":\"unknown-op\"") != NULL);
+    assert(strstr(r2, "\"error\":\"unknown-op\"") != NULL);
     free(r2);
 
     /* 3. Persistent subscriber tests: visualizer filter + Hyprland reload + oversized line */
@@ -358,7 +358,7 @@ static void test_server_rpc_events_and_hypr(void) {
     const char *bad_json = "{not valid json\n";
     assert(write(cfd, bad_json, strlen(bad_json)) == (ssize_t)strlen(bad_json));
     assert(getline(&line, &lcap, cfp) > 0);
-    assert(strstr(line, "\"code\":\"bad-args\"") != NULL);
+    assert(strstr(line, "\"error\":\"bad-args\"") != NULL);
 
     /* Send oversized (> 1 MiB) line -> rejected cleanly with bad-args */
     size_t big_len = SB_MAX_RPC_LINE_BYTES + 64;

@@ -92,7 +92,13 @@ LIB_SRCS := \
 	src/audio/pw.c \
 	src/audio/player.c \
 	src/desktop/hypr.c \
+	src/desktop/audio_ctl.c \
+	src/desktop/mpris.c \
+	src/app/queue.c \
+	src/app/persist.c \
+	src/app/offline.c \
 	src/app/server.c \
+	src/app/engine.c \
 	src/app/cli.c
 
 MAIN_SRC := src/main.c

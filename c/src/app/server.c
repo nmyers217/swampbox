@@ -16,6 +16,7 @@
 typedef struct sb_client {
     struct sb_client *next;
     sb_server_t *srv;
+    uint64_t client_id;
     int fd;
     bool viz_subscribed;
     bool discarding_line;
@@ -31,6 +32,7 @@ struct sb_server {
     int listen_fd;
     sb_server_opts_t opts;
     sb_client_t *clients;
+    uint64_t next_client_id;
     size_t client_count;
     size_t viz_count;
     sb_hypr_watcher_t *hypr;
@@ -63,6 +65,14 @@ static void client_close(sb_client_t *c) {
     free(c);
 }
 
+static sb_client_t *find_client(sb_server_t *srv, uint64_t client_id) {
+    if (!srv || client_id == 0) return NULL;
+    for (sb_client_t *c = srv->clients; c; c = c->next) {
+        if (c->client_id == client_id) return c;
+    }
+    return NULL;
+}
+
 static bool client_flush_tx(sb_client_t *c) {
     while (c->tx_off < c->tx.len) {
         ssize_t w = send(c->fd, c->tx.data + c->tx_off, c->tx.len - c->tx_off, MSG_NOSIGNAL);
@@ -90,7 +100,6 @@ static bool client_queue_line(sb_client_t *c, const char *line, size_t len, bool
         SB_DEBUG("server", "dropping slow event subscriber");
         return false;
     }
-    /* Compact consumed prefix before appending if needed. */
     if (c->tx_off > 0 && c->tx_off == c->tx.len) {
         c->tx.len = 0;
         c->tx_off = 0;
@@ -114,14 +123,13 @@ static void send_rpc_err(sb_client_t *c, uint64_t id, const sb_err_t *err) {
     sb_jw_obj_begin(&jw);
     sb_jw_kv_u64(&jw, "id", id);
     sb_jw_kv_bool(&jw, "ok", false);
-    sb_jw_key(&jw, "error");
-    sb_jw_obj_begin(&jw);
-    sb_jw_kv_str(&jw, "code", sb_err_code_str(err->code));
-    sb_jw_kv_str(&jw, "message", err->message);
-    sb_jw_obj_end(&jw);
+    sb_jw_kv_str(&jw, "error", sb_err_code_str(err ? err->code : SB_ERR_INTERNAL));
+    sb_jw_kv_str(&jw, "message", (err && err->message[0]) ? err->message : "internal error");
     sb_jw_obj_end(&jw);
     if (out.data) {
-        (void)client_queue_line(c, out.data, out.len, false);
+        if (!client_queue_line(c, out.data, out.len, false)) {
+            client_close(c);
+        }
     }
     sb_buf_free(&out);
 }
@@ -143,12 +151,28 @@ static void send_rpc_ok(sb_client_t *c, uint64_t id, const char *data_json, size
     }
     sb_jw_obj_end(&jw);
     if (out.data) {
-        (void)client_queue_line(c, out.data, out.len, false);
+        if (!client_queue_line(c, out.data, out.len, false)) {
+            client_close(c);
+        }
     }
     sb_buf_free(&out);
 }
 
-static void handle_rpc_line(sb_client_t *c, const char *line, size_t len) {
+void sb_server_reply_ok(sb_server_t *srv, uint64_t client_id, uint64_t req_id,
+                        const char *data_json, size_t data_len) {
+    sb_client_t *c = find_client(srv, client_id);
+    if (!c) return;
+    send_rpc_ok(c, req_id, data_json, data_len);
+}
+
+void sb_server_reply_err(sb_server_t *srv, uint64_t client_id, uint64_t req_id,
+                         const sb_err_t *err) {
+    sb_client_t *c = find_client(srv, client_id);
+    if (!c) return;
+    send_rpc_err(c, req_id, err);
+}
+
+static bool handle_rpc_line(sb_client_t *c, const char *line, size_t len) {
     while (len > 0 && (line[0] == ' ' || line[0] == '\t' || line[0] == '\r')) {
         line++;
         len--;
@@ -156,7 +180,10 @@ static void handle_rpc_line(sb_client_t *c, const char *line, size_t len) {
     while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t' || line[len - 1] == '\r')) {
         len--;
     }
-    if (len == 0) return;
+    if (len == 0) return true;
+
+    uint64_t cid = c->client_id;
+    sb_server_t *srv = c->srv;
 
     sb_arena_t arena;
     sb_arena_init(&arena, 4096);
@@ -168,7 +195,7 @@ static void handle_rpc_line(sb_client_t *c, const char *line, size_t len) {
                    parse_err[0] ? parse_err : "expected object");
         send_rpc_err(c, 0, &err);
         sb_arena_free(&arena);
-        return;
+        return find_client(srv, cid) != NULL;
     }
 
     uint64_t id = 0;
@@ -180,7 +207,7 @@ static void handle_rpc_line(sb_client_t *c, const char *line, size_t len) {
         sb_err_set(&err, SB_ERR_BAD_ARGS, "missing required 'id' or 'op' field");
         send_rpc_err(c, id, &err);
         sb_arena_free(&arena);
-        return;
+        return find_client(srv, cid) != NULL;
     }
 
     const sb_json_t *args = sb_json_obj_get(req, "args");
@@ -189,16 +216,16 @@ static void handle_rpc_line(sb_client_t *c, const char *line, size_t len) {
         sb_err_set(&err, SB_ERR_BAD_ARGS, "args must be a JSON object");
         send_rpc_err(c, id, &err);
         sb_arena_free(&arena);
-        return;
+        return find_client(srv, cid) != NULL;
     }
 
     if (strcmp(op, "bridge.quit") == 0) {
         static const char quit_json[] = "{\"quitting\":true}";
         send_rpc_ok(c, id, quit_json, sizeof(quit_json) - 1);
         SB_INFO("server", "bridge.quit requested — shutting down");
-        sb_loop_stop(c->srv->loop);
+        sb_loop_stop(srv->loop);
         sb_arena_free(&arena);
-        return;
+        return false;
     }
 
     if (strcmp(op, "visualizer.subscribe") == 0) {
@@ -210,50 +237,60 @@ static void handle_rpc_line(sb_client_t *c, const char *line, size_t len) {
                 sb_err_set(&err, SB_ERR_BAD_ARGS, "enabled must be a boolean");
                 send_rpc_err(c, id, &err);
                 sb_arena_free(&arena);
-                return;
+                return find_client(srv, cid) != NULL;
             }
         }
         bool prev = c->viz_subscribed;
         c->viz_subscribed = enabled;
         if (enabled && !prev) {
-            c->srv->viz_count++;
-            if (c->srv->opts.on_viz_change) {
-                c->srv->opts.on_viz_change(c->srv->viz_count, c->srv->opts.ud);
+            srv->viz_count++;
+            if (srv->opts.on_viz_change) {
+                srv->opts.on_viz_change(srv->viz_count, srv->opts.ud);
             }
         } else if (!enabled && prev) {
-            if (c->srv->viz_count > 0) c->srv->viz_count--;
-            if (c->srv->opts.on_viz_change) {
-                c->srv->opts.on_viz_change(c->srv->viz_count, c->srv->opts.ud);
+            if (srv->viz_count > 0) srv->viz_count--;
+            if (srv->opts.on_viz_change) {
+                srv->opts.on_viz_change(srv->viz_count, srv->opts.ud);
             }
         }
         char data[48];
         int dn = snprintf(data, sizeof(data), "{\"subscribed\":%s}", enabled ? "true" : "false");
         send_rpc_ok(c, id, data, dn > 0 ? (size_t)dn : 0);
         sb_arena_free(&arena);
-        return;
+        return find_client(srv, cid) != NULL;
     }
 
     sb_err_t err;
     sb_err_clear(&err);
     sb_buf_t data_out;
     sb_buf_init(&data_out);
-    bool handled = false;
-    if (c->srv->opts.on_rpc) {
-        handled = c->srv->opts.on_rpc(op, args, &data_out, &err, c->srv->opts.ud);
+    int rc = SB_RPC_ERR;
+
+    if (srv->opts.on_rpc_async) {
+        rc = srv->opts.on_rpc_async(srv, cid, id, op, args, &data_out, &err, srv->opts.ud);
+    } else if (srv->opts.on_rpc) {
+        rc = srv->opts.on_rpc(op, args, &data_out, &err, srv->opts.ud) ? SB_RPC_OK : SB_RPC_ERR;
     } else {
         sb_err_set(&err, SB_ERR_UNKNOWN_OP, "unknown op: %s", op);
     }
 
-    if (handled) {
-        send_rpc_ok(c, id, data_out.data, data_out.len);
-    } else {
+    if (rc == SB_RPC_OK) {
+        if (find_client(srv, cid)) {
+            send_rpc_ok(c, id, data_out.data, data_out.len);
+        }
+    } else if (rc == SB_RPC_ERR) {
         if (err.code == SB_OK) {
             sb_err_set(&err, SB_ERR_INTERNAL, "op failed");
         }
-        send_rpc_err(c, id, &err);
+        if (find_client(srv, cid)) {
+            send_rpc_err(c, id, &err);
+        }
     }
+    /* SB_RPC_DEFERRED: reply will arrive asynchronously via sb_server_reply_ok/err. */
+
     sb_buf_free(&data_out);
     sb_arena_free(&arena);
+    return find_client(srv, cid) != NULL;
 }
 
 static void on_client_event(sb_loop_t *loop, int fd, uint32_t events, void *ud) {
@@ -282,14 +319,20 @@ static void on_client_event(sb_loop_t *loop, int fd, uint32_t events, void *ud) 
                             c->discarding_line = false;
                             sb_err_t err;
                             sb_err_set(&err, SB_ERR_BAD_ARGS, "request exceeds 1 MiB limit");
+                            uint64_t cid = c->client_id;
+                            sb_server_t *srv = c->srv;
                             send_rpc_err(c, 0, &err);
+                            if (!find_client(srv, cid)) return;
                         }
                     } else if (c->rx.len + chunk > SB_MAX_RPC_LINE_BYTES) {
                         sb_buf_clear(&c->rx);
                         if (nl) {
                             sb_err_t err;
                             sb_err_set(&err, SB_ERR_BAD_ARGS, "request exceeds 1 MiB limit");
+                            uint64_t cid = c->client_id;
+                            sb_server_t *srv = c->srv;
                             send_rpc_err(c, 0, &err);
+                            if (!find_client(srv, cid)) return;
                         } else {
                             c->discarding_line = true;
                         }
@@ -299,7 +342,8 @@ static void on_client_event(sb_loop_t *loop, int fd, uint32_t events, void *ud) 
                             return;
                         }
                         if (nl) {
-                            handle_rpc_line(c, c->rx.data ? c->rx.data : "", c->rx.len);
+                            bool alive = handle_rpc_line(c, c->rx.data ? c->rx.data : "", c->rx.len);
+                            if (!alive) return;
                             sb_buf_clear(&c->rx);
                             if (!sb_loop_is_running(c->srv->loop)) {
                                 return;
@@ -339,6 +383,7 @@ static void on_accept(sb_loop_t *loop, int listen_fd, uint32_t events, void *ud)
             return;
         }
         c->srv = srv;
+        c->client_id = ++srv->next_client_id;
         c->fd = cfd;
         sb_buf_init(&c->rx);
         sb_buf_init(&c->tx);
@@ -497,28 +542,4 @@ size_t sb_server_client_count(const sb_server_t *srv) {
 
 size_t sb_server_viz_subscribers(const sb_server_t *srv) {
     return srv ? srv->viz_count : 0;
-}
-
-int sb_run_daemon(const sb_paths_t *paths, const sb_tuning_t *tuning) {
-    (void)tuning;
-    sb_loop_t *loop = sb_loop_new(true);
-    if (!loop) {
-        SB_ERR("daemon", "failed to create epoll loop");
-        return 1;
-    }
-
-    sb_err_t err;
-    sb_err_clear(&err);
-    sb_server_t *srv = sb_server_start(loop, paths, NULL, &err);
-    if (!srv) {
-        SB_ERR("daemon", "%s: %s", sb_err_code_str(err.code), err.message);
-        sb_loop_free(loop);
-        return 1;
-    }
-
-    sb_trim_heap();
-    int rc = sb_loop_run(loop);
-    sb_server_free(srv);
-    sb_loop_free(loop);
-    return rc == 0 ? 0 : 1;
 }
