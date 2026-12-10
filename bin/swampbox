@@ -8,10 +8,36 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ogremagi.swampbox"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ogremagi.swampbox"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/swampbox-runtime-$(id -u)}/ogremagi.swampbox"
 BIN_DIR="$DATA_DIR/bin"
 BIN="$BIN_DIR/swampbox"
 STAMP="$BIN_DIR/.rev"
 LOCK="$CACHE_DIR/build.lock"
+
+# Never download or compile the binary just to uninstall.
+if [ "${1:-}" = "uninstall" ]; then
+  if [ -x "$BIN" ]; then
+    exec "$BIN" "$@"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop ogremagi-swampbox-engine >/dev/null 2>&1 || true
+    systemctl --user reset-failed ogremagi-swampbox-engine >/dev/null 2>&1 || true
+  fi
+  for dir in "$DATA_DIR" "$CACHE_DIR" "$RUNTIME_DIR"; do
+    if [ -e "$dir" ]; then
+      rm -rf "$dir"
+      echo "removed $dir"
+    fi
+  done
+  cat <<'EOF'
+
+Swampbox daemon stopped and local data/caches removed.
+To finish removing the Omarchy plugin, run:
+  omarchy plugin remove ogremagi.swampbox
+  omarchy restart shell
+EOF
+  exit 0
+fi
 
 c_source_hash() {
   (
@@ -113,6 +139,7 @@ try_download_prebuilt() {
     install -Dm755 "$tmp_dir/swampbox" "$BIN.tmp"
     mv -f "$BIN.tmp" "$BIN"
     printf '%s' "$WANT_REV" > "$STAMP"
+    rm -rf "$CACHE_DIR/cargo-target" "$CACHE_DIR/c-build"
     echo "swampbox: installed prebuilt v$version binary." >&2
   )
 }
@@ -151,6 +178,7 @@ if ! try_download_prebuilt; then
   install -Dm755 "$BUILD_DIR/release/swampbox" "$BIN.tmp"
   mv -f "$BIN.tmp" "$BIN"
   printf '%s' "$WANT_REV" > "$STAMP"
+  rm -rf "$CACHE_DIR/cargo-target"
 fi
 
 exec 9>&-

@@ -461,6 +461,7 @@ Item {
   property int _nextReqId: 1
   property var _callbacks: ({})
   property bool _daemonSpawnAttempted: false
+  property bool _daemonUpgradeRequested: false
   property bool startingDaemon: false
 
   Timer {
@@ -519,7 +520,7 @@ Item {
     Quickshell.execDetached([
       "/usr/bin/bash",
       "-lc",
-      "systemctl --user reset-failed ogremagi-swampbox-engine >/dev/null 2>&1 || true; exec systemd-run --user --unit=ogremagi-swampbox-engine --collect --quiet \"$1\" daemon",
+      "i=0; while [ \"$i\" -lt 20 ] && [ \"$(systemctl --user is-active ogremagi-swampbox-engine 2>/dev/null || true)\" = \"deactivating\" ]; do sleep 0.1; i=$((i+1)); done; systemctl --user reset-failed ogremagi-swampbox-engine >/dev/null 2>&1 || true; exec systemd-run --user --unit=ogremagi-swampbox-engine --collect --quiet \"$1\" daemon",
       "swampbox-launch",
       root.binPath
     ])
@@ -542,6 +543,22 @@ Item {
   function sendHello() {
     rpc("hello", {}, function(ok, data) {
       if (!ok || !data) return
+      const engVer = data.engine && data.engine.version ? String(data.engine.version).replace(/-native$/, "") : ""
+      if (engVer && engVer !== Model.CODE_VERSION && !root._daemonUpgradeRequested) {
+        root._daemonUpgradeRequested = true
+        root._daemonSpawnAttempted = true
+        root.startingDaemon = true
+        spawnCooldownTimer.restart()
+        rpc("bridge.quit", {})
+        Quickshell.execDetached([
+          "/usr/bin/bash",
+          "-lc",
+          "systemctl --user stop ogremagi-swampbox-engine >/dev/null 2>&1 || true; systemctl --user reset-failed ogremagi-swampbox-engine >/dev/null 2>&1 || true; exec systemd-run --user --unit=ogremagi-swampbox-engine --collect --quiet \"$1\" daemon",
+          "swampbox-upgrade",
+          root.binPath
+        ])
+        return
+      }
       if (data.artBaseUrl) root.artBaseUrl = String(data.artBaseUrl)
       if (data.engine) root.engine = data.engine
       if (data.account) root.account = data.account

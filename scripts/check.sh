@@ -5,10 +5,16 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
-echo "==> C11 release build + ASan/UBSan/LSan test suite"
-make -C "$ROOT/c" -j"$JOBS" test release
+echo "==> Shell syntax check"
+bash -n "$ROOT/bin/swampbox" "$ROOT"/scripts/*.sh
 
-echo "==> node --test (model)"
+echo "==> C11 ASan/UBSan/LSan test suite"
+make -C "$ROOT/c" -j"$JOBS" test
+
+echo "==> C11 release build + release test suite"
+make -C "$ROOT/c" -j"$JOBS" release test-rel
+
+echo "==> node --test (model & launcher)"
 node --test lib/tests/*.test.mjs
 
 echo "==> qmllint (syntax, local imports, & strict missing-property checks)"

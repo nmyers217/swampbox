@@ -38,12 +38,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential musl-tools
 
-      - name: Build static musl release binary & run ASan/UBSan/LSan + static musl test suites
-        run: make -C c -j"$(nproc)" test release test-rel
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check shell scripts & run JS model/launcher tests
+        run: |
+          bash -n bin/swampbox scripts/*.sh
+          node --test lib/tests/*.test.mjs
+
+      - name: Run C11 ASan/UBSan/LSan test suite
+        run: make -C c -j"$(nproc)" test
+
+      - name: Build static musl release binary & run static musl test suite
+        run: make -C c -j"$(nproc)" release test-rel
 
       - name: Smoke-test static binary and package release assets
         run: |
-          ./c/build/release/swampbox --version
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          ACTUAL_VER="$(./c/build/release/swampbox --version)"
+          echo "$ACTUAL_VER"
+          if [ "$ACTUAL_VER" != "swampbox $TAG_VER" ]; then
+            echo "Binary version mismatch: got '$ACTUAL_VER', expected 'swampbox $TAG_VER'" >&2
+            exit 1
+          fi
           if (ldd ./c/build/release/swampbox 2>&1 || true) | grep -q 'not a dynamic executable\|statically linked'; then
             echo "Verified: true static binary (0 shared libs)"
           else

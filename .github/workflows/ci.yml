@@ -30,8 +30,14 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build static musl release binary & run ASan/UBSan/LSan + static musl test suites
-        run: make -C c -j"$(nproc)" test release test-rel
+      - name: Check shell script syntax
+        run: bash -n bin/swampbox scripts/*.sh
+
+      - name: Run C11 ASan/UBSan/LSan test suite
+        run: make -C c -j"$(nproc)" test
+
+      - name: Build static musl release binary & run static musl test suite
+        run: make -C c -j"$(nproc)" release test-rel
 
       - name: Smoke-test static musl release binary
         run: |

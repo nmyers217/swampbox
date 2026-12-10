@@ -57,7 +57,7 @@ If you want the full story of how we evicted `glibc`, `libpipewire`, and 237 cra
 ### Install in two commands
 
 ```bash
-omarchy plugin install https://github.com/nmyers217/swampbox --enable
+omarchy plugin add https://github.com/nmyers217/swampbox --enable
 omarchy restart shell
 ```
 
@@ -163,7 +163,7 @@ swampbox uninstall           # stop daemon & remove all local data/caches
 - `c/vendor/`: static minimal `mbedTLS 3.6.3`, `quickjs-ng`, `tinfl`, decoder-only `opus-1.5.2`, pure-C11 MIT `glint_aac`
 - `manifest.json`, `Service.qml`, `BarWidget.qml`, `ui/`, `player/`, `panel/`, `views/`, `theme/`, `lib/`, `i18n/`: Omarchy 4.5+ QML plugin
 - `bin/swampbox`: launcher wrapper (verified prebuilt static `x86_64` releases with `<1s` `make -C c release` fallback; set `SWAMPBOX_FORCE_BUILD=1` to always build locally)
-- `scripts/check.sh`, `scripts/qml_smoke.sh`, & `scripts/bench.sh`: full validation suite (7 ASan/UBSan/LSan + static `musl` C11 suites + 19 Node tests + strict `qmllint` + 18 offscreen QML checks) and honest `btop` footprint / `--soak` benchmark
+- `scripts/check.sh`, `scripts/qml_smoke.sh`, & `scripts/bench.sh`: full validation suite (7 ASan/UBSan/LSan + static `musl` C11 suites + 21 Node tests + strict `qmllint` + 18 offscreen QML checks) and honest `btop` footprint / `--soak` benchmark
 
 ```bash
 ./scripts/check.sh
