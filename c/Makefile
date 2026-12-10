@@ -27,6 +27,8 @@ QJS_INC      := -Ivendor/quickjs
 
 EJS_ASSETS_H := $(VENDOR_GEN)/ejs_assets.h
 
+PW_CFLAGS    := $(shell pkg-config --cflags libpipewire-0.3 2>/dev/null || echo "-I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2")
+
 COMMON_FLAGS := -std=c11 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread \
 	-DSB_VERSION=\"$(VERSION)\" -DSB_PLUGIN_ID=\"ogremagi.swampbox\" \
 	-Isrc -I$(VENDOR_GEN) $(MBEDTLS_INC) $(TINFL_INC) $(QJS_INC) \
@@ -81,6 +83,14 @@ LIB_SRCS := \
 	src/ytm/qjs.c \
 	src/ytm/ejs.c \
 	src/ytm/stream.c \
+	src/audio/ring.c \
+	src/audio/dsp.c \
+	src/audio/viz.c \
+	src/audio/source.c \
+	src/audio/demux.c \
+	src/audio/decode.c \
+	src/audio/pw.c \
+	src/audio/player.c \
 	src/desktop/hypr.c \
 	src/app/server.c \
 	src/app/cli.c
@@ -138,6 +148,14 @@ $(VENDOR_ASAN_LIB): $(VENDOR_ASAN_OBJS)
 
 $(REL_DIR)/obj/ytm/ejs.o: $(EJS_ASSETS_H)
 $(TEST_DIR)/obj/ytm/ejs.o: $(EJS_ASSETS_H)
+
+$(REL_DIR)/obj/audio/pw.o: src/audio/pw.c
+	@mkdir -p $(dir $@)
+	$(CC) $(REL_CFLAGS) $(PW_CFLAGS) -Wno-pedantic -MMD -MP -c $< -o $@
+
+$(TEST_DIR)/obj/audio/pw.o: src/audio/pw.c
+	@mkdir -p $(dir $@)
+	$(CC) $(ASAN_CFLAGS) $(PW_CFLAGS) -Wno-pedantic -MMD -MP -c $< -o $@
 
 $(REL_DIR)/obj/%.o: src/%.c
 	@mkdir -p $(dir $@)
