@@ -307,11 +307,8 @@ bool sb_track_seek(sb_active_track_t *t, double secs, double *out_actual, sb_tra
 
     if (t->codec == SB_CODEC_OPUS) {
         t->opus_pre_skip_rem = 0;
-        int oerr = 0;
-        OpusDecoder *fresh = opus_decoder_create(48000, 2, &oerr);
-        if (fresh && oerr == OPUS_OK) {
-            if (t->opus_dec) opus_decoder_destroy(t->opus_dec);
-            t->opus_dec = fresh;
+        if (t->opus_dec) {
+            (void)opus_decoder_ctl(t->opus_dec, OPUS_RESET_STATE);
         }
     } else {
         glint_aac_reset(t->aac_dec);

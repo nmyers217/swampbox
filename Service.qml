@@ -191,6 +191,22 @@ Item {
   property double _seekHoldUntil: 0
   property real _seekHoldPos: 0
   property string _seekHoldVid: ""
+  property real _pendingSeekTarget: -1
+  property double _lastSeekSentMs: 0
+
+  Timer {
+    id: seekCoalesceTimer
+    interval: 50
+    repeat: false
+    onTriggered: {
+      if (root._pendingSeekTarget >= 0) {
+        const target = root._pendingSeekTarget
+        root._pendingSeekTarget = -1
+        root._lastSeekSentMs = Date.now()
+        root.rpc("seek", { seconds: target })
+      }
+    }
+  }
 
   // Live audio visualizer (on-demand 30 Hz spectrum & waveform from daemon PCM tap)
   property int visualizerObservers: 0
@@ -608,14 +624,14 @@ Item {
     } else if (msg.event === "player" && msg.data) {
       const prevVid = player.videoId
       let incoming = msg.data
-      if (_seekHoldUntil > 0 && Date.now() < _seekHoldUntil && incoming.videoId === _seekHoldVid) {
+      if (_seekHoldUntil > 0 && (seekCoalesceTimer.running || Date.now() < _seekHoldUntil) && incoming.videoId === _seekHoldVid) {
         const incPos = Number(incoming.position) || 0
-        if (Math.abs(incPos - _seekHoldPos) <= 2.5) {
+        if (!seekCoalesceTimer.running && Math.abs(incPos - _seekHoldPos) <= 2.5) {
           _seekHoldUntil = 0
         } else {
           incoming = Object.assign({}, incoming, { position: _seekHoldPos, atMs: Date.now() })
         }
-      } else if (_seekHoldUntil > 0) {
+      } else if (_seekHoldUntil > 0 && !seekCoalesceTimer.running) {
         _seekHoldUntil = 0
       }
       player = incoming
@@ -663,12 +679,20 @@ Item {
   function seek(seconds) {
     const raw = Math.max(0, Number(seconds) || 0)
     const target = duration > 0 ? Math.min(duration, raw) : raw
+    const now = Date.now()
     _seekHoldPos = target
     _seekHoldVid = player.videoId || ""
-    _seekHoldUntil = Date.now() + 1200
-    player = Object.assign({}, player, { position: target, atMs: Date.now() })
+    _seekHoldUntil = now + 1500
+    player = Object.assign({}, player, { position: target, atMs: now })
     livePosition = target
-    rpc("seek", { seconds: target })
+    if (!seekCoalesceTimer.running && (now - _lastSeekSentMs) >= 60) {
+      _pendingSeekTarget = -1
+      _lastSeekSentMs = now
+      rpc("seek", { seconds: target })
+    } else {
+      _pendingSeekTarget = target
+      seekCoalesceTimer.restart()
+    }
   }
   function setVolume(level) { rpc("volume", { level: Model.clamp(Math.round(Number(level) || 0), 0, 100) }) }
   function setMuted(m) { rpc("mute", { muted: !!m }) }

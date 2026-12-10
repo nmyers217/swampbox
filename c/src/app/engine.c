@@ -1667,6 +1667,11 @@ static void handle_player_event(sb_engine_t *eng, const sb_player_event_t *ev) {
             bool should_save = false;
             double eff_dur = 0.0;
             pthread_mutex_lock(&eng->mu);
+            /* Drop stale pre-seek position updates queued before a newer seek/load */
+            if (eng->player && ev->seek_epoch != sb_player_seek_epoch(eng->player)) {
+                pthread_mutex_unlock(&eng->mu);
+                break;
+            }
             uint64_t now = sb_now_ms();
             eng->pb.playing = ev->playing;
             eng->pb.buffering = ev->buffering;

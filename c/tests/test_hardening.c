@@ -752,6 +752,7 @@ static void *multi_pulse_fn(void *arg) {
         setsockopt(mp->lfd, SOL_SOCKET, SO_RCVTIMEO, &atv, sizeof(atv));
         int cfd = accept(mp->lfd, NULL, NULL);
         if (cfd < 0) continue;
+        atomic_store(&mp->audio_bytes, 0);
         atomic_fetch_add(&mp->connect_count, 1);
 
         for (;;) {
@@ -872,17 +873,43 @@ static void test_player_crossfade_and_reconnect(void) {
     assert(atomic_load(&mp.connect_count) >= 1);
     assert(atomic_load(&mp.audio_bytes) >= 32768);
 
-    /* 3. Live pipewire-pulse disconnect -> player.c transparently reconnects & resumes */
+    /* 3. Rapid-seek burst coalescing & seek_epoch monotonicity */
+    assert(sb_player_load_url(p, "trackSeek", url_a, "Test/1.0", false, 0.0, false, 0.0));
+    usleep(80000);
+    /* Drain pre-seek events */
+    sb_player_event_t ev;
+    while (sb_player_pop_event(p, &ev)) {}
+    /* Blast 25 rapid seeks across the 6s track ending at 4.0s */
+    for (int i = 0; i < 25; i++) {
+        double tgt = (i == 24) ? 4.0 : (double)(i % 5);
+        assert(sb_player_seek(p, tgt));
+    }
+    uint64_t final_epoch = sb_player_seek_epoch(p);
+    bool saw_final = false;
+    double landed_pos = -1.0;
+    for (int i = 0; i < 100 && !saw_final; i++) {
+        while (sb_player_pop_event(p, &ev)) {
+            if (ev.kind == SB_PEV_STATE && ev.seek_epoch == final_epoch) {
+                saw_final = true;
+                landed_pos = ev.position;
+            }
+        }
+        if (!saw_final) usleep(10000);
+    }
+    assert(saw_final);
+    assert(landed_pos >= 3.5 && landed_pos <= 4.8);
+
+    /* 4. Live pipewire-pulse disconnect -> player.c transparently reconnects & resumes */
+    assert(sb_player_load_url(p, "trackReconn", url_a, "Test/1.0", false, 0.0, false, 0.0));
+    usleep(10000);
     int before_conn = atomic_load(&mp.connect_count);
     atomic_store(&mp.drop_client, true);
     for (int i = 0; i < 100 && atomic_load(&mp.connect_count) <= before_conn; i++) usleep(15000);
     assert(atomic_load(&mp.connect_count) > before_conn);
-    uint64_t bytes_after_reconn = atomic_load(&mp.audio_bytes);
-    for (int i = 0; i < 60 && atomic_load(&mp.audio_bytes) <= bytes_after_reconn; i++) usleep(10000);
-    assert(atomic_load(&mp.audio_bytes) > bytes_after_reconn);
+    for (int i = 0; i < 60 && atomic_load(&mp.audio_bytes) == 0; i++) usleep(10000);
+    assert(atomic_load(&mp.audio_bytes) > 0);
 
     /* Drain events & shut down cleanly */
-    sb_player_event_t ev;
     while (sb_player_pop_event(p, &ev)) {}
     sb_player_shutdown(p);
     sb_http_free(http);

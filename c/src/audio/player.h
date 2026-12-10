@@ -25,6 +25,7 @@ typedef struct {
     bool buffering;
     double position;
     double duration;
+    uint64_t seek_epoch;
     char video_id[64];
     char message[256];
 } sb_player_event_t;
@@ -36,6 +37,7 @@ sb_player_t *sb_player_spawn(sb_http_t *http, sb_player_wake_fn wake_cb, void *w
 void sb_player_shutdown(sb_player_t *p);
 
 sb_viz_tap_t *sb_player_viz_tap(sb_player_t *p);
+uint64_t sb_player_seek_epoch(const sb_player_t *p);
 
 /* Pop next player event (non-blocking). Returns true if an event was popped. */
 bool sb_player_pop_event(sb_player_t *p, sb_player_event_t *out);

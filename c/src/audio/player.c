@@ -42,6 +42,7 @@ typedef struct player_cmd {
     char *user_agent;
     bool flag;
     double val;
+    uint64_t seek_epoch;
     bool has_loudness;
     double loudness_db;
     uint8_t u8;
@@ -165,10 +166,28 @@ static bool enqueue_cmd(sb_player_t *p, player_cmd_t *c) {
         pthread_mutex_unlock(&p->cancel_mu);
     }
     if (c->kind == CMD_SEEK || c->kind == CMD_LOAD_URL) {
-        atomic_fetch_add_explicit(&p->seek_epoch, 1, memory_order_release);
+        c->seek_epoch = atomic_fetch_add_explicit(&p->seek_epoch, 1, memory_order_acq_rel) + 1;
     }
 
     pthread_mutex_lock(&p->cmd_mu);
+    if (c->kind == CMD_SEEK) {
+        /* Coalesce trailing seeks so rapid scrubbing jumps straight to the latest target */
+        player_cmd_t *last_seek = NULL;
+        for (player_cmd_t *it = p->cmd_head; it; it = it->next) {
+            if (it->kind == CMD_SEEK) last_seek = it;
+            else if (it->kind == CMD_LOAD_URL || it->kind == CMD_STOP || it->kind == CMD_SHUTDOWN) {
+                last_seek = NULL;
+            }
+        }
+        if (last_seek) {
+            last_seek->val = c->val;
+            last_seek->seek_epoch = c->seek_epoch;
+            pthread_cond_signal(&p->cmd_cv);
+            pthread_mutex_unlock(&p->cmd_mu);
+            free_cmd(c);
+            return true;
+        }
+    }
     if (p->cmd_tail) p->cmd_tail->next = c;
     else p->cmd_head = c;
     p->cmd_tail = c;
@@ -312,6 +331,7 @@ static void emit_state(audio_state_t *st, bool buffering) {
     ev.kind = SB_PEV_STATE;
     ev.playing = (st->active != NULL && !st->paused && !buffering);
     ev.buffering = buffering;
+    ev.seek_epoch = st->applied_seek_epoch;
     current_pos_dur(st, &ev.position, &ev.duration);
     push_event(st->p, &ev);
     if (!buffering) st->last_state_emit_ms = sb_monotonic_ms();
@@ -548,7 +568,7 @@ static bool handle_cmd(audio_state_t *st, player_cmd_t *c) {
     case CMD_LOAD_URL: {
         drain_prefetch(st);
         uint64_t my_gen = atomic_load_explicit(&st->p->load_gen, memory_order_acquire);
-        st->applied_seek_epoch = atomic_load_explicit(&st->p->seek_epoch, memory_order_acquire);
+        st->applied_seek_epoch = c->seek_epoch;
         reset_buffers(st);
         sb_track_close(st->active);
         st->active = NULL;
@@ -636,27 +656,39 @@ static bool handle_cmd(audio_state_t *st, player_cmd_t *c) {
         }
         emit_state(st, false);
         break;
-    case CMD_SEEK:
-        st->applied_seek_epoch = atomic_load_explicit(&st->p->seek_epoch, memory_order_acquire);
+    case CMD_SEEK: {
+        uint64_t latest = atomic_load_explicit(&st->p->seek_epoch, memory_order_acquire);
+        if (c->seek_epoch < latest) {
+            /* A newer seek is already queued; skip this obsolete seek completely */
+            break;
+        }
         reset_buffers(st);
         st->has_resume_pos = false;
         if (st->active) {
             sb_track_err_t err;
             sb_track_err_clear(&err);
             if (sb_track_seek(st->active, c->val, NULL, &err)) {
+                st->applied_seek_epoch = c->seek_epoch;
                 if (st->pw) {
                     sb_pw_set_played_frames(st->pw, 0);
                     sb_pw_set_active(st->pw, !st->paused);
                 }
-                emit_state(st, false);
+                if (c->seek_epoch == atomic_load_explicit(&st->p->seek_epoch, memory_order_acquire)) {
+                    emit_state(st, false);
+                }
             } else if (err.kind == SB_TRACK_EXPIRED) {
+                st->applied_seek_epoch = c->seek_epoch;
                 abort_track_on_err(st, &err, c->val > 0.0 ? c->val : 0.0);
             } else {
+                st->applied_seek_epoch = c->seek_epoch;
                 SB_WARN("audio", "audio seek failed: %s", err.message);
                 if (st->pw) sb_pw_set_active(st->pw, !st->paused);
             }
+        } else {
+            st->applied_seek_epoch = c->seek_epoch;
         }
         break;
+    }
     case CMD_SET_VOLUME:
         st->dsp_cfg.volume = c->u8 > 100 ? 100 : c->u8;
         dsp_apply(&st->dsp_cfg, st->pw);
@@ -1116,6 +1148,10 @@ void sb_player_shutdown(sb_player_t *p) {
 
 sb_viz_tap_t *sb_player_viz_tap(sb_player_t *p) {
     return p ? &p->viz_tap : NULL;
+}
+
+uint64_t sb_player_seek_epoch(const sb_player_t *p) {
+    return p ? atomic_load_explicit(&p->seek_epoch, memory_order_acquire) : 0;
 }
 
 bool sb_player_pop_event(sb_player_t *p, sb_player_event_t *out) {

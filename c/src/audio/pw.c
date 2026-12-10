@@ -288,17 +288,26 @@ static void *pulse_io_thread(void *arg) {
         }
         if (rc > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             if (pfds[0].revents & (POLLHUP | POLLERR)) break;
-            uint32_t rchan = 0, rlen = 0;
-            if (recv_pkt(pw->sock_fd, &rchan, rbuf, sizeof(rbuf), &rlen) != 0) break;
-            if (rchan == 0xFFFFFFFFU && rlen >= 20) {
-                size_t pos = 0;
-                uint32_t c2 = 0, t2 = 0, ch2 = 0, add = 0;
-                if (parse_u32(rbuf, rlen, &pos, &c2) == 0 && c2 == PA_CMD_REQUEST &&
-                    parse_u32(rbuf, rlen, &pos, &t2) == 0 &&
-                    parse_u32(rbuf, rlen, &pos, &ch2) == 0 &&
-                    parse_u32(rbuf, rlen, &pos, &add) == 0) {
-                    credit += add;
+            /* Drain all queued server replies/requests so PA_CMD_REQUEST never backs up behind PA_CMD_REPLY */
+            for (;;) {
+                uint32_t rchan = 0, rlen = 0;
+                if (recv_pkt(pw->sock_fd, &rchan, rbuf, sizeof(rbuf), &rlen) != 0) goto done;
+                if (rchan == 0xFFFFFFFFU && rlen >= 20) {
+                    size_t pos = 0;
+                    uint32_t c2 = 0, t2 = 0, ch2 = 0, add = 0;
+                    if (parse_u32(rbuf, rlen, &pos, &c2) == 0 && c2 == PA_CMD_REQUEST &&
+                        parse_u32(rbuf, rlen, &pos, &t2) == 0 &&
+                        parse_u32(rbuf, rlen, &pos, &ch2) == 0 &&
+                        parse_u32(rbuf, rlen, &pos, &add) == 0) {
+                        uint64_t next_credit = (uint64_t)credit + (uint64_t)add;
+                        credit = (next_credit > 131072ULL) ? 131072U : (uint32_t)next_credit;
+                    }
                 }
+                struct pollfd more = { .fd = pw->sock_fd, .events = POLLIN, .revents = 0 };
+                int mrc = poll(&more, 1, 0);
+                if (mrc <= 0) break;
+                if (more.revents & (POLLHUP | POLLERR)) goto done;
+                if (!(more.revents & POLLIN)) break;
             }
         }
     }
