@@ -3727,6 +3727,15 @@ void sb_engine_free(sb_engine_t *eng) {
     free(eng);
 }
 
+static void worker_initial_start(sb_engine_t *eng, void *arg) {
+    (void)arg;
+    sb_err_t err;
+    sb_err_clear(&err);
+    if (!engine_start(eng, NULL, &err)) {
+        SB_WARN("engine", "initial native engine start failed: %s", err.message);
+    }
+}
+
 int sb_run_daemon(const sb_paths_t *paths, const sb_tuning_t *tuning) {
     sb_loop_t *loop = sb_loop_new(true);
     if (!loop) {
@@ -3757,6 +3766,7 @@ int sb_run_daemon(const sb_paths_t *paths, const sb_tuning_t *tuning) {
         return 1;
     }
     sb_engine_attach_server(eng, srv);
+    (void)spawn_worker(eng, worker_initial_start, NULL);
 
     sb_trim_heap();
     int rc = sb_loop_run(loop);

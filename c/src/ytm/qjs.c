@@ -50,8 +50,11 @@ sb_qjs_t *sb_qjs_new(size_t max_stack, size_t memory_limit, char *err_buf, size_
     JS_AddIntrinsicEval(ctx);
     JS_AddIntrinsicRegExp(ctx);
     JS_AddIntrinsicJSON(ctx);
+    JS_AddIntrinsicProxy(ctx);
     JS_AddIntrinsicMapSet(ctx);
     JS_AddIntrinsicTypedArrays(ctx);
+    JS_AddIntrinsicPromise(ctx);
+    JS_AddIntrinsicBigInt(ctx);
 
     sb_qjs_t *q = calloc(1, sizeof(*q));
     if (!q) {

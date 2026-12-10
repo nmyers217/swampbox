@@ -136,7 +136,7 @@ $(EJS_ASSETS_H): vendor/ejs/yt.solver.lib.min.js vendor/ejs/yt.solver.core.min.j
 		echo '#endif'; \
 	} > $@.tmp && mv $@.tmp $@
 
-$(VENDOR_REL)/obj/%.o: vendor/%.c
+$(VENDOR_REL)/obj/%.o: vendor/%.c vendor/mbedtls_config/sb_mbedtls_config.h vendor/mbedtls_config/sb_psa_config.h
 	@mkdir -p $(dir $@)
 	$(CC) $(VENDOR_REL_CFLAGS) -c $< -o $@
 
@@ -144,7 +144,7 @@ $(VENDOR_REL_LIB): $(VENDOR_REL_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $(VENDOR_REL_OBJS)
 
-$(VENDOR_ASAN)/obj/%.o: vendor/%.c
+$(VENDOR_ASAN)/obj/%.o: vendor/%.c vendor/mbedtls_config/sb_mbedtls_config.h vendor/mbedtls_config/sb_psa_config.h
 	@mkdir -p $(dir $@)
 	$(CC) $(VENDOR_ASAN_CFLAGS) -c $< -o $@
 

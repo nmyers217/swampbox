@@ -94,7 +94,7 @@ Item {
       onStreamFinished: {
         try {
           const parsed = JSON.parse(text)
-          g.hyprBlur = Number(parsed.int) === 1
+          g.hyprBlur = parsed.bool === true || Number(parsed.int) === 1
         } catch (e) {
           g.hyprBlur = false
         }
