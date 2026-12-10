@@ -215,9 +215,9 @@ char *sb_arena_strndup(sb_arena_t *a, const char *s, size_t len) {
 
 void sb_configure_allocator(void) {
 #if defined(__GLIBC__)
-    (void)mallopt(M_ARENA_MAX, 2);
-    (void)mallopt(M_MMAP_THRESHOLD, 131072);
-    (void)mallopt(M_TRIM_THRESHOLD, 131072);
+    (void)mallopt(M_ARENA_MAX, 1);
+    (void)mallopt(M_MMAP_THRESHOLD, 16384);
+    (void)mallopt(M_TRIM_THRESHOLD, 32768);
 #endif
 }
 

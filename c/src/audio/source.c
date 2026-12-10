@@ -9,7 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define HTTP_RANGE_CHUNK_BYTES (256ULL * 1024ULL)
+#define HTTP_RANGE_CHUNK_BYTES (128ULL * 1024ULL)
 
 struct sb_cancel_tok {
     _Atomic uint32_t refs;

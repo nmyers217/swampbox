@@ -33,7 +33,10 @@ bool sb_ejs_solve(sb_ejs_t *ejs, const sb_player_meta_t *meta,
                   const char *n_val, const char *sig_val,
                   char **out_n, char **out_sig, sb_err_t *err);
 
-/* Exposed helpers for unit tests. */
+/* Exposed helpers for unit tests & subprocess worker. */
+void sb_ejs_set_subprocess_mode(bool enabled);
+void sb_ejs_reap_idle(sb_ejs_t *ejs);
+int sb_ejs_worker_main_stdio(const char *cache_dir);
 bool sb_ejs_extract_js_url(const char *html, char *out, size_t out_cap);
 void sb_ejs_extract_player_hash(const char *js_path, char *out, size_t out_cap);
 bool sb_ejs_extract_sts(const char *base_js, uint64_t *out_sts);

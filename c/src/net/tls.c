@@ -32,6 +32,7 @@ static const char *ALPN_PROTOS[] = { "http/1.1", NULL };
 struct sb_tls_ctx {
     pthread_mutex_t mu;
     bool initialized;
+    size_t active_conns;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
     mbedtls_x509_crt cacert;
@@ -39,6 +40,7 @@ struct sb_tls_ctx {
 };
 
 struct sb_tls_conn {
+    sb_tls_ctx_t *ctx;
     int fd;
     mbedtls_ssl_context ssl;
 };
@@ -162,16 +164,10 @@ void sb_tls_ctx_free(sb_tls_ctx_t *ctx) {
     free(ctx);
 }
 
-bool sb_tls_ctx_ensure_init(sb_tls_ctx_t *ctx, char *err_buf, size_t err_cap) {
-    if (!ctx) return false;
-    pthread_mutex_lock(&ctx->mu);
-    if (ctx->initialized) {
-        pthread_mutex_unlock(&ctx->mu);
-        return true;
-    }
+static bool ensure_init_locked(sb_tls_ctx_t *ctx, char *err_buf, size_t err_cap) {
+    if (ctx->initialized) return true;
 
     if (psa_crypto_init() != PSA_SUCCESS) {
-        pthread_mutex_unlock(&ctx->mu);
         set_err(err_buf, err_cap, "psa_crypto_init failed");
         return false;
     }
@@ -202,8 +198,6 @@ bool sb_tls_ctx_ensure_init(sb_tls_ctx_t *ctx, char *err_buf, size_t err_cap) {
     (void)mbedtls_ssl_conf_alpn_protocols(&ctx->conf, ALPN_PROTOS);
 
     ctx->initialized = true;
-    pthread_mutex_unlock(&ctx->mu);
-    sb_trim_heap();
     return true;
 
 fail:
@@ -211,9 +205,35 @@ fail:
     mbedtls_x509_crt_free(&ctx->cacert);
     mbedtls_ctr_drbg_free(&ctx->ctr_drbg);
     mbedtls_entropy_free(&ctx->entropy);
-    pthread_mutex_unlock(&ctx->mu);
     set_err(err_buf, err_cap, "mbedTLS init failed");
     return false;
+}
+
+bool sb_tls_ctx_ensure_init(sb_tls_ctx_t *ctx, char *err_buf, size_t err_cap) {
+    if (!ctx) return false;
+    pthread_mutex_lock(&ctx->mu);
+    bool was_init = ctx->initialized;
+    bool ok = ensure_init_locked(ctx, err_buf, err_cap);
+    pthread_mutex_unlock(&ctx->mu);
+    if (ok && !was_init) sb_trim_heap();
+    return ok;
+}
+
+bool sb_tls_ctx_trim_idle(sb_tls_ctx_t *ctx) {
+    if (!ctx) return false;
+    bool trimmed = false;
+    pthread_mutex_lock(&ctx->mu);
+    if (ctx->initialized && ctx->active_conns == 0) {
+        mbedtls_ssl_config_free(&ctx->conf);
+        mbedtls_x509_crt_free(&ctx->cacert);
+        mbedtls_ctr_drbg_free(&ctx->ctr_drbg);
+        mbedtls_entropy_free(&ctx->entropy);
+        ctx->initialized = false;
+        trimmed = true;
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    if (trimmed) sb_trim_heap();
+    return trimmed;
 }
 
 sb_tls_conn_t *sb_tls_connect(sb_tls_ctx_t *ctx, int fd, const char *host,
@@ -222,15 +242,27 @@ sb_tls_conn_t *sb_tls_connect(sb_tls_ctx_t *ctx, int fd, const char *host,
                               char *err_buf, size_t err_cap) {
     if (out_timeout) *out_timeout = false;
     if (out_cancelled) *out_cancelled = false;
-    if (!sb_tls_ctx_ensure_init(ctx, err_buf, err_cap)) {
+    if (!ctx) return NULL;
+
+    pthread_mutex_lock(&ctx->mu);
+    bool was_init = ctx->initialized;
+    if (!ensure_init_locked(ctx, err_buf, err_cap)) {
+        pthread_mutex_unlock(&ctx->mu);
         return NULL;
     }
+    ctx->active_conns++;
+    pthread_mutex_unlock(&ctx->mu);
+    if (!was_init) sb_trim_heap();
 
     sb_tls_conn_t *conn = calloc(1, sizeof(*conn));
     if (!conn) {
+        pthread_mutex_lock(&ctx->mu);
+        ctx->active_conns--;
+        pthread_mutex_unlock(&ctx->mu);
         set_err(err_buf, err_cap, "OOM allocating TLS connection");
         return NULL;
     }
+    conn->ctx = ctx;
     conn->fd = fd;
     mbedtls_ssl_init(&conn->ssl);
 
@@ -279,6 +311,9 @@ sb_tls_conn_t *sb_tls_connect(sb_tls_ctx_t *ctx, int fd, const char *host,
 
 fail:
     mbedtls_ssl_free(&conn->ssl);
+    pthread_mutex_lock(&ctx->mu);
+    ctx->active_conns--;
+    pthread_mutex_unlock(&ctx->mu);
     free(conn);
     return NULL;
 }
@@ -343,11 +378,17 @@ int sb_tls_fd(const sb_tls_conn_t *conn) {
 
 void sb_tls_close(sb_tls_conn_t *conn) {
     if (!conn) return;
+    sb_tls_ctx_t *ctx = conn->ctx;
     (void)mbedtls_ssl_close_notify(&conn->ssl);
     mbedtls_ssl_free(&conn->ssl);
     if (conn->fd >= 0) {
         close(conn->fd);
         conn->fd = -1;
+    }
+    if (ctx) {
+        pthread_mutex_lock(&ctx->mu);
+        if (ctx->active_conns > 0) ctx->active_conns--;
+        pthread_mutex_unlock(&ctx->mu);
     }
     free(conn);
 }

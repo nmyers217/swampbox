@@ -3,6 +3,7 @@
 #include "core/buf.h"
 #include "core/json.h"
 #include "core/log.h"
+#include "ytm/ejs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -374,6 +375,7 @@ int sb_cli_main(int argc, char **argv) {
     char err[256];
 
     if (strcmp(cmd, "daemon") == 0) {
+        sb_ejs_set_subprocess_mode(true);
         sb_tuning_t tuning;
         sb_tuning_from_env(&tuning);
         return sb_run_daemon(&paths, &tuning);

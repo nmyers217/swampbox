@@ -19,9 +19,9 @@
 #include <unistd.h>
 
 #define HTTP_CONNECT_TIMEOUT_MS 10000U
-#define HTTP_POOL_IDLE_TTL_MS   90000ULL
-#define HTTP_POOL_MAX_PER_HOST  8
-#define HTTP_POOL_MAX_TOTAL     24
+#define HTTP_POOL_IDLE_TTL_MS   30000ULL
+#define HTTP_POOL_MAX_PER_HOST  3
+#define HTTP_POOL_MAX_TOTAL     8
 #define HTTP_MAX_REDIRECTS      10
 #define HTTP_MAX_HEADERS        128
 #define HTTP_MAX_HDR_LINE       16384
@@ -326,8 +326,12 @@ size_t sb_http_sweep_idle(sb_http_t *http) {
             i++;
         }
     }
+    bool pool_empty = (http->pool_count == 0);
     pthread_mutex_unlock(&http->pool_mu);
 
+    if (pool_empty && http->tls) {
+        (void)sb_tls_ctx_trim_idle(http->tls);
+    }
     if (closed > 0) {
         sb_trim_heap();
     }

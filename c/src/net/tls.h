@@ -17,6 +17,9 @@ void sb_tls_ctx_free(sb_tls_ctx_t *ctx);
 /* Lazily initialize mbedTLS + system root CA store. Thread-safe. */
 bool sb_tls_ctx_ensure_init(sb_tls_ctx_t *ctx, char *err_buf, size_t err_cap);
 
+/* Free parsed CA bundle + TLS config when zero TLS connections are active. */
+bool sb_tls_ctx_trim_idle(sb_tls_ctx_t *ctx);
+
 /* Perform TLS 1.2/1.3 client handshake over an already-connected non-blocking TCP fd.
  * Takes ownership of fd ONLY on success; on failure, caller closes fd. */
 sb_tls_conn_t *sb_tls_connect(sb_tls_ctx_t *ctx, int fd, const char *host,

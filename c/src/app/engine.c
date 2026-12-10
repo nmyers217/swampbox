@@ -34,7 +34,8 @@
 #define SB_PREFETCH_LEAD_SECS 15.0
 #define SB_LIBRARY_PAGING_BUDGET_MS 30000ULL
 #define SB_COOKIE_ROTATE_INTERVAL_MS (15ULL * 60ULL * 1000ULL)
-#define SB_HTTP_SWEEP_INTERVAL_MS 60000ULL
+#define SB_HTTP_SWEEP_INTERVAL_MS 15000ULL
+#define LIKE_CACHE_MAX            1024U
 
 /* ---------- Small string helpers ---------- */
 
@@ -87,6 +88,16 @@ static void like_map_set(like_map_t *m, const char *vid, const char *status) {
             m->items[i].status = xstrdup(status);
             return;
         }
+    }
+    if (m->len >= LIKE_CACHE_MAX) {
+        /* Evict oldest half to keep like_cache strictly bounded */
+        size_t drop = LIKE_CACHE_MAX / 2;
+        for (size_t i = 0; i < drop; i++) {
+            free(m->items[i].vid);
+            free(m->items[i].status);
+        }
+        memmove(m->items, m->items + drop, (m->len - drop) * sizeof(*m->items));
+        m->len -= drop;
     }
     if (m->len == m->cap) {
         size_t ncap = m->cap ? m->cap * 2 : 32;
@@ -3453,6 +3464,7 @@ static void on_sweep_timer(sb_loop_t *loop, uint64_t timer_id, void *ud) {
     (void)loop;
     (void)timer_id;
     sb_engine_t *eng = ud;
+    sb_ejs_reap_idle(eng->ejs);
     if (sb_http_sweep_idle(eng->http) > 0) {
         sb_trim_heap();
     }

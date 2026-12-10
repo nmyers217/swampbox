@@ -185,7 +185,7 @@ sb_pw_out_t *sb_pw_open(uint32_t sample_rate, const sb_dsp_params_t *initial_dsp
     sb_pw_out_t *pw = calloc(1, sizeof(*pw));
     if (!pw) return NULL;
     pw->sample_rate = sample_rate;
-    if (!sb_ring_init(&pw->ring, 65536)) {
+    if (!sb_ring_init(&pw->ring, 32768)) {
         free(pw);
         return NULL;
     }

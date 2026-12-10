@@ -17,9 +17,9 @@ done
 
 if [ -n "$BIN" ]; then
   BYTES=$(stat -c%s "$BIN")
-  KB=$(awk -v b="$BYTES" 'BEGIN { printf "%.1f KiB (%.2f MiB)", b / 1024, b / 1048576 }')
+  SIZE_FMT=$(awk -v b="$BYTES" 'BEGIN { printf "%.2f MB (%.1f KiB)", b / 1000000, b / 1024 }')
   LDD_COUNT=$(ldd "$BIN" 2>/dev/null | grep -c '=>' || true)
-  echo "Binary: $KB ($BYTES bytes) · $LDD_COUNT linked libs ($BIN)"
+  echo "Binary: $SIZE_FMT ($BYTES bytes) · $LDD_COUNT ldd libs ($BIN)"
 else
   echo "Binary: (not built yet)"
 fi
@@ -31,13 +31,21 @@ echo "LOC:    $TOTAL_LOC total ($C_LOC C11 first-party + $QML_LOC QML/JS)"
 
 PID=$(pgrep -f "swampbox daemon" | head -n 1 || true)
 if [ -n "$PID" ]; then
+  PAGE_BYTES=$(getconf PAGESIZE)
+  STATM_RSS_PAGES=$(awk '{print $2}' "/proc/$PID/statm")
   RSS=$(awk '/^Rss:/ {print $2}' "/proc/$PID/smaps_rollup")
   PSS=$(awk '/^Pss:/ {print $2}' "/proc/$PID/smaps_rollup")
   DIRTY=$(awk '/^Private_Dirty:/ {print $2}' "/proc/$PID/smaps_rollup")
+  ANON=$(awk '/^RssAnon:/ {print $2}' "/proc/$PID/status")
   THREADS=$(ls "/proc/$PID/task" | wc -l)
   FDS=$(ls "/proc/$PID/fd" | wc -l)
-  awk -v r="$RSS" -v p="$PSS" -v d="$DIRTY" -v t="$THREADS" -v f="$FDS" -v pid="$PID" \
-    'BEGIN { printf "Live:   PID %s · %.2f MB RSS · %.2f MB PSS · %.2f MB PrivateDirty · %s threads · %s FDs\n", pid, r/1024, p/1024, d/1024, t, f }'
+  MAPPED_SO=$(awk '/\.so(\.[0-9]+)*$/ { print $6 }' "/proc/$PID/maps" | sort -u | wc -l)
+  awk -v sp="$STATM_RSS_PAGES" -v pb="$PAGE_BYTES" -v r="$RSS" -v p="$PSS" -v d="$DIRTY" -v a="${ANON:-0}" -v t="$THREADS" -v f="$FDS" -v so="$MAPPED_SO" -v pid="$PID" \
+    'BEGIN { printf "Live:   PID %s · btop RSS %.2f MiB (smaps %.2f MiB RSS · %.2f MiB PSS · %.2f MiB Dirty · %.2f MiB Anon) · %s threads · %s FDs · %s mapped .so\n", pid, (sp*pb)/1048576, r/1024, p/1024, d/1024, a/1024, t, f, so }'
+  if [ -n "$BIN" ]; then
+    STATE=$("$BIN" status 2>/dev/null || echo "unknown")
+    echo "State:  $STATE"
+  fi
 else
   echo "Live:   daemon not running"
 fi
