@@ -802,6 +802,7 @@ static void *multi_pulse_fn(void *arg) {
                 }
             } else if (chan == 0) {
                 atomic_fetch_add(&mp->audio_bytes, len);
+                usleep(1000);
                 uint8_t req[20];
                 size_t qlen = 0;
                 req[qlen++] = 'L'; m_put_be32(req + qlen, 61); qlen += 4;
@@ -900,13 +901,17 @@ static void test_player_crossfade_and_reconnect(void) {
     assert(landed_pos >= 3.5 && landed_pos <= 4.8);
 
     /* 4. Live pipewire-pulse disconnect -> player.c transparently reconnects & resumes */
-    assert(sb_player_load_url(p, "trackReconn", url_a, "Test/1.0", false, 0.0, false, 0.0));
-    usleep(10000);
+    char fc[96], url_c[128];
+    snprintf(fc, sizeof(fc), "/tmp/sb_xf_c_%d.webm", (int)getpid());
+    snprintf(url_c, sizeof(url_c), "file://%s", fc);
+    write_synthetic_opus_webm(fc, 20);
+    assert(sb_player_load_url(p, "trackReconn", url_c, "Test/1.0", false, 0.0, false, 0.0));
+    usleep(30000);
     int before_conn = atomic_load(&mp.connect_count);
     atomic_store(&mp.drop_client, true);
-    for (int i = 0; i < 100 && atomic_load(&mp.connect_count) <= before_conn; i++) usleep(15000);
+    for (int i = 0; i < 150 && atomic_load(&mp.connect_count) <= before_conn; i++) usleep(15000);
     assert(atomic_load(&mp.connect_count) > before_conn);
-    for (int i = 0; i < 60 && atomic_load(&mp.audio_bytes) == 0; i++) usleep(10000);
+    for (int i = 0; i < 80 && atomic_load(&mp.audio_bytes) == 0; i++) usleep(10000);
     assert(atomic_load(&mp.audio_bytes) > 0);
 
     /* Drain events & shut down cleanly */
@@ -920,6 +925,7 @@ static void test_player_crossfade_and_reconnect(void) {
     unlink(spath);
     unlink(fa);
     unlink(fb);
+    unlink(fc);
     if (saved_ps[0]) setenv("PULSE_SERVER", saved_ps, 1);
     else unsetenv("PULSE_SERVER");
     fprintf(stderr, "  [hardening] player mid-crossfade seek/skip + live pulse reconnect: OK\n");

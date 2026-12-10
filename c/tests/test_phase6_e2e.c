@@ -155,7 +155,7 @@ static void http_send(int fd, int status, const char *ctype, const void *body, s
                       "Connection: close\r\n\r\n",
                       status, status == 206 ? "Partial Content" : status == 200 ? "OK" : "Not Found",
                       ctype, len, extra_hdrs ? extra_hdrs : "");
-    (void)write(fd, hdr, (size_t)hn);
+    if (hn > 0 && write(fd, hdr, (size_t)hn) < 0) return;
     if (body && len > 0) {
         size_t off = 0;
         const uint8_t *p = body;
