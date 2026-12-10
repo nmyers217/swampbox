@@ -6,18 +6,26 @@
 #   make -C c distclean            # Clean everything including vendor archives
 
 CC ?= gcc
+AR ?= ar
 VERSION := $(shell awk -F'"' '/"version":/ {print $$4; exit}' ../manifest.json)
 ifeq ($(VERSION),)
   VERSION := 3.4.0
 endif
 
-BUILD_DIR := build
-REL_DIR   := $(BUILD_DIR)/release
-TEST_DIR  := $(BUILD_DIR)/asan
+BUILD_DIR    := build
+REL_DIR      := $(BUILD_DIR)/release
+TEST_DIR     := $(BUILD_DIR)/asan
+VENDOR_REL   := $(BUILD_DIR)/vendor/release
+VENDOR_ASAN  := $(BUILD_DIR)/vendor/asan
 
-COMMON_FLAGS := -std=c11 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE \
+MBEDTLS_INC  := -Ivendor/mbedtls_config -Ivendor/mbedtls/include -Ivendor/mbedtls/library \
+                -DMBEDTLS_CONFIG_FILE=\"sb_mbedtls_config.h\" \
+                -DMBEDTLS_PSA_CRYPTO_CONFIG_FILE=\"sb_psa_config.h\"
+TINFL_INC    := -Ivendor/tinfl
+
+COMMON_FLAGS := -std=c11 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread \
 	-DSB_VERSION=\"$(VERSION)\" -DSB_PLUGIN_ID=\"ogremagi.swampbox\" \
-	-Isrc \
+	-Isrc $(MBEDTLS_INC) $(TINFL_INC) \
 	-Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -Wnull-dereference \
 	-Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition
 
@@ -25,11 +33,26 @@ REL_CFLAGS := $(COMMON_FLAGS) -Os -DNDEBUG \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -fomit-frame-pointer
 
-REL_LDFLAGS := -Wl,--gc-sections -Wl,--as-needed -Wl,--no-eh-frame-hdr -s
+REL_LDFLAGS := -pthread -Wl,--gc-sections -Wl,--as-needed -Wl,--no-eh-frame-hdr -s
 LDLIBS := -lm
 
 ASAN_CFLAGS := $(COMMON_FLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
-ASAN_LDFLAGS := -fsanitize=address,undefined
+ASAN_LDFLAGS := -pthread -fsanitize=address,undefined
+
+VENDOR_BASE_FLAGS := -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread $(MBEDTLS_INC) $(TINFL_INC) -w
+VENDOR_REL_CFLAGS := $(VENDOR_BASE_FLAGS) -Os -DNDEBUG \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables \
+	-ffunction-sections -fdata-sections -fomit-frame-pointer
+VENDOR_ASAN_CFLAGS := $(VENDOR_BASE_FLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+
+MBEDTLS_SRCS := $(wildcard vendor/mbedtls/library/*.c)
+TINFL_SRCS   := vendor/tinfl/miniz_tinfl.c
+VENDOR_SRCS  := $(MBEDTLS_SRCS) $(TINFL_SRCS)
+
+VENDOR_REL_OBJS  := $(patsubst vendor/%.c,$(VENDOR_REL)/obj/%.o,$(VENDOR_SRCS))
+VENDOR_ASAN_OBJS := $(patsubst vendor/%.c,$(VENDOR_ASAN)/obj/%.o,$(VENDOR_SRCS))
+VENDOR_REL_LIB   := $(VENDOR_REL)/libvendor.a
+VENDOR_ASAN_LIB  := $(VENDOR_ASAN)/libvendor.a
 
 LIB_SRCS := \
 	src/core/buf.c \
@@ -39,6 +62,12 @@ LIB_SRCS := \
 	src/core/config.c \
 	src/core/json.c \
 	src/core/loop.c \
+	src/net/dns.c \
+	src/net/tls.c \
+	src/net/http.c \
+	src/net/art.c \
+	src/ytm/auth.c \
+	src/ytm/innertube.c \
 	src/desktop/hypr.c \
 	src/app/server.c \
 	src/app/cli.c
@@ -60,21 +89,37 @@ all: release
 
 release: $(REL_BIN)
 
+$(VENDOR_REL)/obj/%.o: vendor/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(VENDOR_REL_CFLAGS) -c $< -o $@
+
+$(VENDOR_REL_LIB): $(VENDOR_REL_OBJS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $(VENDOR_REL_OBJS)
+
+$(VENDOR_ASAN)/obj/%.o: vendor/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(VENDOR_ASAN_CFLAGS) -c $< -o $@
+
+$(VENDOR_ASAN_LIB): $(VENDOR_ASAN_OBJS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $(VENDOR_ASAN_OBJS)
+
 $(REL_DIR)/obj/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(REL_CFLAGS) -MMD -MP -c $< -o $@
 
-$(REL_BIN): $(REL_LIB_OBJS) $(REL_MAIN_OBJ)
+$(REL_BIN): $(REL_LIB_OBJS) $(REL_MAIN_OBJ) $(VENDOR_REL_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(REL_LIB_OBJS) $(REL_MAIN_OBJ) $(REL_LDFLAGS) $(LDLIBS) -o $@
+	$(CC) $(REL_LIB_OBJS) $(REL_MAIN_OBJ) $(VENDOR_REL_LIB) $(REL_LDFLAGS) $(LDLIBS) -o $@
 
 $(TEST_DIR)/obj/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(ASAN_CFLAGS) -MMD -MP -c $< -o $@
 
-$(TEST_DIR)/test_%: tests/test_%.c $(ASAN_LIB_OBJS)
+$(TEST_DIR)/test_%: tests/test_%.c $(ASAN_LIB_OBJS) $(VENDOR_ASAN_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(ASAN_CFLAGS) $< $(ASAN_LIB_OBJS) $(ASAN_LDFLAGS) $(LDLIBS) -o $@
+	$(CC) $(ASAN_CFLAGS) $< $(ASAN_LIB_OBJS) $(VENDOR_ASAN_LIB) $(ASAN_LDFLAGS) $(LDLIBS) -o $@
 
 test: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \
