@@ -42,9 +42,11 @@ Item {
   readonly property string desktopOffLua:
     "local R = _G.__swampbox_v2_desktop_blur; if R then pcall(function() R:set_enabled(false) end) end; _G.__swampbox_v2_desktop_blur = nil; " +
     "local P = _G.__swampbox_v2_blur_prev; _G.__swampbox_v2_blur_prev = nil; " +
-    "if P then pcall(hl.config, { decoration = { blur = P } }) end; " +
-    "local en = P and P.enabled; if type(en) ~= \"boolean\" then en = (en == 1) end; " +
-    "pcall(hl.config, { decoration = { blur = { enabled = en } } }); "
+    "if P then " +
+    "pcall(hl.config, { decoration = { blur = P } }); " +
+    "local en = P.enabled; if type(en) ~= \"boolean\" then en = (en == 1) end; " +
+    "pcall(hl.config, { decoration = { blur = { enabled = en } } }); " +
+    "end; "
 
   function registerRule() {
     lua(
