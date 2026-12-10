@@ -4,21 +4,19 @@ use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
+
+use crate::tls::TlsStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
@@ -29,96 +27,9 @@ const MAX_REDIRECTS: usize = 10;
 const MAX_HEADERS: usize = 128;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 
-const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-    "/etc/ssl/cert.pem",
-];
-
-fn load_linux_root_certs() -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(env_file) = std::env::var("SSL_CERT_FILE")
-        && !env_file.is_empty()
-    {
-        paths.push(PathBuf::from(env_file));
-    }
-    for p in SYSTEM_CA_BUNDLE_PATHS {
-        paths.push(PathBuf::from(p));
-    }
-
-    for path in paths {
-        if let Ok(pem) = std::fs::read_to_string(&path) {
-            let loaded = parse_pem_certs(&pem, &mut roots);
-            if loaded > 0 {
-                return roots;
-            }
-        }
-    }
-
-    if let Ok(entries) = std::fs::read_dir("/etc/ssl/certs") {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().is_some_and(|e| e == "pem" || e == "crt")
-                && let Ok(pem) = std::fs::read_to_string(&p)
-            {
-                parse_pem_certs(&pem, &mut roots);
-            }
-        }
-    }
-    roots
-}
-
-fn parse_pem_certs(pem: &str, roots: &mut RootCertStore) -> usize {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-    let mut count = 0usize;
-    let mut rest = pem;
-    while let Some(start) = rest.find(BEGIN) {
-        let after_begin = &rest[start + BEGIN.len()..];
-        let Some(end) = after_begin.find(END) else {
-            break;
-        };
-        let body = &after_begin[..end];
-        if let Some(der) = decode_base64(body)
-            && roots.add(CertificateDer::from(der)).is_ok()
-        {
-            count += 1;
-        }
-        rest = &after_begin[end + END.len()..];
-    }
-    count
-}
-
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits: u32 = 0;
-    for b in input.bytes() {
-        let val: u32 = match b {
-            b'A'..=b'Z' => u32::from(b - b'A'),
-            b'a'..=b'z' => u32::from(b - b'a') + 26,
-            b'0'..=b'9' => u32::from(b - b'0') + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
-
 enum RawStream {
     Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream>),
 }
 
 impl RawStream {
@@ -130,7 +41,12 @@ impl RawStream {
 
         let (fd, is_tls) = match self {
             Self::Plain(s) => (s.as_raw_fd(), false),
-            Self::Tls(s) => (s.get_ref().0.as_raw_fd(), true),
+            Self::Tls(s) => {
+                if s.has_buffered_plaintext() {
+                    return false;
+                }
+                (s.as_raw_fd(), true)
+            }
         };
         let mut byte: u8 = 0;
         let n = unsafe {
@@ -147,7 +63,7 @@ impl RawStream {
         }
         if n > 0 {
             // On TLS, post-handshake records (like TLS 1.3 NewSessionTicket) are normal and must
-            // remain intact for rustls to process; if it is a close_notify alert, `send_on_pool`
+            // remain intact for OpenSSL to process; if it is a close_notify alert, `send_on_pool`
             // retries cleanly on a fresh connection. On plain HTTP/1.1, unsolicited bytes on an
             // idle socket mean framing desync or unexpected data.
             return is_tls;
@@ -307,7 +223,6 @@ pub struct DownloadOutcome {
 }
 
 struct HttpInner {
-    tls: OnceLock<TlsConnector>,
     pool: Mutex<HashMap<PoolKey, Vec<(Conn, Instant)>>>,
     dns_cache: Mutex<DnsCache>,
 }
@@ -319,23 +234,6 @@ impl fmt::Debug for HttpInner {
 }
 
 impl HttpInner {
-    fn tls_connector(&self) -> TlsConnector {
-        self.tls
-            .get_or_init(|| {
-                let roots = load_linux_root_certs();
-                #[allow(deprecated)] // ring avoids aws-lc-rs C/CMake build bloat
-                let provider = rustls::crypto::ring::default_provider();
-                let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
-                    .with_safe_default_protocol_versions()
-                    .expect("valid TLS protocol versions")
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-                TlsConnector::from(Arc::new(cfg))
-            })
-            .clone()
-    }
-
     fn take_pooled(&self, key: &PoolKey) -> Option<Conn> {
         let mut pool = self
             .pool
@@ -422,18 +320,10 @@ impl HttpInner {
         let _ = tcp.set_nodelay(true);
 
         if https {
-            let server_name = match host.parse::<IpAddr>() {
-                Ok(ip) => ServerName::IpAddress(ip.into()),
-                Err(_) => ServerName::try_from(host.to_string())
-                    .map_err(|e| HttpError::new(format!("invalid TLS host {host}: {e}")))?,
-            };
-            let tls = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                self.tls_connector().connect(server_name, tcp),
-            )
-            .await
-            .map_err(|_| HttpError::timeout(format!("TLS handshake {host} timed out")))?
-            .map_err(|e| HttpError::new(format!("TLS handshake {host}: {e}")))?;
+            let tls = tokio::time::timeout(CONNECT_TIMEOUT, TlsStream::connect(host, tcp))
+                .await
+                .map_err(|_| HttpError::timeout(format!("TLS handshake {host} timed out")))?
+                .map_err(|e| HttpError::new(format!("TLS handshake {host}: {e}")))?;
             Ok(BufReader::with_capacity(
                 16 * 1024,
                 RawStream::Tls(Box::new(tls)),
@@ -459,7 +349,6 @@ impl HttpClient {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(HttpInner {
-                tls: OnceLock::new(),
                 pool: Mutex::new(HashMap::new()),
                 dns_cache: Mutex::new(HashMap::new()),
             }),

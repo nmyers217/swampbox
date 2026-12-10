@@ -34,11 +34,9 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 libc = "0.2"
 log = "0.4"
 rquickjs = "0.15"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.44", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [profile.release]
 opt-level = "z"

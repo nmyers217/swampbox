@@ -11,6 +11,7 @@ pub mod parse;
 pub mod player;
 pub mod server;
 pub mod stream;
+mod tls;
 
 pub use server::run_daemon;
 
