@@ -15,6 +15,7 @@ endif
 BUILD_DIR    := build
 REL_DIR      := $(BUILD_DIR)/release
 TEST_DIR     := $(BUILD_DIR)/asan
+VENDOR_GEN   := $(BUILD_DIR)/vendor/gen
 VENDOR_REL   := $(BUILD_DIR)/vendor/release
 VENDOR_ASAN  := $(BUILD_DIR)/vendor/asan
 
@@ -22,10 +23,13 @@ MBEDTLS_INC  := -Ivendor/mbedtls_config -Ivendor/mbedtls/include -Ivendor/mbedtl
                 -DMBEDTLS_CONFIG_FILE=\"sb_mbedtls_config.h\" \
                 -DMBEDTLS_PSA_CRYPTO_CONFIG_FILE=\"sb_psa_config.h\"
 TINFL_INC    := -Ivendor/tinfl
+QJS_INC      := -Ivendor/quickjs
+
+EJS_ASSETS_H := $(VENDOR_GEN)/ejs_assets.h
 
 COMMON_FLAGS := -std=c11 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread \
 	-DSB_VERSION=\"$(VERSION)\" -DSB_PLUGIN_ID=\"ogremagi.swampbox\" \
-	-Isrc $(MBEDTLS_INC) $(TINFL_INC) \
+	-Isrc -I$(VENDOR_GEN) $(MBEDTLS_INC) $(TINFL_INC) $(QJS_INC) \
 	-Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -Wnull-dereference \
 	-Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition
 
@@ -39,7 +43,9 @@ LDLIBS := -lm
 ASAN_CFLAGS := $(COMMON_FLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_LDFLAGS := -pthread -fsanitize=address,undefined
 
-VENDOR_BASE_FLAGS := -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread $(MBEDTLS_INC) $(TINFL_INC) -w
+VENDOR_BASE_FLAGS := -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread \
+	$(MBEDTLS_INC) $(TINFL_INC) $(QJS_INC) \
+	-DCONFIG_VERSION=\"2025-04-26\" -w
 VENDOR_REL_CFLAGS := $(VENDOR_BASE_FLAGS) -Os -DNDEBUG \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -fomit-frame-pointer
@@ -47,7 +53,9 @@ VENDOR_ASAN_CFLAGS := $(VENDOR_BASE_FLAGS) -O1 -g -fsanitize=address,undefined -
 
 MBEDTLS_SRCS := $(wildcard vendor/mbedtls/library/*.c)
 TINFL_SRCS   := vendor/tinfl/miniz_tinfl.c
-VENDOR_SRCS  := $(MBEDTLS_SRCS) $(TINFL_SRCS)
+QJS_SRCS     := vendor/quickjs/quickjs.c vendor/quickjs/dtoa.c \
+                vendor/quickjs/libregexp.c vendor/quickjs/libunicode.c
+VENDOR_SRCS  := $(MBEDTLS_SRCS) $(TINFL_SRCS) $(QJS_SRCS)
 
 VENDOR_REL_OBJS  := $(patsubst vendor/%.c,$(VENDOR_REL)/obj/%.o,$(VENDOR_SRCS))
 VENDOR_ASAN_OBJS := $(patsubst vendor/%.c,$(VENDOR_ASAN)/obj/%.o,$(VENDOR_SRCS))
@@ -61,6 +69,7 @@ LIB_SRCS := \
 	src/core/error.c \
 	src/core/config.c \
 	src/core/json.c \
+	src/core/model.c \
 	src/core/loop.c \
 	src/net/dns.c \
 	src/net/tls.c \
@@ -68,6 +77,10 @@ LIB_SRCS := \
 	src/net/art.c \
 	src/ytm/auth.c \
 	src/ytm/innertube.c \
+	src/ytm/parse.c \
+	src/ytm/qjs.c \
+	src/ytm/ejs.c \
+	src/ytm/stream.c \
 	src/desktop/hypr.c \
 	src/app/server.c \
 	src/app/cli.c
@@ -89,6 +102,24 @@ all: release
 
 release: $(REL_BIN)
 
+$(EJS_ASSETS_H): vendor/ejs/yt.solver.lib.min.js vendor/ejs/yt.solver.core.min.js
+	@mkdir -p $(dir $@)
+	@{ \
+		echo '#ifndef SB_EJS_ASSETS_H'; \
+		echo '#define SB_EJS_ASSETS_H'; \
+		echo '#include <stddef.h>'; \
+		echo '#include <stdint.h>'; \
+		echo 'static const uint8_t SB_EJS_LIB_GZ[] = {'; \
+		gzip -9 -n -c vendor/ejs/yt.solver.lib.min.js | od -An -tx1 -v | awk '{for(i=1;i<=NF;i++) printf "0x%s,", $$i; printf "\n"}'; \
+		echo '};'; \
+		echo 'static const size_t SB_EJS_LIB_GZ_LEN = sizeof(SB_EJS_LIB_GZ);'; \
+		echo 'static const uint8_t SB_EJS_CORE_GZ[] = {'; \
+		gzip -9 -n -c vendor/ejs/yt.solver.core.min.js | od -An -tx1 -v | awk '{for(i=1;i<=NF;i++) printf "0x%s,", $$i; printf "\n"}'; \
+		echo '};'; \
+		echo 'static const size_t SB_EJS_CORE_GZ_LEN = sizeof(SB_EJS_CORE_GZ);'; \
+		echo '#endif'; \
+	} > $@.tmp && mv $@.tmp $@
+
 $(VENDOR_REL)/obj/%.o: vendor/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(VENDOR_REL_CFLAGS) -c $< -o $@
@@ -104,6 +135,9 @@ $(VENDOR_ASAN)/obj/%.o: vendor/%.c
 $(VENDOR_ASAN_LIB): $(VENDOR_ASAN_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $(VENDOR_ASAN_OBJS)
+
+$(REL_DIR)/obj/ytm/ejs.o: $(EJS_ASSETS_H)
+$(TEST_DIR)/obj/ytm/ejs.o: $(EJS_ASSETS_H)
 
 $(REL_DIR)/obj/%.o: src/%.c
 	@mkdir -p $(dir $@)
