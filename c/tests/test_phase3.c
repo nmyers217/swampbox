@@ -15,7 +15,7 @@
 
 static sb_json_t *load_fixture(sb_arena_t *arena, const char *name) {
     char path[256];
-    snprintf(path, sizeof(path), "../crates/swampbox-daemon/tests/fixtures/%s.json", name);
+    snprintf(path, sizeof(path), "tests/fixtures/%s.json", name);
     size_t len = 0;
     char *raw = sb_read_file(path, 4 * 1024 * 1024, &len);
     assert(raw != NULL);

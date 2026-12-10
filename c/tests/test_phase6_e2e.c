@@ -137,7 +137,7 @@ typedef struct {
 
 static char *load_fixture_str(const char *rel) {
     char path[512];
-    snprintf(path, sizeof(path), "../crates/swampbox-daemon/tests/fixtures/%s", rel);
+    snprintf(path, sizeof(path), "tests/fixtures/%s", rel);
     size_t len = 0;
     char *raw = sb_read_file(path, 8U * 1024U * 1024U, &len);
     assert(raw != NULL && len > 0);
