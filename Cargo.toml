@@ -30,7 +30,6 @@ too_many_lines = "allow"
 doc_markdown = "allow"
 
 [workspace.dependencies]
-flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 log = "0.4"
 rquickjs = "0.15"

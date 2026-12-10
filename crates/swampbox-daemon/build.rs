@@ -1,21 +1,22 @@
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
-
 fn compress_asset(rel_src: &str, out_name: &str) {
     println!("cargo:rerun-if-changed={rel_src}");
-    let raw = fs::read(rel_src).expect("read asset");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR");
     let dst = Path::new(&out_dir).join(out_name);
-    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-    enc.write_all(&raw).expect("gzip asset");
-    let compressed = enc.finish().expect("finish gzip asset");
-    fs::write(dst, compressed).expect("write compressed asset");
+    let output = Command::new("gzip")
+        .args(["-9", "-n", "-c", rel_src])
+        .output()
+        .expect("run gzip to compress solver asset");
+    assert!(
+        output.status.success(),
+        "gzip failed for {rel_src}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::write(dst, output.stdout).expect("write compressed asset");
 }
 
 fn main() {

@@ -12,6 +12,7 @@ pub mod player;
 pub mod server;
 pub mod stream;
 mod tls;
+mod zlib;
 
 pub use server::run_daemon;
 

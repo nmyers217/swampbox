@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -8,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use flate2::read::GzDecoder;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{
@@ -17,6 +15,7 @@ use tokio::io::{
 use tokio::net::TcpStream;
 
 use crate::tls::TlsStream;
+use crate::zlib::{GunzipError, gunzip};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
@@ -1053,22 +1052,10 @@ where
 }
 
 fn decompress_gzip(raw: &[u8], max_bytes: Option<usize>) -> Result<Vec<u8>, HttpError> {
-    let dec = GzDecoder::new(raw);
-    let mut out = Vec::new();
-    if let Some(lim) = max_bytes {
-        let mut limited = dec.take(lim.saturating_add(1) as u64);
-        limited
-            .read_to_end(&mut out)
-            .map_err(|e| HttpError::new(format!("gzip decode: {e}")))?;
-        if out.len() > lim {
-            return Err(HttpError::limit_exceeded());
-        }
-    } else {
-        let mut dec = dec;
-        dec.read_to_end(&mut out)
-            .map_err(|e| HttpError::new(format!("gzip decode: {e}")))?;
-    }
-    Ok(out)
+    gunzip(raw, max_bytes).map_err(|e| match e {
+        GunzipError::LimitExceeded => HttpError::limit_exceeded(),
+        GunzipError::Corrupt(msg) => HttpError::new(format!("gzip decode: {msg}")),
+    })
 }
 
 /// Extract the hostname from a strict `https://host[:port]/...` URL (rejects userinfo,
@@ -1290,9 +1277,6 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_keepalive_chunked_gzip_redirect_and_limits() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-        use std::io::Write as _;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::TcpListener;
 
@@ -1326,9 +1310,7 @@ mod tests {
                         let out: Vec<u8> = match path.as_str() {
                             "/ok" => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
                             "/chunked-gz" => {
-                                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-                                enc.write_all(b"compressed swampbox payload").unwrap();
-                                let gz = enc.finish().unwrap();
+                                let gz = crate::zlib::gzip_compress(b"compressed swampbox payload");
                                 let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n".to_vec();
                                 let mid = gz.len() / 2;
                                 resp.extend_from_slice(format!("{mid:x}\r\n").as_bytes());
