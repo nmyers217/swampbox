@@ -630,6 +630,7 @@ Item {
       }
     } else if (msg.event === "hypr.reloaded") {
       if (wantGlobalKeys) keysSyncTimer.restart()
+      glassBlur.refresh()
     } else if (msg.event === "visualizer" && msg.data) {
       if (Array.isArray(msg.data.bars)) visualizerBars = msg.data.bars
       if (Array.isArray(msg.data.wave)) visualizerWave = msg.data.wave

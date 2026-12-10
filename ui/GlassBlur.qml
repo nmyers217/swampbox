@@ -3,7 +3,7 @@ import Quickshell
 import Quickshell.Io
 
 // Runtime Hyprland frosted-glass layer rule for the `swampbox-glass` namespace.
-// Uses ignore_alpha = 0.6 so drop shadows never trigger a jagged blur halo.
+// Uses ignore_alpha = 0.3 (matching Omarchy's glassy layers) so the card blurs cleanly without halos.
 // Restores every modified Hyprland blur setting cleanly when disabled or unloaded.
 Item {
   id: g
@@ -50,7 +50,7 @@ Item {
     lua(
       ruleOffLua +
       "_G.__swampbox_v2_glass = { hl.layer_rule({ match = { namespace = [[^" + ns + "$]] }, " +
-      "blur = true, blur_popups = true, ignore_alpha = 0.6, no_anim = true }) }"
+      "blur = true, blur_popups = true, ignore_alpha = 0.3, no_anim = true }) }"
     )
   }
 

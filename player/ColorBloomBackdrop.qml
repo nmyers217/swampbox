@@ -27,7 +27,7 @@ Item {
     radius: root.radius
     color: {
       const c = SwampTheme.Palette.card
-      const alpha = root.compositorBlur ? (SwampTheme.Palette.light ? 0.72 : 0.68) : 0.96
+      const alpha = root.compositorBlur ? (SwampTheme.Palette.light ? 0.58 : 0.52) : 0.96
       return Qt.rgba(c.r, c.g, c.b, alpha)
     }
   }
@@ -97,7 +97,9 @@ Item {
         cache: false
         sourceSize: Qt.size(160, 160)
         opacity: bloomContainer.activeSlot === index
-          ? (SwampTheme.Palette.light ? 0.22 : (root.compositorBlur ? 0.30 : 0.36))
+          ? (SwampTheme.Palette.light
+              ? (root.compositorBlur ? 0.18 : 0.22)
+              : (root.compositorBlur ? 0.22 : 0.36))
           : 0.0
         Behavior on opacity {
           NumberAnimation {
@@ -122,20 +124,20 @@ Item {
         GradientStop {
           position: 0.0
           color: SwampTheme.Palette.light
-            ? Qt.rgba(1, 1, 1, 0.42)
-            : Qt.rgba(0, 0, 0, 0.26)
+            ? Qt.rgba(1, 1, 1, root.compositorBlur ? 0.22 : 0.42)
+            : Qt.rgba(0, 0, 0, root.compositorBlur ? 0.10 : 0.26)
         }
         GradientStop {
           position: 0.55
           color: SwampTheme.Palette.light
-            ? Qt.rgba(1, 1, 1, 0.56)
-            : Qt.rgba(0, 0, 0, 0.44)
+            ? Qt.rgba(1, 1, 1, root.compositorBlur ? 0.34 : 0.56)
+            : Qt.rgba(0, 0, 0, root.compositorBlur ? 0.22 : 0.44)
         }
         GradientStop {
           position: 1.0
           color: SwampTheme.Palette.light
-            ? Qt.rgba(1, 1, 1, 0.72)
-            : Qt.rgba(0, 0, 0, 0.64)
+            ? Qt.rgba(1, 1, 1, root.compositorBlur ? 0.48 : 0.72)
+            : Qt.rgba(0, 0, 0, root.compositorBlur ? 0.36 : 0.64)
         }
       }
     }
