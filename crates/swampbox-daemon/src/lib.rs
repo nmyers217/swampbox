@@ -9,6 +9,7 @@ pub mod mpris;
 pub mod offline;
 pub mod parse;
 pub mod player;
+mod qjs;
 pub mod server;
 pub mod stream;
 mod tls;

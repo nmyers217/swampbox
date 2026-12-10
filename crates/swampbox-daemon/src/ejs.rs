@@ -6,11 +6,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::http::HttpClient;
+use crate::qjs::QjsRuntime;
 use crate::zlib::gunzip;
 use log::{debug, info, warn};
-use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
+use swampbox_core::sha1_hex;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::{CHROME_UA, YTM_ORIGIN};
@@ -383,7 +384,7 @@ impl EjsSolver {
             },
             None => job,
         };
-        let new_tx = spawn_quickjs_worker()?;
+        let new_tx = spawn_quickjs_worker(self.cache_dir.clone())?;
         new_tx.send(unsent).map_err(|_| {
             SwampboxError::new(ErrorCode::AudioFailed, "ejs worker failed to start")
         })?;
@@ -392,12 +393,12 @@ impl EjsSolver {
     }
 }
 
-fn spawn_quickjs_worker() -> Result<mpsc::Sender<WorkerJob>> {
+fn spawn_quickjs_worker(cache_dir: PathBuf) -> Result<mpsc::Sender<WorkerJob>> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
     thread::Builder::new()
         .name("swampbox-ejs".to_string())
         .stack_size(WORKER_THREAD_STACK)
-        .spawn(move || run_quickjs_worker(&rx))
+        .spawn(move || run_quickjs_worker(&rx, &cache_dir))
         .map_err(|e| {
             SwampboxError::new(
                 ErrorCode::AudioFailed,
@@ -408,9 +409,9 @@ fn spawn_quickjs_worker() -> Result<mpsc::Sender<WorkerJob>> {
     Ok(tx)
 }
 
-fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
+fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>, cache_dir: &Path) {
     {
-        let engine = match QuickJsEngine::new() {
+        let engine = match QuickJsEngine::new(Some(cache_dir)) {
             Ok(engine) => engine,
             Err(err) => {
                 warn!("failed to initialize embedded QuickJS EJS engine: {err}");
@@ -492,64 +493,178 @@ fn run_quickjs_worker(rx: &mpsc::Receiver<WorkerJob>) {
     trim_heap();
 }
 
+const BYTECODE_MAGIC: &[u8; 8] = b"SBQBC01\0";
+const BOOTSTRAP_CHUNK_COUNT: usize = 5;
+
+fn bytecode_cache_path(cache_dir: &Path) -> PathBuf {
+    let mut key_material = Vec::with_capacity(
+        SOLVER_LIB_JS_GZ.len()
+            + SOLVER_CORE_JS_GZ.len()
+            + BOOTSTRAP_PRELUDE_JS.len()
+            + BOOTSTRAP_WIRE_LIB_JS.len()
+            + BOOTSTRAP_HANDLER_JS.len()
+            + 16,
+    );
+    key_material.extend_from_slice(b"qjs-0.15-v1:");
+    key_material.extend_from_slice(SOLVER_LIB_JS_GZ);
+    key_material.extend_from_slice(SOLVER_CORE_JS_GZ);
+    key_material.extend_from_slice(BOOTSTRAP_PRELUDE_JS.as_bytes());
+    key_material.extend_from_slice(BOOTSTRAP_WIRE_LIB_JS.as_bytes());
+    key_material.extend_from_slice(BOOTSTRAP_HANDLER_JS.as_bytes());
+    let digest = sha1_hex(&key_material);
+    cache_dir.join(format!("solver-{}.qbc", &digest[..12]))
+}
+
+fn decode_bytecode_bundle(raw: &[u8]) -> Option<Vec<&[u8]>> {
+    if raw.len() < BYTECODE_MAGIC.len() + 4 || &raw[..8] != BYTECODE_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(raw[8..12].try_into().ok()?) as usize;
+    if count != BOOTSTRAP_CHUNK_COUNT {
+        return None;
+    }
+    let mut pos = 12;
+    let mut chunks = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len_bytes: [u8; 4] = raw.get(pos..pos + 4)?.try_into().ok()?;
+        pos += 4;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        let end = pos.checked_add(len)?;
+        chunks.push(raw.get(pos..end)?);
+        pos = end;
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some(chunks)
+}
+
+fn encode_bytecode_bundle(chunks: &[Vec<u8>]) -> Vec<u8> {
+    let total: usize = 12 + chunks.iter().map(|c| 4 + c.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(BYTECODE_MAGIC);
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for chunk in chunks {
+        out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+fn save_bytecode_bundle(cache_dir: &Path, target: &Path, chunks: &[Vec<u8>]) {
+    if fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let encoded = encode_bytecode_bundle(chunks);
+    let tmp = target.with_extension("qbc.tmp");
+    if fs::write(&tmp, &encoded).is_ok() && fs::rename(&tmp, target).is_ok() {
+        // Clean up older solver-*.qbc cache files so disk stays tidy across updates.
+        if let Ok(entries) = fs::read_dir(cache_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p != target
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && name.starts_with("solver-")
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("qbc"))
+                {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 struct QuickJsEngine {
-    runtime: Runtime,
-    context: Context,
+    runtime: QjsRuntime,
 }
 
 impl QuickJsEngine {
-    fn new() -> Result<Self> {
-        let runtime = Runtime::new().map_err(|e| {
+    fn new(cache_dir: Option<&Path>) -> Result<Self> {
+        let runtime = QjsRuntime::new(QJS_MAX_STACK, QJS_MEMORY_LIMIT).map_err(|e| {
             SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs runtime: {e}"))
         })?;
-        runtime.set_max_stack_size(QJS_MAX_STACK);
-        runtime.set_memory_limit(QJS_MEMORY_LIMIT);
 
-        let context = Context::full(&runtime).map_err(|e| {
-            SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs context: {e}"))
+        let cache_path = cache_dir.map(bytecode_cache_path);
+        if let Some(ref path) = cache_path
+            && let Ok(raw) = fs::read(path)
+            && let Some(chunks) = decode_bytecode_bundle(&raw)
+        {
+            let mut loaded_ok = true;
+            for chunk in chunks {
+                if runtime.eval_bytecode(chunk).is_err() {
+                    loaded_ok = false;
+                    break;
+                }
+            }
+            if loaded_ok {
+                debug!("loaded QuickJS EJS solver from disk bytecode cache");
+                return Ok(Self { runtime });
+            }
+            let _ = fs::remove_file(path);
+            // Recreate a clean runtime if a stale/corrupt bytecode blob partially ran.
+            return Self::from_source(cache_dir);
+        }
+
+        Self::compile_and_load(runtime, cache_dir, cache_path.as_deref())
+    }
+
+    fn from_source(cache_dir: Option<&Path>) -> Result<Self> {
+        let runtime = QjsRuntime::new(QJS_MAX_STACK, QJS_MEMORY_LIMIT).map_err(|e| {
+            SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs runtime: {e}"))
         })?;
+        let cache_path = cache_dir.map(bytecode_cache_path);
+        Self::compile_and_load(runtime, cache_dir, cache_path.as_deref())
+    }
 
+    fn compile_and_load(
+        runtime: QjsRuntime,
+        cache_dir: Option<&Path>,
+        cache_path: Option<&Path>,
+    ) -> Result<Self> {
         let solver_lib = gunzip_str(SOLVER_LIB_JS_GZ)?;
         let solver_core = gunzip_str(SOLVER_CORE_JS_GZ)?;
+        let mut compiled = Vec::with_capacity(BOOTSTRAP_CHUNK_COUNT);
 
-        context.with(|ctx| -> Result<()> {
-            for (label, script) in [
-                ("prelude", BOOTSTRAP_PRELUDE_JS),
-                ("yt.solver.lib", solver_lib.as_str()),
-                ("wire_lib", BOOTSTRAP_WIRE_LIB_JS),
-                ("yt.solver.core", solver_core.as_str()),
-                ("handler", BOOTSTRAP_HANDLER_JS),
-            ] {
-                ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| {
-                    SwampboxError::new(
-                        ErrorCode::AudioFailed,
-                        format!("quickjs bootstrap ({label}): {e}"),
-                    )
-                })?;
-            }
-            Ok(())
-        })?;
+        for (label, script) in [
+            ("prelude", BOOTSTRAP_PRELUDE_JS),
+            ("yt.solver.lib", solver_lib.as_str()),
+            ("wire_lib", BOOTSTRAP_WIRE_LIB_JS),
+            ("yt.solver.core", solver_core.as_str()),
+            ("handler", BOOTSTRAP_HANDLER_JS),
+        ] {
+            let bytecode = runtime.compile_to_bytecode(label, script).map_err(|e| {
+                SwampboxError::new(
+                    ErrorCode::AudioFailed,
+                    format!("quickjs compile ({label}): {e}"),
+                )
+            })?;
+            runtime.eval_bytecode(&bytecode).map_err(|e| {
+                SwampboxError::new(
+                    ErrorCode::AudioFailed,
+                    format!("quickjs bootstrap ({label}): {e}"),
+                )
+            })?;
+            compiled.push(bytecode);
+        }
 
-        Ok(Self { runtime, context })
+        if let (Some(dir), Some(path)) = (cache_dir, cache_path) {
+            save_bytecode_bundle(dir, path, &compiled);
+        }
+
+        Ok(Self { runtime })
     }
 
     fn call_handler(&self, payload: &Value) -> Result<Value> {
         let raw_req = serde_json::to_string(payload)?;
-        let raw_resp: String = self.context.with(|ctx| {
-            let func: Function =
-                ctx.globals()
-                    .get("__swampbox_handle")
-                    .catch(&ctx)
-                    .map_err(|e| {
-                        SwampboxError::new(
-                            ErrorCode::AudioFailed,
-                            format!("quickjs missing handler: {e}"),
-                        )
-                    })?;
-            func.call::<_, String>((raw_req,)).catch(&ctx).map_err(|e| {
+        let raw_resp = self
+            .runtime
+            .call_global_str("__swampbox_handle", &raw_req)
+            .map_err(|e| {
                 SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs call: {e}"))
-            })
-        })?;
+            })?;
 
         let val: Value = serde_json::from_str(&raw_resp).map_err(|e| {
             SwampboxError::new(ErrorCode::AudioFailed, format!("quickjs json: {e}"))
@@ -647,7 +762,13 @@ mod tests {
 
     #[test]
     fn embedded_quickjs_loads_ejs_and_solves_preprocessed_challenges() {
-        let engine = QuickJsEngine::new().expect("QuickJS should load yt-dlp/ejs bundles");
+        let tmp = crate::test_util::TempDir::new();
+        let engine =
+            QuickJsEngine::new(Some(tmp.path())).expect("QuickJS should load yt-dlp/ejs bundles");
+        assert!(
+            bytecode_cache_path(tmp.path()).is_file(),
+            "first boot should persist QuickJS bytecode cache"
+        );
         let mock_preprocessed = r"
             _result.n = (val) => 'solved_n_' + val;
             _result.sig = (val) => val.split('').reverse().join('');
@@ -663,6 +784,14 @@ mod tests {
             .expect("QuickJS should reuse cached preprocessed player");
         assert_eq!(out_n2.as_deref(), Some("solved_n_second"));
         assert_eq!(out_sig2, None);
+
+        // Second boot should load cleanly from the disk bytecode cache.
+        let cached = QuickJsEngine::new(Some(tmp.path()))
+            .expect("QuickJS should reload from disk bytecode cache");
+        let (out_n3, _) = cached
+            .solve(Some(mock_preprocessed), Some("cached"), None)
+            .expect("cached QuickJS engine should solve");
+        assert_eq!(out_n3.as_deref(), Some("solved_n_cached"));
     }
 
     #[tokio::test]
