@@ -193,7 +193,7 @@
 
   "settings.sound.heading": "Playback & Sound",
   "settings.sound.notify": "Notify when track changes",
-  "settings.sound.startPaused": "Resume paused on startup",
+  "settings.sound.startPaused": "Keep paused on startup",
   "settings.sound.normalizeLoudness": "Normalize track loudness",
   "settings.sound.trimSilence": "Trim leading & trailing silence",
   "settings.sound.crossfade": "Track crossfade",
