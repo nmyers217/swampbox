@@ -1,8 +1,8 @@
 # 🎵 Swampbox
 
-Fixing everything wrong with YouTube Music on the desktop of the future. Native, impossibly lightweight, and built right into your [Omarchy](https://omarchy.org) bar. The fastest, leanest, most delightful way to use YouTube Music — even better than opening it in a browser tab.
+Fixing everything wrong with YouTube Music on the desktop of the future — since Google still won't build a native app. Built straight into your [Omarchy](https://omarchy.org) bar: **a complete, zero-compromise YouTube Music player** that beats Google's own web app on features and still somehow ends up as probably the tiniest full-featured YTM client ever built.
 
-> 🚀 **Swampbox v4.0 is here:** Rebuilt from scratch in **static C11 + `musl`** — **~1.5–2.2 MiB of RAM in `btop` *while playing music***, **zero dynamic `.so` libraries**, one **1.25 MB** static binary, and **100% of the music**. Over 90% less memory than v3.4, and ~300x lighter than a browser tab. [Read the v4.0 breakdown →](CHANGELOG.md)
+> 🚀 **Swampbox v4.0 — The Zero-Dependency Static C11 Rewrite:** *Under **2 MB of RAM in `btop` while actively playing music**, **0 shared libraries** (not even `libc`), a single **1.25 MB** static Linux binary, and **100% of the music**.* [Read the unhinged v4.0 changelog →](CHANGELOG.md)
 
 <p align="center">
   <img src="docs/desktop-preview.jpg" alt="Swampbox on the Omarchy desktop" width="100%" />
@@ -21,7 +21,7 @@ Fixing everything wrong with YouTube Music on the desktop of the future. Native,
 
 ## ✨ What it does
 
-Most desktop YouTube Music apps just wrap a whole web browser in the background and quietly eat half a gigabyte of RAM all day. Swampbox v4.0 runs as a single self-contained static C11 binary with **zero shared library dependencies** — using around **1.55 MiB in `btop` while idle** and **~1.5–2.2 MiB while actively streaming, decoding, equalizing, and visualizing music**. You can leave it running forever without even seeing a blip in your system monitor, and it still feels faster and nicer to use than a browser tab anyway.
+Most desktop YouTube Music apps just bolt an entire web browser onto the back of a music player and quietly eat half a gigabyte of RAM all day like it's normal. Swampbox v4.0 is a ground-up static **C11 + `musl`** daemon with **zero dynamic `.so` dependencies** that uses roughly **1.5 MiB idle** and **1.5–2.2 MiB in `btop` while actively streaming, decoding, equalizing, and visualizing audio**. That's smaller than a single album cover PNG in a browser tab — you can leave it running 24/7 and have to squint in `btop` to make sure it's even alive. And honestly, it ends up feeling faster and nicer to use than a browser tab anyway.
 
 - 🎛️ **Lives in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
 - 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, cycle between a spinning CD wheel, Cover Flow, and a full-size **live audio visualizer**, and open quick drawers for a **10-band equalizer**, **sleep timer** (with a gentle fade-out), **audio output switcher**, and **Up Next queue**.
@@ -34,23 +34,25 @@ Most desktop YouTube Music apps just wrap a whole web browser in the background 
 
 ## ⚡ As of Swampbox v4.0
 
-| | Typical Browser / Electron Player | **Swampbox v4.0** |
-| :--- | :---: | :---: |
-| **Memory in `btop` (idle / playing)** | ~500–730 MB | **~1.55 MiB** *(~1.5–2.2 MiB playing)* |
-| **App size** | ~150+ MB | **1.25 MB** *(single static `musl` binary)* |
-| **Shared libraries (`ldd` / `.so`)** | 100+ | **0** *(idle and playing)* |
-| **Background threads** | 30+ | **1 idle · 3 playing** |
-| **Track start** | ~1–2 s | **~200–300 ms** *(instant offline)* |
-| **Extra runtime required** | Chromium / Electron / Node | **None** *(zero-dep static Linux binary)* |
+Measured live in `btop` (`/proc/<pid>/statm` RSS — no PSS tricks, signed in with MPRIS2 active):
 
-Want the full story on how we got a full-featured YouTube Music client under 2 MiB in `btop` with zero shared libraries? Check out [CHANGELOG.md](CHANGELOG.md).
+| | Google's Web App / Electron | Swampbox v3.4 | **Swampbox v4.0** |
+| :--- | :---: | :---: | :---: |
+| **Memory in `btop` (idle / playing)** | ~500–730 MB | 19.22 MB *(idle)* | **~1.55 MiB** *(**~1.5–2.2 MiB** playing)* |
+| **App size** | ~150+ MB | 6.53 MB | **1.25 MB** *(single static binary)* |
+| **Shared libraries (`.so`)** | 100+ | 7+ *(19+ playing)* | **0** *(idle AND playing)* |
+| **Background threads** | 30+ | 7 | **1–3** *(idle / playing)* |
+| **Track start** | ~1–2 s | ~300 ms | **~200–300 ms** *(instant offline)* |
+| **Extra runtime required** | Chrome / Electron / $2T of JavaScript | Rust / PipeWire / Opus libs | **None** *(true static Linux binary)* |
+
+If you want the full story of how we evicted `glibc`, `libpipewire`, and 237 crates from the building — plus every wild thing shipping in v4.0 and the philosophy behind the project — check out [CHANGELOG.md](CHANGELOG.md).
 
 ## 🚀 Install
 
 ### What you need
-- 🖥️ **Omarchy 4.5+** (with `pipewire-pulse` running — standard on Omarchy)
+- 🖥️ **Omarchy 4.5+** (with `pipewire-pulse` running, which Omarchy ships by default)
 - 🌐 **A Chromium-based browser** (`chromium`, `brave`, `chrome`, or `vivaldi`), only opened once when you sign in to Google and closed right after
-- 🛠️ **C compiler & `make`** *(optional on `x86_64`)* — Swampbox automatically grabs the verified static prebuilt binary from GitHub Releases and only falls back to a sub-second local C11 build if needed (install `musl` if building static from source)
+- 🛠️ **A C compiler (`musl-gcc` or `gcc`) + `make`** *(optional on `x86_64`)*, since Swampbox automatically grabs a verified static prebuilt binary from GitHub Releases and only falls back to a `<1s` local build if needed
 
 ### Install in two commands
 
@@ -121,18 +123,18 @@ For anyone curious about how it works or looking to poke around the code:
 BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
         │
    Service.qml  ──(Unix socket 0600, JSON-lines)──▶  swampbox daemon (static C11 + musl, epoll, 0 .so libs)
-        │                                                ├── Direct UDP DNS + HTTP/1.1 keep-alive + static mbedTLS 3.6.3 (TLS 1.3)
+        │                                                ├── Direct UDP DNS + static mbedTLS 3.6.3 (TLS 1.3) + HTTP/1.1 keep-alive pool
         │                                                ├── InnerTube API client (WEB_REMIX + ANDROID_MUSIC)
-        │                                                ├── Stream resolver ──▶ ephemeral `swampbox __ejs-worker` (QuickJS + .qbc cache)
-        │                                                ├── Audio: HTTP range / local offline ─▶ WebM/MP4 demuxer + static Opus / MIT glint_aac
-        │                                                │     └─▶ 48 kHz resampler ─▶ SPSC ring ─▶ 10-band EQ ─▶ pipewire-pulse Unix socket
-        ├── Quickshell.Services.Pipewire (sinks)         ├── Direct D-Bus Unix socket MPRIS2 + Hyprland socket2 watcher
+        │                                                ├── Ephemeral QuickJS yt-dlp/ejs subprocess (`swampbox __ejs-worker`, 10s idle exit)
+        │                                                ├── Audio: HTTP range / local offline ─▶ WebM/MP4 demuxer + static Opus & MIT glint_aac
+        │                                                │     └─▶ 48 kHz resampler ─▶ SPSC ring ─▶ 10-band biquad EQ ─▶ direct pipewire-pulse socket
+        ├── Quickshell.Services.Pipewire (sinks)         ├── Direct D-Bus Unix socket MPRIS2 + Hyprland socket2 listener
         └── notify-send (cached local art)               ├── Loopback keep-alive LRU artwork cache & offline audio store (~/.cache/ogremagi.swampbox/)
                                                          └── Session & playback state (0600 JSON, background cookie rotation)
 ```
 
-- 🔊 **Zero-`.so` audio pipeline:** Streams HTTP byte-range chunks (or local offline files) through an in-tree C11 WebM/MP4/DASH demuxer into static decoder-only `libopus 1.5.2` (BSD-3) or our pure-C11 MIT `glint_aac` AAC-LC decoder (`15.3 KB`, `81.8 dB` SNR vs `libfdk-aac`), resamples to a unified 48 kHz pipeline for seamless crossfading across 44.1/48 kHz tracks, applies 10-band biquad EQ, loudness normalization, crossfade, and silence trimming, and streams directly over `$XDG_RUNTIME_DIR/pulse/native` (`pipewire-pulse` native socket protocol — releasing automatically after 5 minutes idle).
-- 🧩 **Ephemeral stream solving:** Bundles official Unlicense `yt-dlp/ejs` inside QuickJS, launched on demand as an isolated `swampbox __ejs-worker` subprocess with disk-cached QuickJS bytecode (`solver-*.qbc`) that exits after 10 seconds idle. No Node.js, no Python, and QuickJS's VM and heap never touch the daemon's memory space.
+- 🔊 **Zero-`.so` audio pipeline:** Streams HTTP byte-range chunks (or local offline files) through an in-tree C11 WebM/MP4/DASH demuxer into static decoder-only `libopus 1.5.2` (BSD-3) or our pure-C11 MIT `glint_aac` decoder (`15.3 KB`, `81.8 dB` SNR vs `libfdk-aac`), resamples to a unified 48 kHz pipeline for seamless crossfading across 44.1/48 kHz tracks, runs 10-band biquad EQ, loudness normalization, crossfade, silence trimming, and 30 Hz FFT visualization, and writes straight to `$XDG_RUNTIME_DIR/pulse/native` (`pipewire-pulse`) without loading `libpipewire`, `libspa`, `libdbus`, or `libsystemd` (releasing the stream automatically after 5 minutes idle).
+- 🧩 **Ephemeral stream solving:** Bundles official Unlicense `yt-dlp/ejs` with disk-cached QuickJS bytecode (`solver-*.qbc`) inside a self-invoked `swampbox __ejs-worker` subprocess that spins up only when resolving a track URL and auto-exits after 10 seconds idle — keeping QuickJS's VM and heap completely out of the daemon's memory space (zero Node.js or Python needed). Persists player metadata on disk and prewarms the restored track on daemon startup so resuming after a restart feels instant.
 - 🔒 **Privacy & local files:** Session cookies and playback state are stored `0600` under `~/.local/share/ogremagi.swampbox/`. Caches live in `~/.cache/ogremagi.swampbox/`, and the RPC socket (`0600`) lives in `/run/user/$UID/ogremagi.swampbox/bridge.sock`. The artwork proxy binds strictly to `127.0.0.1` and allowlists YouTube/Google HTTPS image hosts. Zero telemetry.
 
 ### 💻 CLI
@@ -153,16 +155,15 @@ swampbox uninstall           # stop daemon & remove all local data/caches
 ```
 
 ### 📁 Repository layout & checks
-- `c/src/core/`: allocator/buffer/JSON/SHA-1/config/model/`epoll` event loop
-- `c/src/net/`: direct UDP DNS, static `mbedTLS 3.6.3` TLS 1.3, HTTP/1.1 keep-alive pool, loopback art proxy
-- `c/src/ytm/`: InnerTube client & parsers, auth/cookie rotation, stream resolver, ephemeral QuickJS `yt-dlp/ejs` worker
-- `c/src/audio/`: WebM/MP4/DASH demuxer, static `libopus` + MIT `glint_aac` decoder, 48 kHz resampler, SPSC ring, 10-band EQ/DSP/FFT viz, direct `pipewire-pulse` socket client
-- `c/src/desktop/`: direct D-Bus wire-protocol MPRIS2, Hyprland `socket2` watcher, audio sink control
-- `c/src/app/`: playback engine, queue, persistence, offline store, Unix socket RPC server, CLI
-- `c/vendor/`: minimal static `mbedTLS 3.6.3`, decoder-only `opus 1.5.2`, pure-C11 MIT `glint_aac`, `quickjs-ng`, `tinfl`, and gzipped `yt-dlp/ejs`
+- `c/src/core/`: growable buffers, JSON parser/builder, typed models, SHA-1, config/XDG paths, `epoll` loop
+- `c/src/net/`: direct UDP DNS, static `mbedTLS 3.6.3` TLS 1.3 client, HTTP/1.1 keep-alive pool, loopback LRU artwork proxy
+- `c/src/ytm/`: Google/InnerTube auth & API client, golden-tested parsers, ephemeral QuickJS `yt-dlp/ejs` worker & stream resolver
+- `c/src/audio/`: range source, WebM/MP4/DASH demuxer, static Opus & MIT `glint_aac` decoder, SPSC ring, 48 kHz resampler, 10-band EQ/DSP, 30 Hz visualizer, direct `pipewire-pulse` socket output
+- `c/src/desktop/` & `c/src/app/`: direct D-Bus MPRIS2, Hyprland `socket2`, queue, persistence, offline store, Unix socket RPC server, engine, and CLI
+- `c/vendor/`: static minimal `mbedTLS 3.6.3`, `quickjs-ng`, `tinfl`, decoder-only `opus-1.5.2`, pure-C11 MIT `glint_aac`
 - `manifest.json`, `Service.qml`, `BarWidget.qml`, `ui/`, `player/`, `panel/`, `views/`, `theme/`, `lib/`, `i18n/`: Omarchy 4.5+ QML plugin
-- `bin/swampbox`: launcher wrapper (verified static prebuilt `x86_64` releases with `make -C c release` fallback; set `SWAMPBOX_FORCE_BUILD=1` to always build locally)
-- `scripts/check.sh`, `scripts/qml_smoke.sh`, & `scripts/bench.sh`: full validation suite (6 ASan/UBSan/LSan C11 suites, 19 JS tests, `qmllint`, offscreen Quickshell smoke test) and live `btop` footprint benchmark
+- `bin/swampbox`: launcher wrapper (verified prebuilt static `x86_64` releases with `<1s` `make -C c release` fallback; set `SWAMPBOX_FORCE_BUILD=1` to always build locally)
+- `scripts/check.sh`, `scripts/qml_smoke.sh`, & `scripts/bench.sh`: full validation suite (6 ASan/UBSan/LSan C11 suites + 19 Node tests + `qmllint` + 18 offscreen QML checks) and honest `btop` footprint benchmark
 
 ```bash
 ./scripts/check.sh
