@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::http::HttpClient;
 use crate::qjs::QjsRuntime;
-use crate::zlib::gunzip;
+use flate2::read::GzDecoder;
 use log::{debug, info, warn};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
@@ -23,18 +24,16 @@ const SOLVER_CORE_JS_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/yt.solver.core.min.js.gz"));
 
 fn gunzip_str(bytes: &[u8]) -> Result<String> {
-    let raw = gunzip(bytes, None).map_err(|e| {
-        SwampboxError::new(
-            ErrorCode::AudioFailed,
-            format!("decompress solver asset: {e:?}"),
-        )
-    })?;
-    String::from_utf8(raw).map_err(|e| {
-        SwampboxError::new(
-            ErrorCode::AudioFailed,
-            format!("decode solver asset utf8: {e}"),
-        )
-    })
+    let mut out = String::new();
+    GzDecoder::new(bytes)
+        .read_to_string(&mut out)
+        .map_err(|e| {
+            SwampboxError::new(
+                ErrorCode::AudioFailed,
+                format!("decompress solver asset: {e}"),
+            )
+        })?;
+    Ok(out)
 }
 const PLAYER_META_TTL: Duration = Duration::from_hours(6);
 const WORKER_IDLE_TTL: Duration = Duration::from_secs(30);
