@@ -21,7 +21,7 @@ Fixing everything wrong with YouTube Music on the desktop of the future. Native,
 
 ## ✨ What it does
 
-Most desktop YouTube Music apps just wrap a whole web browser in the background and quietly eat half a gigabyte of RAM all day. Swampbox runs natively instead, using around **11 MB of memory** while idle and **~15 MB** while playing, so you can leave it running all day without even noticing it's there. And honestly, it ends up feeling faster and nicer to use than a browser tab anyway.
+Most desktop YouTube Music apps just wrap a whole web browser in the background and quietly eat half a gigabyte of RAM all day. Swampbox runs natively instead, using around **9 MB of memory** while idle and **~15.5 MB** while playing, so you can leave it running all day without even noticing it's there. And honestly, it ends up feeling faster and nicer to use than a browser tab anyway.
 
 - 🎛️ **Lives in your bar:** Album art with a live progress ring, quick play/pause/skip buttons, hover preview, scroll for volume, and `Shift + scroll` to scrub through a song.
 - 💿 **A clean mini-player:** Switch between Full, Compact, and Small layouts, cycle between a spinning CD wheel, Cover Flow, and a full-size **live audio visualizer**, and open quick drawers for a **10-band equalizer**, **sleep timer** (with a gentle fade-out), **audio output switcher**, and **Up Next queue**.
@@ -36,9 +36,9 @@ Most desktop YouTube Music apps just wrap a whole web browser in the background 
 
 | | Typical Browser / Electron Player | **Swampbox v4.0** |
 | :--- | :---: | :---: |
-| **Memory (idle / playing)** | ~500–730 MB | **~11 MB** *(~15 MB playing)* |
-| **App size** | ~150+ MB | **4.8 MB** *(single native binary)* |
-| **Background threads** | 30+ | **4** *(5 playing)* |
+| **Memory (idle / playing)** | ~500–730 MB | **~9 MB** *(~15.5 MB playing)* |
+| **App size** | ~150+ MB | **3.15 MB** *(single native binary)* |
+| **Background threads** | 30+ | **4–5** *(idle / playing)* |
 | **Track start** | ~1–2 s | **~200–300 ms** *(instant offline)* |
 | **Extra runtime required** | Chromium / Electron | **None** *(native Linux app)* |
 
@@ -120,18 +120,18 @@ For anyone curious about how it works or looking to poke around the code:
 BarWidget.qml / MiniPlayer / LibraryPanel  (Omarchy Quickshell QML)
         │
    Service.qml  ──(Unix socket 0600, JSON-lines)──▶  swampbox daemon (Rust / current_thread tokio)
-        │                                                ├── Shared HTTP/TLS client (rustls + native roots)
+        │                                                ├── Pure-Rust HTTP/1.1 keep-alive + rustls client
         │                                                ├── InnerTube API client (WEB_REMIX + ANDROID_MUSIC)
         │                                                ├── Stream resolver + idle-exiting yt-dlp/ejs QuickJS worker
-        │                                                ├── Audio: HTTP range / local offline ─▶ symphonia + libopus
-        │                                                │     └─▶ Lock-free ring ─▶ 10-band biquad EQ ─▶ PipeWire RT (+ visualizer tap)
+        │                                                ├── Audio: HTTP range / local offline ─▶ WebM/MP4 demuxer + libopus / lazy fdk-aac
+        │                                                │     └─▶ 48 kHz resampler ─▶ Lock-free ring ─▶ 10-band biquad EQ ─▶ PipeWire RT
         ├── Quickshell.Services.Pipewire (sinks)         ├── Native MPRIS2 via sd-bus (libsystemd)
-        └── notify-send (cached local art)               ├── Loopback LRU artwork cache & offline audio store (~/.cache/ogremagi.swampbox/)
+        └── notify-send (cached local art)               ├── Loopback keep-alive LRU artwork cache & offline audio store (~/.cache/ogremagi.swampbox/)
                                                          └── Session & playback state (0600 JSON, background cookie rotation)
 ```
 
-- 🔊 **Audio pipeline:** Streams HTTP byte-range chunks into `symphonia` + `libopus`, pre-buffers the next track early for gapless handoff, and feeds a lock-free ring buffer straight into a real-time `libpipewire-0.3` playback node with pure-Rust EQ, loudness normalization, crossfade, and silence trimming.
-- 🧩 **Stream solving:** Bundles official Unlicense `yt-dlp/ejs` inside an embedded QuickJS (`rquickjs`) worker thread that spins up only when resolving a track URL and exits after 30 seconds idle (no Node.js or Python needed).
+- 🔊 **Audio pipeline:** Streams HTTP byte-range chunks (or local offline files) through a pure-Rust WebM/MP4/DASH demuxer into `libopus` (or lazily loaded `libfdk-aac`), resamples to a unified 48 kHz pipeline for seamless crossfading across 44.1/48 kHz tracks, and feeds a lock-free ring buffer straight into a real-time `libpipewire-0.3` playback node (which releases automatically after 5 minutes idle) with pure-Rust EQ, loudness normalization, crossfade, and silence trimming.
+- 🧩 **Stream solving:** Bundles official Unlicense `yt-dlp/ejs` inside an embedded QuickJS (`rquickjs`) worker thread that spins up only when resolving a track URL and exits after 30 seconds idle (no Node.js or Python needed). Persists player metadata on disk and prewarms the restored track on daemon startup so resuming after a restart feels instant.
 - 🔒 **Privacy & local files:** Session cookies and playback state are stored `0600` under `~/.local/share/ogremagi.swampbox/`. Caches live in `~/.cache/ogremagi.swampbox/`, and the RPC socket (`0600`) lives in `/run/user/$UID/ogremagi.swampbox/bridge.sock`. The artwork proxy binds strictly to `127.0.0.1` and allowlists YouTube/Google HTTPS image hosts. Zero telemetry.
 
 ### 💻 CLI
@@ -153,11 +153,11 @@ swampbox uninstall           # stop daemon & remove all local data/caches
 
 ### 📁 Repository layout & checks
 - `crates/swampbox-core`: shared models (`Track`, `EqConfig`, `StartConfig`), RPC parser, XDG paths
-- `crates/swampbox-daemon`: native audio player (`player/`, `pw_shim.c`), `sd-bus` MPRIS2 (`mpris.rs`, `mpris_shim.c`), playback engine (`engine/`), offline store (`offline.rs`), InnerTube client & parsers (`parse.rs`), bundled `yt-dlp/ejs`, auth, art proxy, Unix socket server
+- `crates/swampbox-daemon`: pure-Rust HTTP/1.1 + `rustls` client (`http.rs`), native audio player & WebM/MP4 demuxer (`player/`, `pw_shim.c`), `sd-bus` MPRIS2 (`mpris.rs`, `mpris_shim.c`), playback engine (`engine/`), offline store (`offline.rs`), InnerTube client & parsers (`parse.rs`), bundled `yt-dlp/ejs`, auth, art proxy, Unix socket server
 - `crates/swampbox-cli`: unified `swampbox` daemon + CLI binary
 - `manifest.json`, `Service.qml`, `BarWidget.qml`, `ui/`, `player/`, `panel/`, `views/`, `theme/`, `lib/`, `i18n/`: Omarchy 4.5+ QML plugin
 - `bin/swampbox`: launcher wrapper (verified prebuilt `x86_64` releases with `cargo build` fallback; set `SWAMPBOX_FORCE_BUILD=1` to always build locally)
-- `scripts/check.sh` & `scripts/bench.sh`: full validation suite and live footprint benchmark
+- `scripts/check.sh`, `scripts/qml_smoke.sh`, & `scripts/bench.sh`: full validation suite, offscreen Quickshell UI smoke test, and live footprint benchmark
 
 ```bash
 ./scripts/check.sh

@@ -1,6 +1,21 @@
 # Swampbox Roadmap & Backlog
 
-A lightweight backlog of ideas for making Swampbox the best way to listen to YouTube Music on Omarchy.
+A lightweight backlog of ideas for making Swampbox the fastest, leanest, and most reliable way to listen to YouTube Music on Omarchy.
+
+## Next Steps: Further Slimming
+
+- [ ] **Evaluate system OpenSSL (`libssl.so.3`) vs `rustls` + `ring`** — Replacing `rustls`/`tokio-rustls`/`ring` with a thin `libssl.so.3` shim (following the `sd-bus` and `fdk-aac` pattern) could trim ~1.1–1.3 MB from the binary (down toward ~2 MB), drop ~28 more crates (to ~35 total), and pick up OS TLS security updates automatically—while keeping our TLS 1.3 keep-alive and loopback test suite as a strict gate.
+- [ ] **Trim remaining `tokio` features & proc-macro build weight** — Audit `tokio` (`fs`, `process`, `macros`) and `serde` derive proc-macros (`syn`/`quote`/`proc-macro2`) to see how much compile time and binary footprint can be saved without hurting readability or safety.
+- [ ] **Cached QuickJS bytecode for `yt-dlp/ejs`** — Precompile the preprocessed `base.js` + `ejs` bundle into QuickJS bytecode on disk alongside `latest.json` so cold EJS stream solves skip JS parsing altogether, and check whether unused QuickJS features/intrinsics can be disabled.
+- [ ] **Sub-100 ms cold `LibraryPanel` open** — Profile the remaining ~200 ms first-frame cost on Wayland (`307 ms` cold total, `~15 ms` warm) across `ColorBloomBackdrop`, `GlassBlur`, and initial `SettingsView`/font layout to push cold opens below 100 ms.
+
+## Next Steps: Further Hardening & Performance
+
+- [ ] **Drop `--missing-property disable` from `qmllint`** — Type dynamic `Loader.item` and `bar` seams in QML so `scripts/check.sh` catches missing-property regressions statically at lint time in addition to `scripts/qml_smoke.sh`.
+- [ ] **Full daemon + UI end-to-end integration tests** — Add a mocked-InnerTube daemon E2E harness over a temporary Unix socket covering search, play, seek, crossfade, offline pin/unpin, session restore, and error recovery in CI.
+- [ ] **Audio edge-case & long-soak test coverage** — Add automated tests for mid-crossfade seeks/skips, mid-track network drop + transparent reconnect/resume, Bluetooth/PipeWire sink hot-swap recovery, and multi-hour RSS stability checks via `scripts/bench.sh`.
+- [ ] **Cold artwork burst throughput** — Benchmark wider `lh3.googleusercontent.com` keep-alive concurrency or minimal HTTP/2 multiplexing to close the remaining `455 ms` vs `321 ms` gap on cold 24-tile artwork grids without pulling back heavy HTTP crates.
+- [ ] **Automated Wayland UI latency benchmark** — Add a repeatable cold/warm panel-open timing mode to `scripts/bench.sh` so future QML refactors can be verified against open-latency regressions before merging.
 
 ## Desktop Polish & Power-User Features
 
@@ -9,7 +24,7 @@ A lightweight backlog of ideas for making Swampbox the best way to listen to You
 
 ## Recently Shipped
 
-- [x] **v4.0 Radical Slimming** — Cut live daemon idle PSS by **52.5%** (`13.44 MB` → `6.39 MB`), PrivateDirty heap by **57.8%** (`7.30 MB` → `3.08 MB`), release binary by **27.0%** (`6.53 MB` → `4.77 MB`), `Cargo.lock` by **67 crates** (`237` → `170`), and first-party LOC by **10.4%** (`23,509` → `21,058`; `20,064` excl. tests) while keeping 100% of v3.4.0 UX and embedded QuickJS (`rquickjs`): single shared HTTP/TLS client with native roots, `current_thread` Tokio runtime, zero-thread `sd-bus` (`libsystemd.so.0`) MPRIS2 shim replacing `zbus`, zero-`clap` synchronous CLI, single `EngineState` lock, direct Opus decode, unified `GlassPopup` overlays, `Loader`-based `RowList` delegates, and hardened `qmllint` property checks.
+- [x] **v4.0 Radical Slimming & Hardening** — Cut the stripped release binary by **51.8%** (`6.53 MB` → `3.15 MB`), `Cargo.lock` by **73.0%** (`237` → `64` crates, 9 direct deps), idle daemon RSS by **~53%** (`19.22 MB` → `~9.0 MB`; `15.50 MB` RSS / `9.00 MB` PSS while actively playing), and cold `LibraryPanel → Settings` open latency by **75%** (`1,219 ms` → `307 ms` on Wayland, `~15 ms` warm) while keeping 100% of v3.4.0 UX and embedded QuickJS (`rquickjs`): pure-Rust HTTP/1.1 keep-alive + `rustls` client with `MSG_PEEK` TLS 1.3 pool liveness (`12–19 ms` warm API), pure-Rust WebM/MP4/DASH demuxer + `libopus` / lazy `libfdk-aac` + universal 48 kHz crossfade resampler, zero-thread `sd-bus` MPRIS2 shim, zero-`clap` synchronous CLI, disk-cached EJS metadata + startup track prewarm, debounced art LRU + loopback keep-alive, lazy `Glyph`/`PanelToolTip`/`LibraryPanel` tabs, flicker-free persistent `HoverHandler`/`TapHandler` in `CommandPalette`, and full E2E coverage (57 Rust tests incl. 100-track offline decode/seek stress test, 19 Node tests, and offscreen `scripts/qml_smoke.sh` across all 18 views/components).
 - [x] **Offline track caching** — Added a native disk-backed offline audio cache (`crates/swampbox-daemon/src/offline.rs`) with atomic `.part` downloads, reference-counted pinning/unpinning for individual tracks, Liked Songs, albums, and playlists, automatic artwork warming, configurable storage quotas (`500 MB`–`5 GB` / `Unlimited`), zero-network `file://` Symphonia playback & gapless prefetch, a dedicated **Offline** sub-tab in Library, Save Offline controls on track rows & album/playlist headers, an `OFFLINE` Mini-Player badge, Command Palette actions, and `swampbox offline` CLI subcommands.
 
 - [x] **Annotated quick-jump key hints (Hint Mode — `f` or `Ctrl+J`)** — Added a Vimium-style spatial jump overlay (`ui/HintOverlay.qml` + prefix-free `generateHintCodes`/`matchHints` in `lib/Model.js`) that discovers visible, viewport-clipped buttons, tabs, drawers, toggles, search inputs, list rows, and shelf/grid cards across Mini-Player and Library Panel, stamps compact home-row keycap badges with live prefix narrowing, and displays a compact context-aware shortcut strip at the bottom.
