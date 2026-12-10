@@ -699,6 +699,23 @@ static void subproc_close_locked(sb_ejs_t *ejs, bool force_kill) {
     if (ejs->subproc_pid > 0) {
         if (force_kill) {
             (void)kill(ejs->subproc_pid, SIGKILL);
+        } else {
+            /* Give the child up to 200ms to exit gracefully on stdin EOF before SIGKILL */
+            int st = 0;
+            bool reaped = false;
+            for (int tries = 0; tries < 20; tries++) {
+                pid_t wr = waitpid(ejs->subproc_pid, &st, WNOHANG);
+                if (wr == ejs->subproc_pid || (wr < 0 && errno != EINTR)) {
+                    reaped = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            if (reaped) {
+                ejs->subproc_pid = -1;
+                return;
+            }
+            (void)kill(ejs->subproc_pid, SIGKILL);
         }
         int status = 0;
         while (waitpid(ejs->subproc_pid, &status, 0) < 0 && errno == EINTR) {}

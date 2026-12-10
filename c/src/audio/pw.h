@@ -27,5 +27,6 @@ uint32_t sb_pw_sample_rate(const sb_pw_out_t *pw);
 sb_ring_t *sb_pw_ring(sb_pw_out_t *pw);
 uint64_t sb_pw_played_frames(const sb_pw_out_t *pw);
 void sb_pw_set_played_frames(sb_pw_out_t *pw, uint64_t frames);
+bool sb_pw_is_alive(const sb_pw_out_t *pw);
 
 #endif /* SB_AUDIO_PW_H */

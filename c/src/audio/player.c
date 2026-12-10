@@ -409,7 +409,7 @@ static bool activate_track(audio_state_t *st, sb_active_track_t *track,
     sb_dsp_params_t dp;
     dsp_build(&st->dsp_cfg, sr, &dp);
 
-    if (!st->pw || sb_pw_sample_rate(st->pw) != sr) {
+    if (!st->pw || !sb_pw_is_alive(st->pw) || sb_pw_sample_rate(st->pw) != sr) {
         sb_pw_close(st->pw);
         st->pw = NULL;
         sb_err_t perr;
@@ -531,6 +531,7 @@ static bool handle_cmd(audio_state_t *st, player_cmd_t *c) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 512 * 1024);
         if (pthread_create(&th, &attr, prefetch_thread_fn, pa) != 0) {
             pthread_mutex_lock(&st->p->pref_mu);
             st->p->active_prefetch_threads--;
@@ -895,6 +896,38 @@ static void *audio_thread_main(void *arg) {
 
         if (!st.active || !st.pw || st.paused) continue;
 
+        /* Transparently reconnect if pipewire-pulse restarted or dropped the socket */
+        if (!sb_pw_is_alive(st.pw)) {
+            double rpos = 0.0, rdur = 0.0;
+            current_pos_dur(&st, &rpos, &rdur);
+            uint32_t sr = sb_track_sample_rate(st.active);
+            sb_dsp_params_t dp;
+            dsp_build(&st.dsp_cfg, sr, &dp);
+            sb_pw_close(st.pw);
+            st.pw = NULL;
+            sb_err_t rerr;
+            sb_err_clear(&rerr);
+            for (int tries = 0; tries < 5 && !st.pw; tries++) {
+                if (tries > 0) usleep(200000);
+                st.pw = sb_pw_open(sr, &dp, st.paused, &st.p->viz_tap, &rerr);
+            }
+            if (!st.pw) {
+                SB_WARN("audio", "pipewire-pulse reconnect failed: %s", rerr.message);
+                st.paused = true;
+                st.has_paused_since = true;
+                st.paused_since_ms = sb_monotonic_ms();
+                sb_track_set_seek_base(st.active, rpos);
+                st.has_resume_pos = true;
+                st.resume_pos = rpos;
+                emit_state(&st, false);
+                continue;
+            }
+            sb_track_set_seek_base(st.active, rpos);
+            sb_pw_set_played_frames(st.pw, 0);
+            sb_pw_set_active(st.pw, !st.paused);
+            SB_INFO("audio", "reconnected pipewire-pulse stream at %.1fs", rpos);
+        }
+
         maybe_start_crossfade(&st);
         bool decoded_any = decode_and_feed(&st);
 
@@ -1021,13 +1054,18 @@ sb_player_t *sb_player_spawn(sb_http_t *http, sb_player_wake_fn wake_cb, void *w
     atomic_init(&p->load_gen, 0);
     atomic_init(&p->seek_epoch, 0);
 
-    if (pthread_create(&p->thread, NULL, audio_thread_main, p) != 0) {
+    pthread_attr_t pattr;
+    pthread_attr_init(&pattr);
+    pthread_attr_setstacksize(&pattr, 512 * 1024);
+    int prc = pthread_create(&p->thread, &pattr, audio_thread_main, p);
+    pthread_attr_destroy(&pattr);
+    if (prc != 0) {
         sb_err_set(err, SB_ERR_AUDIO_FAILED, "failed to spawn audio thread");
         sb_player_shutdown(p);
         return NULL;
     }
     p->running = true;
-    SB_INFO("audio", "native C11 audio player spawned (lazy PipeWire/Opus/fdk-aac)");
+    SB_INFO("audio", "native C11 audio player spawned (direct pipewire-pulse + static Opus/glint_aac)");
     return p;
 }
 

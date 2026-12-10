@@ -244,6 +244,7 @@ static void maybe_schedule_lru(sb_art_t *art) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
     if (pthread_create(&th, &attr, lru_worker_fn, art) != 0) {
         pthread_mutex_lock(&art->mu);
         art->lru_running = false;
@@ -650,6 +651,7 @@ static void spawn_art_client(sb_art_t *art, int cfd) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
     if (pthread_create(&th, &attr, art_client_thread, ca) != 0) {
         pthread_mutex_lock(&art->mu);
         art->active_workers--;
@@ -757,7 +759,12 @@ sb_art_t *sb_art_start(const char *dir, uint64_t max_bytes, size_t max_concurren
             return NULL;
         }
     } else {
-        if (pthread_create(&art->accept_thread, NULL, art_accept_thread, art) != 0) {
+        pthread_attr_t aattr;
+        pthread_attr_init(&aattr);
+        pthread_attr_setstacksize(&aattr, 256 * 1024);
+        int arc = pthread_create(&art->accept_thread, &aattr, art_accept_thread, art);
+        pthread_attr_destroy(&aattr);
+        if (arc != 0) {
             sb_art_free(art);
             sb_err_set(err, SB_ERR_ART_FAILED, "failed to spawn art accept thread");
             return NULL;

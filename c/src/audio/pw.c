@@ -47,6 +47,7 @@
 typedef struct {
     uint8_t buf[2048];
     size_t len;
+    bool overflow;
 } tbuf_t;
 
 static void put_be32(uint8_t *p, uint32_t v) {
@@ -61,18 +62,27 @@ static uint32_t get_be32(const uint8_t *p) {
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-static void tb_u8(tbuf_t *t, uint8_t v) { t->buf[t->len++] = v; }
-static void tb_be32(tbuf_t *t, uint32_t v) { put_be32(t->buf + t->len, v); t->len += 4; }
+static void tb_u8(tbuf_t *t, uint8_t v) {
+    if (t->len + 1 > sizeof(t->buf)) { t->overflow = true; return; }
+    t->buf[t->len++] = v;
+}
+static void tb_be32(tbuf_t *t, uint32_t v) {
+    if (t->len + 4 > sizeof(t->buf)) { t->overflow = true; return; }
+    put_be32(t->buf + t->len, v);
+    t->len += 4;
+}
 static void tb_tag_u32(tbuf_t *t, uint32_t v) { tb_u8(t, PA_TAG_U32); tb_be32(t, v); }
 static void tb_tag_bool(tbuf_t *t, int v) { tb_u8(t, v ? PA_TAG_BOOL_TRUE : PA_TAG_BOOL_FALSE); }
 static void tb_tag_str(tbuf_t *t, const char *s) {
     if (!s) { tb_u8(t, PA_TAG_STRING_NULL); return; }
     size_t n = strlen(s) + 1;
+    if (t->len + 1 + n > sizeof(t->buf)) { t->overflow = true; return; }
     tb_u8(t, PA_TAG_STRING);
     memcpy(t->buf + t->len, s, n);
     t->len += n;
 }
 static void tb_tag_arb(tbuf_t *t, const void *d, uint32_t n) {
+    if (t->len + 5 + (size_t)n > sizeof(t->buf)) { t->overflow = true; return; }
     tb_u8(t, PA_TAG_ARBITRARY);
     tb_be32(t, n);
     if (n) { memcpy(t->buf + t->len, d, n); t->len += n; }
@@ -191,6 +201,7 @@ struct sb_pw_out {
     atomic_bool paused;
     atomic_bool want_flush;
     atomic_bool stop_flag;
+    atomic_bool broken;
     sb_rt_dsp_t rt_dsp;
     sb_viz_tap_t *viz_tap;
 
@@ -293,6 +304,10 @@ static void *pulse_io_thread(void *arg) {
     }
 
 done:
+    if (!atomic_load_explicit(&pw->stop_flag, memory_order_acquire)) {
+        SB_WARN("audio", "pipewire-pulse socket disconnected; marking stream for reconnect");
+        atomic_store_explicit(&pw->broken, true, memory_order_release);
+    }
     return NULL;
 }
 
@@ -454,11 +469,12 @@ sb_pw_out_t *sb_pw_open(uint32_t sample_rate, const sb_dsp_params_t *initial_dsp
     atomic_init(&pw->paused, paused);
     atomic_init(&pw->want_flush, false);
     atomic_init(&pw->stop_flag, false);
+    atomic_init(&pw->broken, false);
     sb_rt_dsp_init(&pw->rt_dsp, &pw->dsp_params, 1);
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 128 * 1024);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
     if (pthread_create(&pw->io_thread, &attr, pulse_io_thread, pw) != 0) {
         pthread_attr_destroy(&attr);
         sb_ring_free(&pw->ring);
@@ -537,4 +553,8 @@ uint64_t sb_pw_played_frames(const sb_pw_out_t *pw) {
 void sb_pw_set_played_frames(sb_pw_out_t *pw, uint64_t frames) {
     if (!pw) return;
     atomic_store_explicit(&pw->played_frames, frames, memory_order_release);
+}
+
+bool sb_pw_is_alive(const sb_pw_out_t *pw) {
+    return pw && !atomic_load_explicit(&pw->broken, memory_order_acquire);
 }

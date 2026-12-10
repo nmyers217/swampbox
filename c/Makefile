@@ -124,8 +124,9 @@ ASAN_LIB_OBJS := $(patsubst src/%.c,$(TEST_DIR)/obj/%.o,$(LIB_SRCS))
 
 TEST_SRCS := $(wildcard tests/test_*.c)
 TEST_BINS := $(patsubst tests/%.c,$(TEST_DIR)/%,$(TEST_SRCS))
+REL_TEST_BINS := $(patsubst tests/%.c,$(REL_DIR)/tests/%,$(TEST_SRCS))
 
-.PHONY: all release test clean distclean
+.PHONY: all release test test-rel clean distclean
 
 all: release
 
@@ -184,10 +185,20 @@ $(TEST_DIR)/test_%: tests/test_%.c $(ASAN_LIB_OBJS) $(VENDOR_ASAN_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(ASAN_CFLAGS) $< $(ASAN_LIB_OBJS) $(VENDOR_ASAN_LIB) $(ASAN_LDFLAGS) $(LDLIBS) -o $@
 
+$(REL_DIR)/tests/test_%: tests/test_%.c $(REL_LIB_OBJS) $(VENDOR_REL_LIB)
+	@mkdir -p $(dir $@)
+	$(REL_CC) $(REL_CFLAGS) -UNDEBUG $< $(REL_LIB_OBJS) $(VENDOR_REL_LIB) $(REL_LDFLAGS) $(LDLIBS) -o $@
+
 test: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \
 		echo "==> Running $$t (ASan + UBSan)"; \
 		ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$$t; \
+	done
+
+test-rel: $(REL_TEST_BINS)
+	@set -e; for t in $(REL_TEST_BINS); do \
+		echo "==> Running $$t (release / $(REL_CC))"; \
+		./$$t; \
 	done
 
 clean:

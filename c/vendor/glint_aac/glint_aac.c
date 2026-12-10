@@ -127,10 +127,10 @@ static void imdct_plan_init(imdct_plan_t *p, int n) {
     }
 }
 
-static void imdct_plan_run(const imdct_plan_t *p, const double *spec, double *x) {
+static void imdct_plan_run(const imdct_plan_t *p, const double *spec, double *x,
+                           double *re, double *im, double *u) {
     const int M = p->N / 2;
     const int Q = p->H;
-    double re[512], im[512];
     for (int k = 0; k < p->H; k++) {
         double A = spec[2 * k] * 0.5;
         double B = -spec[M - 1 - 2 * k] * 0.5;
@@ -162,7 +162,6 @@ static void imdct_plan_run(const imdct_plan_t *p, const double *spec, double *x)
             }
         }
     }
-    double u[1024];
     const double inv = 2.0 / (double)p->H;
     for (int nn = 0; nn < p->H; nn++) {
         double R = re[nn] * inv;
@@ -264,10 +263,19 @@ struct glint_aac_dec {
     aac_tns_filter_t tns[2][8][3];
     int tns_nf[2][8];
     int ms_mask_present;
+    int is_cpe_common;
     int is_cpe_ms;
     uint8_t ms_used[8 * 52];
     double overlap[2][1024];
     int prev_window_shape[2];
+    /* Heap-backed scratch buffers (keeps thread stack usage < 2 KB under musl) */
+    double tmp_re[512];
+    double tmp_im[512];
+    double tmp_u[1024];
+    double tmp_time[2048];
+    double tmp_x[2048];
+    double tmp_nat[1024];
+    float tmp_ch_pcm[2][1024];
 };
 
 glint_aac_dec_t *glint_aac_new(void) {
@@ -341,6 +349,11 @@ static int parse_ics_info(bit_reader_t *br, aac_ics_t *ics, int sr_index) {
 }
 
 static void dequant_band(glint_aac_dec_t *d, int ch, int bk, int sf, int i0, int i1) {
+    if (i0 < 0) i0 = 0;
+    if (i1 > 1024) i1 = 1024;
+    if (i0 >= i1) return;
+    if (sf < -200) sf = -200;
+    if (sf > 400) sf = 400;
     if (bk == 0) {
         for (int i = i0; i < i1; i++) d->coef[ch][i] = 0.0;
     } else if (bk == 13) {
@@ -392,22 +405,22 @@ static void inverse_quant(glint_aac_dec_t *d, int ch) {
 static void deinterleave_short(glint_aac_dec_t *d, int ch) {
     const aac_ics_t *ics = &d->ics[ch];
     if (ics->window_sequence != 2) return;
-    double nat[1024];
-    memset(nat, 0, sizeof(nat));
+    double *nat = d->tmp_nat;
+    memset(nat, 0, sizeof(d->tmp_nat));
     const uint16_t *swb = kSwbOffsetShort[d->sr_index];
     int k = 0, wbase = 0;
     for (int g = 0; g < ics->num_window_groups; g++) {
         for (int b = 0; b < ics->max_sfb; b++) {
             for (int w = 0; w < ics->group_len[g]; w++) {
                 double *dst = nat + 128 * (wbase + w);
-                for (int i = swb[b]; i < swb[b + 1]; i++) {
+                for (int i = swb[b]; i < swb[b + 1] && i < 128 && k < 1024; i++) {
                     dst[i] = d->coef[ch][k++];
                 }
             }
         }
         wbase += ics->group_len[g];
     }
-    memcpy(d->coef[ch], nat, sizeof(nat));
+    memcpy(d->coef[ch], nat, sizeof(d->tmp_nat));
 }
 
 static void apply_tns(glint_aac_dec_t *d, int ch) {
@@ -449,13 +462,13 @@ static void apply_tns(glint_aac_dec_t *d, int ch) {
 
 static void imdct_channel(glint_aac_dec_t *d, int ch, float *out) {
     const aac_ics_t *ics = &d->ics[ch];
-    double time[2048];
+    double *time = d->tmp_time;
     const int cur = ics->window_shape;
     const int prv = d->prev_window_shape[ch];
 
     if (ics->window_sequence != 2) {
-        double x[2048];
-        imdct_plan_run(&g_imdct_long, d->coef[ch], x);
+        double *x = d->tmp_x;
+        imdct_plan_run(&g_imdct_long, d->coef[ch], x, d->tmp_re, d->tmp_im, d->tmp_u);
         int seq = ics->window_sequence;
         for (int n = 0; n < 2048; n++) {
             double w;
@@ -480,10 +493,11 @@ static void imdct_channel(glint_aac_dec_t *d, int ch, float *out) {
             time[n] = x[n] * w;
         }
     } else {
-        memset(time, 0, sizeof(time));
+        memset(time, 0, sizeof(d->tmp_time));
         for (int w = 0; w < 8; w++) {
             double xs[256], ss[256];
-            imdct_plan_run(&g_imdct_short, d->coef[ch] + 128 * w, xs);
+            imdct_plan_run(&g_imdct_short, d->coef[ch] + 128 * w, xs,
+                           d->tmp_re, d->tmp_im, d->tmp_u);
             const int lsh = (w == 0) ? prv : cur;
             for (int n = 0; n < 256; n++) {
                 ss[n] = xs[n] * (n < 128 ? g_win_short[lsh][n] : g_win_short[cur][255 - n]);
@@ -495,9 +509,12 @@ static void imdct_channel(glint_aac_dec_t *d, int ch, float *out) {
 
     const double norm = 1.0 / 32768.0;
     for (int n = 0; n < 1024; n++) {
-        out[n] = (float)((time[n] + d->overlap[ch][n]) * norm);
+        double s = (time[n] + d->overlap[ch][n]) * norm;
+        out[n] = isfinite(s) ? (float)s : 0.0f;
     }
-    for (int n = 0; n < 1024; n++) d->overlap[ch][n] = time[1024 + n];
+    for (int n = 0; n < 1024; n++) {
+        d->overlap[ch][n] = isfinite(time[1024 + n]) ? time[1024 + n] : 0.0;
+    }
     d->prev_window_shape[ch] = cur;
 }
 
@@ -510,6 +527,7 @@ int glint_aac_decode_raw(glint_aac_dec_t *d, const uint8_t *raw, size_t raw_len,
     d->sr_index = sr_index;
     d->channels = channels;
     d->ms_mask_present = 0;
+    d->is_cpe_common = 0;
     d->is_cpe_ms = 0;
 
     bit_reader_t br = { .data = raw, .len = raw_len, .pos = 0, .overrun = false };
@@ -733,6 +751,8 @@ int glint_aac_decode_raw(glint_aac_dec_t *d, const uint8_t *raw, size_t raw_len,
                 }
             }
 
+            if (br.overrun) return -3;
+            d->is_cpe_common = (cpe && common) ? 1 : 0;
             d->is_cpe_ms = (cpe && common && d->ms_mask_present) ? 1 : 0;
             decoded_ch += nch;
         } else if (id == 4) { /* ID_DSE: data stream element - skip */
@@ -741,11 +761,11 @@ int glint_aac_decode_raw(glint_aac_dec_t *d, const uint8_t *raw, size_t raw_len,
             int cnt = (int)br_get(&br, 8);
             if (cnt == 255) cnt += (int)br_get(&br, 8);
             if (align) br_byte_align(&br);
-            for (int i = 0; i < cnt; i++) (void)br_get(&br, 8);
+            for (int i = 0; i < cnt && !br.overrun; i++) (void)br_get(&br, 8);
         } else if (id == 6) { /* ID_FIL: fill element - skip */
             int cnt = (int)br_get(&br, 4);
             if (cnt == 15) cnt += (int)br_get(&br, 8) - 1;
-            for (int i = 0; i < cnt; i++) (void)br_get(&br, 8);
+            for (int i = 0; i < cnt && !br.overrun; i++) (void)br_get(&br, 8);
         } else {
             return -2;
         }
@@ -757,7 +777,7 @@ int glint_aac_decode_raw(glint_aac_dec_t *d, const uint8_t *raw, size_t raw_len,
 
     for (int ch = 0; ch < oc; ch++) inverse_quant(d, ch);
 
-    if (oc == 2) {
+    if (oc == 2 && d->is_cpe_common) {
         const aac_ics_t *ics = &d->ics[0];
         const uint16_t *swb = (ics->window_sequence == 2)
                                   ? kSwbOffsetShort[d->sr_index]
@@ -786,6 +806,8 @@ int glint_aac_decode_raw(glint_aac_dec_t *d, const uint8_t *raw, size_t raw_len,
             }
             if (is_band) {
                 int is_pos = d->sf[1][b];
+                if (is_pos < -200) is_pos = -200;
+                if (is_pos > 200) is_pos = 200;
                 double sign = (rbook == 15) ? 1.0 : -1.0;
                 if (d->is_cpe_ms && d->ms_mask_present && d->ms_used[b]) sign = -sign;
                 double scale = sign * pow(2.0, 0.25 * (double)is_pos);
@@ -802,18 +824,17 @@ int glint_aac_decode_raw(glint_aac_dec_t *d, const uint8_t *raw, size_t raw_len,
         apply_tns(d, ch);
     }
 
-    float ch_pcm[2][1024];
-    for (int ch = 0; ch < oc; ch++) imdct_channel(d, ch, ch_pcm[ch]);
+    for (int ch = 0; ch < oc; ch++) imdct_channel(d, ch, d->tmp_ch_pcm[ch]);
 
     if (d->channels == 2 && oc == 1) {
         for (int n = 0; n < 1024; n++) {
-            out_pcm[n * 2] = ch_pcm[0][n];
-            out_pcm[n * 2 + 1] = ch_pcm[0][n];
+            out_pcm[n * 2] = d->tmp_ch_pcm[0][n];
+            out_pcm[n * 2 + 1] = d->tmp_ch_pcm[0][n];
         }
     } else {
         for (int n = 0; n < 1024; n++) {
             for (int ch = 0; ch < oc; ch++) {
-                out_pcm[n * oc + ch] = ch_pcm[ch][n];
+                out_pcm[n * oc + ch] = d->tmp_ch_pcm[ch][n];
             }
         }
     }
