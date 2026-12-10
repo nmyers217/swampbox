@@ -110,6 +110,7 @@ typedef struct {
 } sb_eq_config_t;
 
 typedef struct {
+    bool start_paused;
     bool has_start_volume;
     uint8_t start_volume;
     char browser[256];

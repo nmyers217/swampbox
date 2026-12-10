@@ -187,6 +187,7 @@ typedef struct {
 typedef struct {
     bool track_loaded;
     bool playing;
+    bool want_resume_play;
     bool buffering;
     bool ended;
     double position;
@@ -240,6 +241,7 @@ struct sb_engine {
     sb_account_channel_t *channels;
     size_t channel_count;
     sb_start_config_t start_cfg;
+    bool start_cfg_received;
     sb_queue_t queue;
     playback_state_t pb;
     sb_player_t *player;
@@ -263,6 +265,33 @@ struct sb_engine {
 static void post_push(sb_engine_t *eng, post_node_t *node);
 static void post_broadcast(sb_engine_t *eng, const char *event, const char *json_str);
 static void on_loop_wakeup(sb_loop_t *loop, void *ud);
+static bool spawn_worker(sb_engine_t *eng, void (*fn)(sb_engine_t *, void *), void *arg);
+static bool engine_resume_or_unpause(sb_engine_t *eng, sb_err_t *err);
+
+static void auto_resume_worker(sb_engine_t *eng, void *arg) {
+    (void)arg;
+    sb_err_t rerr;
+    sb_err_clear(&rerr);
+    if (!engine_resume_or_unpause(eng, &rerr)) {
+        SB_WARN("engine", "auto-resume playback failed: %s", rerr.message);
+    }
+}
+
+static void maybe_trigger_auto_resume(sb_engine_t *eng) {
+    bool should_resume = false;
+    pthread_mutex_lock(&eng->mu);
+    if (eng->start_cfg_received && eng->player && eng->pb.want_resume_play) {
+        eng->pb.want_resume_play = false;
+        if (!eng->start_cfg.start_paused && !eng->pb.playing &&
+            eng->queue.has_index && eng->queue.index < eng->queue.items.len) {
+            should_resume = true;
+        }
+    }
+    pthread_mutex_unlock(&eng->mu);
+    if (should_resume) {
+        (void)spawn_worker(eng, auto_resume_worker, NULL);
+    }
+}
 static void on_mpris_cmd(sb_mpris_cmd_t cmd, double arg, void *ud);
 static void engine_broadcast_player(sb_engine_t *eng);
 static void engine_broadcast_queue(sb_engine_t *eng);
@@ -827,6 +856,7 @@ static void engine_save_playback_state(sb_engine_t *eng) {
     ps.continuation = eng->queue.continuation ? xstrdup(eng->queue.continuation) : NULL;
     ps.position = eng->pb.position;
     ps.duration = eng->pb.duration;
+    ps.playing = eng->pb.playing;
     ps.volume = eng->pb.volume;
     ps.muted = eng->pb.muted;
     ps.repeat = eng->pb.repeat;
@@ -864,6 +894,7 @@ static void engine_restore_playback_state(sb_engine_t *eng) {
 
     eng->pb.track_loaded = false;
     eng->pb.playing = false;
+    eng->pb.want_resume_play = ps.playing;
     eng->pb.buffering = false;
     eng->pb.ended = false;
     eng->pb.position = ps.position;
@@ -1040,6 +1071,7 @@ static void reset_after_account_change(sb_engine_t *eng) {
     sb_player_t *p = eng->player;
     eng->pb.track_loaded = false;
     eng->pb.playing = false;
+    eng->pb.want_resume_play = false;
     eng->pb.buffering = false;
     eng->pb.position = 0.0;
     eng->pb.duration = 0.0;
@@ -1099,6 +1131,7 @@ static bool engine_start(sb_engine_t *eng, sb_buf_t *snap_out, sb_err_t *err) {
     engine_set_status(eng, SB_ENGINE_READY);
     engine_broadcast_player(eng);
     engine_broadcast_queue(eng);
+    maybe_trigger_auto_resume(eng);
 
     if (snap_out) {
         sb_jw_t jw;
@@ -1547,6 +1580,7 @@ static bool engine_resume_or_unpause(sb_engine_t *eng, sb_err_t *err) {
     sb_player_t *p = NULL;
 
     pthread_mutex_lock(&eng->mu);
+    eng->pb.want_resume_play = false;
     p = eng->player;
     if (!eng->pb.track_loaded || eng->pb.ended) {
         if (eng->queue.has_index && eng->queue.index < eng->queue.items.len) {
@@ -1575,6 +1609,8 @@ static bool engine_handle_transport(sb_engine_t *eng, sb_transport_t action, sb_
         case SB_TRANSPORT_PAUSE: {
             pthread_mutex_lock(&eng->mu);
             sb_player_t *p = eng->player;
+            eng->pb.want_resume_play = false;
+            if (p) eng->pb.playing = false;
             pthread_mutex_unlock(&eng->mu);
             if (!p) {
                 sb_err_set(err, SB_ERR_ENGINE_STOPPED, "native audio engine is stopped");
@@ -1588,6 +1624,8 @@ static bool engine_handle_transport(sb_engine_t *eng, sb_transport_t action, sb_
             pthread_mutex_lock(&eng->mu);
             bool playing = eng->pb.playing;
             sb_player_t *p = eng->player;
+            eng->pb.want_resume_play = false;
+            if (playing && p) eng->pb.playing = false;
             pthread_mutex_unlock(&eng->mu);
             if (playing) {
                 if (!p) {
@@ -2916,9 +2954,11 @@ static bool engine_execute_op(sb_engine_t *eng, const char *op, const sb_json_t 
         pthread_mutex_lock(&eng->mu);
         if (cfg.has_start_volume) eng->pb.volume = cfg.start_volume;
         eng->start_cfg = cfg;
+        eng->start_cfg_received = true;
         pthread_mutex_unlock(&eng->mu);
         engine_sync_player_settings(eng);
         sb_offline_set_max_bytes(eng->offline, max_mb * 1024ULL * 1024ULL);
+        maybe_trigger_auto_resume(eng);
         sb_buf_append_str(out, "{\"saved\":true}");
         ok = true;
     } else if (strcmp(op, "audio.move") == 0) {

@@ -15,6 +15,7 @@ typedef struct {
     char *continuation;
     double position;
     double duration;
+    bool playing;
     uint8_t volume;
     bool muted;
     sb_repeat_mode_t repeat;

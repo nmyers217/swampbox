@@ -386,6 +386,7 @@ void sb_start_config_from_json(const sb_json_t *obj, sb_start_config_t *out) {
     sb_start_config_init(out);
     if (!obj || obj->type != SB_JSON_OBJ) return;
 
+    (void)sb_json_as_bool(sb_json_obj_get(obj, "startPaused"), &out->start_paused);
     const sb_json_t *sv = sb_json_obj_get(obj, "startVolume");
     if (sv) {
         uint64_t v = 0;

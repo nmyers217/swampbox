@@ -565,6 +565,7 @@ Item {
     const xfadeParsed = Number(setting("crossfadeSecs", 0))
     const offlineMaxParsed = Number(setting("offlineMaxMb", 2048))
     rpc("start.set", {
+      startPaused: settingBool("startPaused", false),
       startVolume: settingStr("startVolume", "last"),
       normalizeLoudness: settingBool("normalizeLoudness", true),
       crossfadeSecs: isNaN(xfadeParsed) ? 0 : Math.max(0, Math.min(12, Math.round(xfadeParsed))),

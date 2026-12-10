@@ -66,6 +66,7 @@ bool sb_persist_save(const char *data_dir, const sb_persisted_state_t *st) {
     sb_jw_kv_str(&jw, "continuation", st->continuation ? st->continuation : "");
     sb_jw_kv_f64(&jw, "position", (isfinite(st->position) && st->position >= 0.0) ? st->position : 0.0);
     sb_jw_kv_f64(&jw, "duration", (isfinite(st->duration) && st->duration >= 0.0) ? st->duration : 0.0);
+    sb_jw_kv_bool(&jw, "playing", st->playing);
     sb_jw_kv_u64(&jw, "volume", st->volume > 100 ? 100 : st->volume);
     sb_jw_kv_bool(&jw, "muted", st->muted);
     sb_jw_kv_str(&jw, "repeat", sb_repeat_mode_str(st->repeat));
@@ -166,6 +167,7 @@ bool sb_persist_load(const char *data_dir, const char *expected_account_key,
         out->volume = vol > 100 ? 100 : (uint8_t)vol;
     }
     bool b = false;
+    if (sb_json_as_bool(sb_json_obj_get(root, "playing"), &b)) out->playing = b;
     if (sb_json_as_bool(sb_json_obj_get(root, "muted"), &b)) out->muted = b;
     if (sb_json_as_bool(sb_json_obj_get(root, "shuffled"), &b)) out->shuffled = b;
 
