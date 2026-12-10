@@ -84,6 +84,9 @@ ShellRoot {
     property bool canNext: true
     property bool canPrev: true
     property int sleepRemaining: 0
+    property int sleepMinutes: 0
+    property bool sleepEndOfTrack: false
+    property bool playlistsLoading: false
     property int positionObservers: 0
     property int visualizerObservers: 0
     property var visBars: ([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0])
@@ -139,6 +142,7 @@ ShellRoot {
     function unpinCollection(id, cb) {}
     function playOffline(c, v, s, cb) {}
     function ensurePlaylistsLoaded(cb) { if (cb) cb(true, []) }
+    function ensurePlaylists(force) {}
     function wakeIfStopped() {}
     function registerBarWidget(w) {}
     function unregisterBarWidget(w) {}
@@ -217,6 +221,17 @@ ShellRoot {
         }
       } else if (rel === "views/QueueView.qml") {
         obj.removeSelectedFromQueue()
+      } else if (rel === "ui/CommandPalette.qml") {
+        obj.openPalette()
+        if (!obj.filteredCommands || obj.filteredCommands.length < 10) {
+          console.log("QML_SMOKE_ERROR CommandPalette filteredCommands empty after openPalette()")
+          root.failures++
+        }
+        obj.moveSelection(1)
+        if (obj.selectedIndex !== 1) {
+          console.log("QML_SMOKE_ERROR CommandPalette moveSelection failed")
+          root.failures++
+        }
       } else if (rel === "views/HomeSearchView.qml" || rel === "views/HistoryView.qml" || rel === "views/LyricsView.qml") {
         if (root.mockSvc.rpcCount <= beforeRpc) {
           console.log("QML_SMOKE_ERROR " + rel + " did not trigger initial load when activated")

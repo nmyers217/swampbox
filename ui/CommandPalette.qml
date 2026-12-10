@@ -30,11 +30,20 @@ Rectangle {
   radius: 16
   z: 40
 
+  function _lockMouse() {
+    if (listHover.hovered) {
+      _lastMouseX = listHover.point.position.x
+      _lastMouseY = listHover.point.position.y
+    } else {
+      _lastMouseX = -1
+      _lastMouseY = -1
+    }
+  }
+
   function openPalette() {
     queryInput.text = ""
     selectedIndex = 0
-    _lastMouseX = -1
-    _lastMouseY = -1
+    _lockMouse()
     opened = true
     if (svc) svc.ensurePlaylists(false)
     Qt.callLater(function() {
@@ -355,6 +364,7 @@ Rectangle {
   function moveSelection(delta) {
     const n = filteredCommands.length
     if (n <= 0) return
+    _lockMouse()
     const cur = selectedIndex < 0 ? 0 : selectedIndex
     selectedIndex = (cur + delta % n + n) % n
     resultsList.positionViewAtIndex(selectedIndex, ListView.Contain)
@@ -372,9 +382,11 @@ Rectangle {
     }
   }
 
-  // Click scrim outside card to dismiss
+  // Click scrim outside card to dismiss (and block hover from leaking to the panel behind)
   MouseArea {
     anchors.fill: parent
+    hoverEnabled: true
+    acceptedButtons: Qt.AllButtons
     onClicked: root.closePalette()
   }
 
@@ -389,8 +401,12 @@ Rectangle {
     border.width: 1
     border.color: SwampTheme.Palette.outline
 
-    // Absorb clicks inside the card
-    MouseArea { anchors.fill: parent }
+    // Absorb clicks and hover inside the card
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      acceptedButtons: Qt.AllButtons
+    }
 
     Column {
       anchors.fill: parent
@@ -409,7 +425,8 @@ Rectangle {
         clearable: true
         clearGlyphSize: 12
         onTextChanged: {
-          root.selectedIndex = 0
+          root._lockMouse()
+          root.selectedIndex = root.filteredCommands.length > 0 ? 0 : -1
           resultsList.positionViewAtBeginning()
         }
         onCleared: queryInput.focusInput()
@@ -454,6 +471,59 @@ Rectangle {
           boundsBehavior: Flickable.StopAtBounds
           model: root.filteredCommands
 
+          // Single persistent hover/tap handler on the list (never destroyed when
+          // typing rebuilds delegates), eliminating stationary hover flicker,
+          // selection jumps, cursor flicker, and background hover leaks.
+          HoverHandler {
+            id: listHover
+            enabled: root.opened
+            readonly property bool overRow: hovered
+              && resultsList.count > 0
+              && (point.position.y + resultsList.contentY) >= 0
+              && (point.position.y + resultsList.contentY) < resultsList.count * 38 - 2
+            cursorShape: overRow ? Qt.PointingHandCursor : Qt.ArrowCursor
+
+            onHoveredChanged: {
+              if (!hovered) {
+                root._lastMouseX = -1
+                root._lastMouseY = -1
+              }
+            }
+
+            onPointChanged: {
+              if (!hovered) return
+              const px = point.position.x
+              const py = point.position.y
+              if (root._lastMouseX < 0) {
+                root._lastMouseX = px
+                root._lastMouseY = py
+                return
+              }
+              if (Math.abs(px - root._lastMouseX) > 2 || Math.abs(py - root._lastMouseY) > 2) {
+                root._lastMouseX = px
+                root._lastMouseY = py
+                const idx = resultsList.indexAt(px + resultsList.contentX, py + resultsList.contentY)
+                if (idx >= 0 && idx < root.filteredCommands.length) {
+                  root.selectedIndex = idx
+                }
+              }
+            }
+          }
+
+          TapHandler {
+            enabled: root.opened
+            acceptedButtons: Qt.LeftButton
+            onTapped: function(eventPoint) {
+              const idx = resultsList.indexAt(
+                eventPoint.position.x + resultsList.contentX,
+                eventPoint.position.y + resultsList.contentY
+              )
+              if (idx >= 0 && idx < root.filteredCommands.length) {
+                root.executeCommand(root.filteredCommands[idx])
+              }
+            }
+          }
+
           delegate: Rectangle {
             id: cmdRow
             required property var modelData
@@ -463,9 +533,7 @@ Rectangle {
             width: ListView.view.width
             height: 36
             radius: 8
-            color: isSelected
-              ? SwampTheme.Palette.selected
-              : (rowMouse.containsMouse ? SwampTheme.Palette.fillHover : "transparent")
+            color: isSelected ? SwampTheme.Palette.selected : "transparent"
             border.width: isSelected ? 1 : 0
             border.color: SwampTheme.Palette.accent
 
@@ -519,22 +587,6 @@ Rectangle {
                   role: "caption"
                 }
               }
-            }
-
-            MouseArea {
-              id: rowMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onPositionChanged: function(mouse) {
-                const pt = mapToItem(root, mouse.x, mouse.y)
-                if (root._lastMouseX >= 0 && (Math.abs(pt.x - root._lastMouseX) > 1 || Math.abs(pt.y - root._lastMouseY) > 1)) {
-                  root.selectedIndex = cmdRow.index
-                }
-                root._lastMouseX = pt.x
-                root._lastMouseY = pt.y
-              }
-              onClicked: root.executeCommand(cmdRow.modelData)
             }
           }
         }
