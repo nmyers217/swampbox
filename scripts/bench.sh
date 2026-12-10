@@ -18,8 +18,13 @@ done
 if [ -n "$BIN" ]; then
   BYTES=$(stat -c%s "$BIN")
   SIZE_FMT=$(awk -v b="$BYTES" 'BEGIN { printf "%.2f MB (%.1f KiB)", b / 1000000, b / 1024 }')
-  LDD_COUNT=$(ldd "$BIN" 2>/dev/null | grep -c '=>' || true)
-  echo "Binary: $SIZE_FMT ($BYTES bytes) · $LDD_COUNT ldd libs ($BIN)"
+  if (ldd "$BIN" 2>&1 || true) | grep -q 'not a dynamic executable\|statically linked'; then
+    LDD_DESC="0 ldd libs (static)"
+  else
+    LDD_COUNT=$(ldd "$BIN" 2>/dev/null | grep -c '=>' || true)
+    LDD_DESC="$LDD_COUNT ldd libs"
+  fi
+  echo "Binary: $SIZE_FMT ($BYTES bytes) · $LDD_DESC ($BIN)"
 else
   echo "Binary: (not built yet)"
 fi

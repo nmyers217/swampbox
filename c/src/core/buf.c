@@ -1,6 +1,8 @@
 #include "core/buf.h"
 
+#if defined(__GLIBC__)
 #include <malloc.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

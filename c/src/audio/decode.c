@@ -2,141 +2,14 @@
 
 #include "audio/dsp.h"
 #include "core/log.h"
+#include "glint_aac.h"
+#include "opus.h"
 
-#include <dlfcn.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define OPUS_MAX_FRAME_SAMPLES 5760
-#define AAC_PCM_BUF_SAMPLES    (4096 * 8)
-
-/* ---------- Lazy dlopen("libopus.so.0") ---------- */
-
-typedef void *(*fn_opus_create_t)(int fs, int channels, int *error);
-typedef int   (*fn_opus_decode_f_t)(void *st, const unsigned char *data, int len,
-                                    float *pcm, int frame_size, int decode_fec);
-typedef void  (*fn_opus_destroy_t)(void *st);
-
-typedef struct {
-    bool loaded;
-    bool ok;
-    fn_opus_create_t create;
-    fn_opus_decode_f_t decode_float;
-    fn_opus_destroy_t destroy;
-    char err[128];
-} opus_api_t;
-
-static pthread_mutex_t g_opus_mu = PTHREAD_MUTEX_INITIALIZER;
-static opus_api_t g_opus;
-
-static bool load_opus_api(sb_track_err_t *err) {
-    pthread_mutex_lock(&g_opus_mu);
-    if (!g_opus.loaded) {
-        g_opus.loaded = true;
-        void *h = dlopen("libopus.so.0", RTLD_LAZY | RTLD_LOCAL);
-        if (!h) h = dlopen("libopus.so", RTLD_LAZY | RTLD_LOCAL);
-        if (!h) {
-            snprintf(g_opus.err, sizeof(g_opus.err), "libopus.so.0 not found");
-        } else {
-            union { void *p; fn_opus_create_t f; } u1;
-            union { void *p; fn_opus_decode_f_t f; } u2;
-            union { void *p; fn_opus_destroy_t f; } u3;
-            u1.p = dlsym(h, "opus_decoder_create");
-            u2.p = dlsym(h, "opus_decode_float");
-            u3.p = dlsym(h, "opus_decoder_destroy");
-            if (u1.p && u2.p && u3.p) {
-                g_opus.create = u1.f;
-                g_opus.decode_float = u2.f;
-                g_opus.destroy = u3.f;
-                g_opus.ok = true;
-            } else {
-                snprintf(g_opus.err, sizeof(g_opus.err), "missing libopus symbols");
-            }
-        }
-    }
-    bool ok = g_opus.ok;
-    if (!ok) sb_track_err_set(err, SB_TRACK_FAILED, "%s", g_opus.err);
-    pthread_mutex_unlock(&g_opus_mu);
-    return ok;
-}
-
-/* ---------- Lazy dlopen("libfdk-aac.so.2") ---------- */
-
-#define TT_MP4_RAW              0
-#define AAC_DEC_OK              0
-#define AAC_DEC_NOT_ENOUGH_BITS 0x1002
-#define AACDEC_CLRHIST          8U
-
-typedef struct {
-    int sample_rate;
-    int frame_size;
-    int num_channels;
-} fdk_stream_info_head_t;
-
-typedef void *(*fn_aac_open_t)(int transport_fmt, unsigned nr_layers);
-typedef int   (*fn_aac_cfg_t)(void *h, unsigned char **conf, const unsigned *len);
-typedef int   (*fn_aac_fill_t)(void *h, unsigned char **pbuf, const unsigned *bsz, unsigned *valid);
-typedef int   (*fn_aac_dec_t)(void *h, int16_t *pcm, int pcm_len, unsigned flags);
-typedef const fdk_stream_info_head_t *(*fn_aac_info_t)(void *h);
-typedef void  (*fn_aac_close_t)(void *h);
-
-typedef struct {
-    bool loaded;
-    bool ok;
-    fn_aac_open_t open;
-    fn_aac_cfg_t config_raw;
-    fn_aac_fill_t fill;
-    fn_aac_dec_t decode_frame;
-    fn_aac_info_t get_stream_info;
-    fn_aac_close_t close;
-    char err[128];
-} fdk_api_t;
-
-static pthread_mutex_t g_fdk_mu = PTHREAD_MUTEX_INITIALIZER;
-static fdk_api_t g_fdk;
-
-static bool load_fdk_api(sb_track_err_t *err) {
-    pthread_mutex_lock(&g_fdk_mu);
-    if (!g_fdk.loaded) {
-        g_fdk.loaded = true;
-        void *h = dlopen("libfdk-aac.so.2", RTLD_LAZY | RTLD_LOCAL);
-        if (!h) h = dlopen("libfdk-aac.so", RTLD_LAZY | RTLD_LOCAL);
-        if (!h) {
-            snprintf(g_fdk.err, sizeof(g_fdk.err),
-                     "libfdk-aac.so.2 not found (install libfdk-aac for AAC streams)");
-        } else {
-            union { void *p; fn_aac_open_t f; } u1;
-            union { void *p; fn_aac_cfg_t f; } u2;
-            union { void *p; fn_aac_fill_t f; } u3;
-            union { void *p; fn_aac_dec_t f; } u4;
-            union { void *p; fn_aac_info_t f; } u5;
-            union { void *p; fn_aac_close_t f; } u6;
-            u1.p = dlsym(h, "aacDecoder_Open");
-            u2.p = dlsym(h, "aacDecoder_ConfigRaw");
-            u3.p = dlsym(h, "aacDecoder_Fill");
-            u4.p = dlsym(h, "aacDecoder_DecodeFrame");
-            u5.p = dlsym(h, "aacDecoder_GetStreamInfo");
-            u6.p = dlsym(h, "aacDecoder_Close");
-            if (u1.p && u2.p && u3.p && u4.p && u5.p && u6.p) {
-                g_fdk.open = u1.f;
-                g_fdk.config_raw = u2.f;
-                g_fdk.fill = u3.f;
-                g_fdk.decode_frame = u4.f;
-                g_fdk.get_stream_info = u5.f;
-                g_fdk.close = u6.f;
-                g_fdk.ok = true;
-            } else {
-                snprintf(g_fdk.err, sizeof(g_fdk.err), "missing libfdk-aac symbols");
-            }
-        }
-    }
-    bool ok = g_fdk.ok;
-    if (!ok) sb_track_err_set(err, SB_TRACK_FAILED, "%s", g_fdk.err);
-    pthread_mutex_unlock(&g_fdk_mu);
-    return ok;
-}
 
 /* ---------- 4-point Catmull-Rom Stereo Resampler ---------- */
 
@@ -237,13 +110,13 @@ struct sb_active_track {
     sb_codec_kind_t codec;
 
     /* Opus state */
-    void *opus_dec;
+    OpusDecoder *opus_dec;
     size_t opus_pre_skip_rem;
 
-    /* FDK-AAC state */
-    void *fdk_dec;
-    int16_t *fdk_i16;
-    bool fdk_clear_next;
+    /* Static MIT glint AAC-LC state */
+    glint_aac_dec_t *aac_dec;
+    int aac_sr_index;
+    int aac_channels;
 
     bool has_resampler;
     sb_resampler_t resampler;
@@ -273,8 +146,8 @@ static bool decode_opus_pkt(sb_active_track_t *t, const uint8_t *pkt, size_t pkt
                             float **out_buf, size_t *out_len, size_t *out_cap, sb_track_err_t *err) {
     *out_len = 0;
     if (!ensure_f32_cap(out_buf, out_cap, OPUS_MAX_FRAME_SAMPLES * 2)) return false;
-    int frames = g_opus.decode_float(t->opus_dec, pkt, (int)pkt_len, *out_buf,
-                                     OPUS_MAX_FRAME_SAMPLES, 0);
+    int frames = opus_decode_float(t->opus_dec, pkt, (opus_int32)pkt_len, *out_buf,
+                                   OPUS_MAX_FRAME_SAMPLES, 0);
     if (frames < 0) {
         sb_track_err_set(err, SB_TRACK_FAILED, "opus_decode_float error: %d", frames);
         return false;
@@ -296,47 +169,16 @@ static bool decode_opus_pkt(sb_active_track_t *t, const uint8_t *pkt, size_t pkt
 static bool decode_aac_pkt(sb_active_track_t *t, const uint8_t *pkt, size_t pkt_len,
                            float **out_buf, size_t *out_len, size_t *out_cap) {
     *out_len = 0;
-    if (pkt_len == 0) return true;
-    unsigned char *ptr = (unsigned char *)pkt;
-    unsigned bsz = (unsigned)pkt_len;
-    unsigned valid = bsz;
-    int ferr = g_fdk.fill(t->fdk_dec, &ptr, &bsz, &valid);
-    if (ferr != AAC_DEC_OK) {
-        SB_DEBUG("audio", "aacDecoder_Fill error: 0x%x", (unsigned)ferr);
-        return true;
-    }
-    unsigned flags = t->fdk_clear_next ? AACDEC_CLRHIST : 0U;
-    t->fdk_clear_next = false;
-    int derr = g_fdk.decode_frame(t->fdk_dec, t->fdk_i16, AAC_PCM_BUF_SAMPLES, flags);
-    if (derr == AAC_DEC_NOT_ENOUGH_BITS) return true;
-    if (derr != AAC_DEC_OK) {
-        SB_DEBUG("audio", "skipping corrupt AAC frame: 0x%x", (unsigned)derr);
-        return true;
-    }
-    const fdk_stream_info_head_t *si = g_fdk.get_stream_info(t->fdk_dec);
-    if (!si || si->frame_size <= 0 || si->num_channels <= 0) return true;
-    size_t fsz = (size_t)si->frame_size;
-    size_t ch = (size_t)si->num_channels;
-    if (fsz * ch > AAC_PCM_BUF_SAMPLES) return true;
-    if (!ensure_f32_cap(out_buf, out_cap, fsz * 2)) return false;
+    if (pkt_len == 0 || !t->aac_dec) return true;
+    if (!ensure_f32_cap(out_buf, out_cap, 2048)) return false;
 
-    const float scale = 1.0f / 32768.0f;
-    float *dst = *out_buf;
-    if (ch == 2) {
-        for (size_t i = 0; i < fsz * 2; i++) dst[i] = (float)t->fdk_i16[i] * scale;
-    } else if (ch == 1) {
-        for (size_t i = 0; i < fsz; i++) {
-            float v = (float)t->fdk_i16[i] * scale;
-            dst[i * 2] = v;
-            dst[i * 2 + 1] = v;
-        }
-    } else {
-        for (size_t i = 0; i < fsz; i++) {
-            dst[i * 2] = (float)t->fdk_i16[i * ch] * scale;
-            dst[i * 2 + 1] = (float)t->fdk_i16[i * ch + 1] * scale;
-        }
+    int frames = glint_aac_decode_raw(t->aac_dec, pkt, pkt_len,
+                                      t->aac_sr_index, t->aac_channels, *out_buf);
+    if (frames <= 0) {
+        SB_DEBUG("audio", "skipping corrupt AAC frame: %d", frames);
+        return true;
     }
-    *out_len = fsz * 2;
+    *out_len = (size_t)frames * 2U;
     return true;
 }
 
@@ -367,35 +209,33 @@ sb_active_track_t *sb_track_open(sb_http_t *http, const char *url, const char *u
     sb_buf_init(&t->pkt_buf);
 
     if (info->codec == SB_CODEC_OPUS) {
-        if (!load_opus_api(err)) { sb_track_close(t); return NULL; }
         int oerr = 0;
-        t->opus_dec = g_opus.create(48000, 2, &oerr);
-        if (!t->opus_dec || oerr != 0) {
+        t->opus_dec = opus_decoder_create(48000, 2, &oerr);
+        if (!t->opus_dec || oerr != OPUS_OK) {
             sb_track_err_set(err, SB_TRACK_FAILED, "opus_decoder_create failed: %d", oerr);
             sb_track_close(t);
             return NULL;
         }
         t->opus_pre_skip_rem = info->opus_pre_skip;
     } else {
-        if (!load_fdk_api(err)) { sb_track_close(t); return NULL; }
-        t->fdk_dec = g_fdk.open(TT_MP4_RAW, 1);
-        if (!t->fdk_dec) {
-            sb_track_err_set(err, SB_TRACK_FAILED, "aacDecoder_Open failed");
+        t->aac_dec = glint_aac_new();
+        if (!t->aac_dec) {
+            sb_track_err_set(err, SB_TRACK_FAILED, "glint_aac_new failed");
             sb_track_close(t);
             return NULL;
         }
-        if (info->aac_asc_len > 0) {
-            unsigned char *p = (unsigned char *)info->aac_asc;
-            unsigned l = (unsigned)info->aac_asc_len;
-            int cerr = g_fdk.config_raw(t->fdk_dec, &p, &l);
-            if (cerr != AAC_DEC_OK) {
-                sb_track_err_set(err, SB_TRACK_FAILED, "aacDecoder_ConfigRaw failed: 0x%x", (unsigned)cerr);
-                sb_track_close(t);
-                return NULL;
-            }
+        int sr_idx = glint_aac_sr_index(info->sample_rate);
+        if (sr_idx < 0 && info->aac_asc_len >= 2) {
+            sr_idx = (int)(((info->aac_asc[0] & 0x07U) << 1) | ((info->aac_asc[1] >> 7) & 0x01U));
         }
-        t->fdk_i16 = calloc(AAC_PCM_BUF_SAMPLES, sizeof(int16_t));
-        if (!t->fdk_i16) { sb_track_close(t); return NULL; }
+        if (sr_idx < 0 || sr_idx >= 12) sr_idx = 4; /* 44100 Hz fallback */
+        int ch = 2;
+        if (info->aac_asc_len >= 2) {
+            int cfg = (int)((info->aac_asc[1] >> 3) & 0x0FU);
+            if (cfg == 1 || cfg == 2) ch = cfg;
+        }
+        t->aac_sr_index = sr_idx;
+        t->aac_channels = ch;
     }
 
     if (info->sample_rate != SB_OUTPUT_SAMPLE_RATE) {
@@ -420,9 +260,8 @@ sb_active_track_t *sb_track_open(sb_http_t *http, const char *url, const char *u
 
 void sb_track_close(sb_active_track_t *t) {
     if (!t) return;
-    if (t->opus_dec && g_opus.ok) g_opus.destroy(t->opus_dec);
-    if (t->fdk_dec && g_fdk.ok) g_fdk.close(t->fdk_dec);
-    free(t->fdk_i16);
+    if (t->opus_dec) opus_decoder_destroy(t->opus_dec);
+    if (t->aac_dec) glint_aac_free(t->aac_dec);
     if (t->has_resampler) sb_resampler_free(&t->resampler);
     sb_buf_free(&t->pkt_buf);
     free(t->pending_pcm);
@@ -469,13 +308,13 @@ bool sb_track_seek(sb_active_track_t *t, double secs, double *out_actual, sb_tra
     if (t->codec == SB_CODEC_OPUS) {
         t->opus_pre_skip_rem = 0;
         int oerr = 0;
-        void *fresh = g_opus.create(48000, 2, &oerr);
-        if (fresh && oerr == 0) {
-            if (t->opus_dec) g_opus.destroy(t->opus_dec);
+        OpusDecoder *fresh = opus_decoder_create(48000, 2, &oerr);
+        if (fresh && oerr == OPUS_OK) {
+            if (t->opus_dec) opus_decoder_destroy(t->opus_dec);
             t->opus_dec = fresh;
         }
     } else {
-        t->fdk_clear_next = true;
+        glint_aac_reset(t->aac_dec);
     }
     if (t->has_resampler) sb_resampler_reset(&t->resampler);
 

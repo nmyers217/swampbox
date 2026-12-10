@@ -1,12 +1,16 @@
 # Swampbox C11 build system
 # Usage:
-#   make -C c -j$$(nproc)          # Build stripped release binary (c/build/release/swampbox)
+#   make -C c -j$$(nproc)          # Build stripped release binary (static musl if musl-gcc available)
 #   make -C c -j$$(nproc) test     # Build and run all unit/integration tests under ASan + UBSan
 #   make -C c clean                # Clean Swampbox objects (keeps cached vendor archives)
 #   make -C c distclean            # Clean everything including vendor archives
 
-CC ?= gcc
-AR ?= ar
+CC       ?= gcc
+AR       ?= ar
+MUSL_CC  ?= $(shell command -v musl-gcc 2>/dev/null)
+REL_CC   ?= $(if $(MUSL_CC),$(MUSL_CC),$(CC))
+IS_MUSL  := $(findstring musl,$(REL_CC))
+
 VERSION := $(shell awk -F'"' '/"version":/ {print $$4; exit}' ../manifest.json)
 ifeq ($(VERSION),)
   VERSION := 3.4.0
@@ -24,14 +28,14 @@ MBEDTLS_INC  := -Ivendor/mbedtls_config -Ivendor/mbedtls/include -Ivendor/mbedtl
                 -DMBEDTLS_PSA_CRYPTO_CONFIG_FILE=\"sb_psa_config.h\"
 TINFL_INC    := -Ivendor/tinfl
 QJS_INC      := -Ivendor/quickjs
+OPUS_INC     := -Ivendor/opus/include -Ivendor/opus/celt -Ivendor/opus/silk -Ivendor/opus/silk/float
+AAC_INC      := -Ivendor/glint_aac
 
 EJS_ASSETS_H := $(VENDOR_GEN)/ejs_assets.h
 
-PW_CFLAGS    := $(shell pkg-config --cflags libpipewire-0.3 2>/dev/null || echo "-I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2")
-
 COMMON_FLAGS := -std=c11 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread \
 	-DSB_VERSION=\"$(VERSION)\" -DSB_PLUGIN_ID=\"ogremagi.swampbox\" \
-	-Isrc -I$(VENDOR_GEN) $(MBEDTLS_INC) $(TINFL_INC) $(QJS_INC) \
+	-Isrc -I$(VENDOR_GEN) $(MBEDTLS_INC) $(TINFL_INC) $(QJS_INC) $(OPUS_INC) $(AAC_INC) \
 	-Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -Wnull-dereference \
 	-Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition
 
@@ -39,15 +43,20 @@ REL_CFLAGS := $(COMMON_FLAGS) -Oz -DNDEBUG \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -fomit-frame-pointer
 
-REL_LDFLAGS := -pthread -Wl,--gc-sections -Wl,--as-needed -Wl,--no-eh-frame-hdr -Wl,-z,pack-relative-relocs -s
+ifneq ($(IS_MUSL),)
+  REL_LDFLAGS := -static -pthread -Wl,--gc-sections -Wl,--no-eh-frame-hdr -s
+else
+  REL_LDFLAGS := -pthread -Wl,--gc-sections -Wl,--as-needed -Wl,--no-eh-frame-hdr -Wl,-z,pack-relative-relocs -s
+endif
 LDLIBS := -lm
 
 ASAN_CFLAGS := $(COMMON_FLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_LDFLAGS := -pthread -fsanitize=address,undefined
 
 VENDOR_BASE_FLAGS := -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread \
-	$(MBEDTLS_INC) $(TINFL_INC) $(QJS_INC) \
-	-DCONFIG_VERSION=\"2025-04-26\" -w
+	$(MBEDTLS_INC) $(TINFL_INC) $(QJS_INC) $(OPUS_INC) $(AAC_INC) \
+	-DCONFIG_VERSION=\"2025-04-26\" \
+	-DOPUS_BUILD -DUSE_ALLOCA -DHAVE_LRINT -DHAVE_LRINTF -DFLOAT_APPROX -w
 VENDOR_REL_CFLAGS := $(VENDOR_BASE_FLAGS) -Oz -DNDEBUG \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -fomit-frame-pointer
@@ -57,7 +66,11 @@ MBEDTLS_SRCS := $(wildcard vendor/mbedtls/library/*.c)
 TINFL_SRCS   := vendor/tinfl/miniz_tinfl.c
 QJS_SRCS     := vendor/quickjs/quickjs.c vendor/quickjs/dtoa.c \
                 vendor/quickjs/libregexp.c vendor/quickjs/libunicode.c
-VENDOR_SRCS  := $(MBEDTLS_SRCS) $(TINFL_SRCS) $(QJS_SRCS)
+OPUS_SRCS    := $(wildcard vendor/opus/src/*.c) \
+                $(wildcard vendor/opus/celt/*.c) \
+                $(wildcard vendor/opus/silk/*.c)
+AAC_SRCS     := vendor/glint_aac/glint_aac.c
+VENDOR_SRCS  := $(MBEDTLS_SRCS) $(TINFL_SRCS) $(QJS_SRCS) $(OPUS_SRCS) $(AAC_SRCS)
 
 VENDOR_REL_OBJS  := $(patsubst vendor/%.c,$(VENDOR_REL)/obj/%.o,$(VENDOR_SRCS))
 VENDOR_ASAN_OBJS := $(patsubst vendor/%.c,$(VENDOR_ASAN)/obj/%.o,$(VENDOR_SRCS))
@@ -138,7 +151,7 @@ $(EJS_ASSETS_H): vendor/ejs/yt.solver.lib.min.js vendor/ejs/yt.solver.core.min.j
 
 $(VENDOR_REL)/obj/%.o: vendor/%.c vendor/mbedtls_config/sb_mbedtls_config.h vendor/mbedtls_config/sb_psa_config.h
 	@mkdir -p $(dir $@)
-	$(CC) $(VENDOR_REL_CFLAGS) -c $< -o $@
+	$(REL_CC) $(VENDOR_REL_CFLAGS) -c $< -o $@
 
 $(VENDOR_REL_LIB): $(VENDOR_REL_OBJS)
 	@mkdir -p $(dir $@)
@@ -155,21 +168,13 @@ $(VENDOR_ASAN_LIB): $(VENDOR_ASAN_OBJS)
 $(REL_DIR)/obj/ytm/ejs.o: $(EJS_ASSETS_H)
 $(TEST_DIR)/obj/ytm/ejs.o: $(EJS_ASSETS_H)
 
-$(REL_DIR)/obj/audio/pw.o: src/audio/pw.c
-	@mkdir -p $(dir $@)
-	$(CC) $(REL_CFLAGS) $(PW_CFLAGS) -Wno-pedantic -MMD -MP -c $< -o $@
-
-$(TEST_DIR)/obj/audio/pw.o: src/audio/pw.c
-	@mkdir -p $(dir $@)
-	$(CC) $(ASAN_CFLAGS) $(PW_CFLAGS) -Wno-pedantic -MMD -MP -c $< -o $@
-
 $(REL_DIR)/obj/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(REL_CFLAGS) -MMD -MP -c $< -o $@
+	$(REL_CC) $(REL_CFLAGS) -MMD -MP -c $< -o $@
 
 $(REL_BIN): $(REL_LIB_OBJS) $(REL_MAIN_OBJ) $(VENDOR_REL_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(REL_LIB_OBJS) $(REL_MAIN_OBJ) $(VENDOR_REL_LIB) $(REL_LDFLAGS) $(LDLIBS) -o $@
+	$(REL_CC) $(REL_LIB_OBJS) $(REL_MAIN_OBJ) $(VENDOR_REL_LIB) $(REL_LDFLAGS) $(LDLIBS) -o $@
 
 $(TEST_DIR)/obj/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -182,7 +187,7 @@ $(TEST_DIR)/test_%: tests/test_%.c $(ASAN_LIB_OBJS) $(VENDOR_ASAN_LIB)
 test: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \
 		echo "==> Running $$t (ASan + UBSan)"; \
-		ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 LSAN_OPTIONS=suppressions=tests/lsan.supp UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$$t; \
+		ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$$t; \
 	done
 
 clean:

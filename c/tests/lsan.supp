@@ -1,2 +1,0 @@
-# PipeWire keeps process-global dlopened SPA module metadata alive after pw_stream_destroy.
-leak:libpipewire-0.3.so

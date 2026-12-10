@@ -33,10 +33,10 @@ jobs:
           fi
           echo "Verified release version: $TAG_VER"
 
-      - name: Install C11 toolchain & PipeWire headers
+      - name: Install C11 & musl static toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libpipewire-0.3-dev
+          sudo apt-get install -y --no-install-recommends build-essential musl-tools
 
       - name: Run C11 ASan/UBSan/LSan tests
         run: make -C c -j"$(nproc)" test

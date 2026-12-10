@@ -12,8 +12,8 @@
 
 typedef struct sb_pw_out sb_pw_out_t;
 
-/* Lazily dlopen("libpipewire-0.3.so.0") and open a stereo f32 playback stream.
- * Zero PipeWire libraries are loaded while idle. */
+/* Open a stereo f32 playback stream directly over $XDG_RUNTIME_DIR/pulse/native
+ * (pipewire-pulse native protocol v16 — zero libpipewire/libspa/libdbus/libsystemd). */
 sb_pw_out_t *sb_pw_open(uint32_t sample_rate, const sb_dsp_params_t *initial_dsp,
                         bool paused, sb_viz_tap_t *viz_tap, sb_err_t *err);
 
