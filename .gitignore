@@ -1,3 +1,4 @@
 /target
+/c/build
 **/*.rs.bk
 .DS_Store
