@@ -8,7 +8,7 @@ echo "=== Swampbox Footprint Benchmark ==="
 echo "Commit: $(git rev-parse --short HEAD) ($(git describe --tags --always 2>/dev/null || echo 'no-tag'))"
 
 BIN=""
-for cand in "$ROOT/target/release/swampbox" "$HOME/.local/share/ogremagi.swampbox/bin/swampbox"; do
+for cand in "$ROOT/c/build/release/swampbox" "$HOME/.local/share/ogremagi.swampbox/bin/swampbox"; do
   if [ -x "$cand" ]; then
     BIN="$cand"
     break
@@ -17,20 +17,17 @@ done
 
 if [ -n "$BIN" ]; then
   BYTES=$(stat -c%s "$BIN")
-  MB=$(awk -v b="$BYTES" 'BEGIN { printf "%.2f MB", b / 1048576 }')
+  KB=$(awk -v b="$BYTES" 'BEGIN { printf "%.1f KiB (%.2f MiB)", b / 1024, b / 1048576 }')
   LDD_COUNT=$(ldd "$BIN" 2>/dev/null | grep -c '=>' || true)
-  echo "Binary: $MB ($BYTES bytes) · $LDD_COUNT linked libs ($BIN)"
+  echo "Binary: $KB ($BYTES bytes) · $LDD_COUNT linked libs ($BIN)"
 else
   echo "Binary: (not built yet)"
 fi
 
-CRATES=$(grep -c '^\[\[package\]\]' "$ROOT/Cargo.lock" 2>/dev/null || echo 0)
-RUST_LOC=$(wc -l "$ROOT"/crates/*/src/*.rs "$ROOT"/crates/*/src/*/*.rs 2>/dev/null | tail -n 1 | awk '{print $1}')
-C_LOC=$(wc -l "$ROOT"/crates/*/src/*.c 2>/dev/null | tail -n 1 | awk '{print $1}' || echo 0)
+C_LOC=$(find "$ROOT/c/src" -type f \( -name '*.c' -o -name '*.h' \) -exec cat {} + 2>/dev/null | wc -l || echo 0)
 QML_LOC=$(wc -l "$ROOT"/*.qml "$ROOT"/*/*.qml "$ROOT"/lib/Model.js 2>/dev/null | tail -n 1 | awk '{print $1}')
-TOTAL_LOC=$((RUST_LOC + C_LOC + QML_LOC))
-echo "Crates: $CRATES packages in Cargo.lock"
-echo "LOC:    $TOTAL_LOC total ($RUST_LOC Rust + $C_LOC C + $QML_LOC QML/JS)"
+TOTAL_LOC=$((C_LOC + QML_LOC))
+echo "LOC:    $TOTAL_LOC total ($C_LOC C11 first-party + $QML_LOC QML/JS)"
 
 PID=$(pgrep -f "swampbox daemon" | head -n 1 || true)
 if [ -n "$PID" ]; then

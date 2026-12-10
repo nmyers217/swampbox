@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Swampbox launcher — ensures the native Rust binary matches the current Rust
+# Swampbox launcher — ensures the native C11 binary matches the current C11
 # sources (stored outside the git checkout so `omarchy plugin update` stays clean).
 # Tries downloading a matching prebuilt binary from GitHub Releases first and
-# falls back to a local `cargo build --release` when unavailable or modified.
+# falls back to a local `make -C c release` (~1s incremental) when unavailable or modified.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,10 +13,10 @@ BIN="$BIN_DIR/swampbox"
 STAMP="$BIN_DIR/.rev"
 LOCK="$CACHE_DIR/build.lock"
 
-rust_source_hash() {
+c_source_hash() {
   (
     cd "$ROOT" &&
-      LC_ALL=C find crates Cargo.toml Cargo.lock -type f -print0 2>/dev/null |
+      LC_ALL=C find c/Makefile c/src c/vendor -type f -print0 2>/dev/null |
       LC_ALL=C sort -z |
       xargs -0 sha256sum 2>/dev/null |
       sha256sum |
@@ -28,12 +28,12 @@ manifest_version() {
   awk -F'"' '/"version":/ {print $4; exit}' "$ROOT/manifest.json" 2>/dev/null || true
 }
 
-rust_tree_dirty() {
+c_tree_dirty() {
   if [ -d "$ROOT/.git" ] && command -v git >/dev/null 2>&1; then
-    if ! git -C "$ROOT" diff --quiet -- Cargo.toml Cargo.lock crates 2>/dev/null; then
+    if ! git -C "$ROOT" diff --quiet -- c/Makefile c/src c/vendor 2>/dev/null; then
       return 0
     fi
-    if ! git -C "$ROOT" diff --cached --quiet -- Cargo.toml Cargo.lock crates 2>/dev/null; then
+    if ! git -C "$ROOT" diff --cached --quiet -- c/Makefile c/src c/vendor 2>/dev/null; then
       return 0
     fi
   fi
@@ -52,7 +52,7 @@ try_download_prebuilt() {
       return 1
     fi
   done
-  if rust_tree_dirty; then
+  if c_tree_dirty; then
     return 1
   fi
 
@@ -83,30 +83,30 @@ try_download_prebuilt() {
     echo "swampbox: downloading prebuilt v$version binary..." >&2
     if ! curl -fsSL --connect-timeout 5 --max-time 15 \
       "$base_url/SHA256SUMS" -o "$tmp_dir/SHA256SUMS" 2>/dev/null; then
-      echo "swampbox: could not download SHA256SUMS, falling back to cargo build." >&2
+      echo "swampbox: could not download SHA256SUMS, falling back to local C11 build." >&2
       exit 1
     fi
     if ! curl -fsSL --connect-timeout 5 --max-time 60 \
       "$base_url/$asset" -o "$tmp_dir/$asset" 2>/dev/null; then
-      echo "swampbox: could not download $asset, falling back to cargo build." >&2
+      echo "swampbox: could not download $asset, falling back to local C11 build." >&2
       exit 1
     fi
 
     expected_sha="$(awk -v f="$asset" '$2 == f || $2 == "*" f {print $1; exit}' "$tmp_dir/SHA256SUMS" 2>/dev/null || true)"
     actual_sha="$(sha256sum "$tmp_dir/$asset" | awk '{print $1}')"
     if [ -z "$expected_sha" ] || [ "$expected_sha" != "$actual_sha" ]; then
-      echo "swampbox: checksum verification failed for $asset, falling back to cargo build." >&2
+      echo "swampbox: checksum verification failed for $asset, falling back to local C11 build." >&2
       exit 1
     fi
 
     if ! tar -xzf "$tmp_dir/$asset" -C "$tmp_dir" swampbox 2>/dev/null; then
-      echo "swampbox: failed to extract $asset, falling back to cargo build." >&2
+      echo "swampbox: failed to extract $asset, falling back to local C11 build." >&2
       exit 1
     fi
     chmod 755 "$tmp_dir/swampbox"
 
     if ! "$tmp_dir/swampbox" --version >/dev/null 2>&1; then
-      echo "swampbox: prebuilt binary failed compatibility check, falling back to cargo build." >&2
+      echo "swampbox: prebuilt binary failed compatibility check, falling back to local C11 build." >&2
       exit 1
     fi
 
@@ -120,13 +120,13 @@ try_download_prebuilt() {
 # Keep glibc malloc arena count bounded so transient QuickJS/HTTP buffers return to the OS.
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 
-WANT_REV="$(rust_source_hash)"
+WANT_REV="$(c_source_hash)"
 if [ -x "$BIN" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null || true)" = "$WANT_REV" ]; then
   exec "$BIN" "$@"
 fi
 
 mkdir -p "$BIN_DIR" "$CACHE_DIR"
-export PATH="$HOME/.local/share/mise/shims:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export PATH="$PATH:/usr/local/bin:/usr/bin:/bin"
 
 exec 9>"$LOCK"
 flock 9
@@ -138,24 +138,22 @@ if [ -x "$BIN" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null || true)" =
 fi
 
 if ! try_download_prebuilt; then
-  if ! command -v cargo >/dev/null 2>&1; then
-    echo "swampbox: no matching prebuilt binary is available, and Rust (cargo) is not installed." >&2
-    echo "swampbox: Install Rust via 'mise use -g rust@stable', 'rustup', or 'pacman -S rust' to build from source." >&2
+  for tool in cc make; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "swampbox: missing build tool '$tool' (install 'base-devel' via pacman)." >&2
+      exit 1
+    fi
+  done
+
+  if command -v pkg-config >/dev/null 2>&1 && ! pkg-config --exists libpipewire-0.3 2>/dev/null; then
+    echo "swampbox: missing PipeWire headers ('libpipewire-0.3'; install 'pipewire' via pacman)." >&2
     exit 1
   fi
 
-  if command -v pkg-config >/dev/null 2>&1; then
-    for lib in libpipewire-0.3 opus; do
-      if ! pkg-config --exists "$lib" 2>/dev/null; then
-        echo "swampbox: missing system library '$lib' (install 'pipewire' and 'opus' via pacman)." >&2
-        exit 1
-      fi
-    done
-  fi
-
-  TARGET_DIR="$CACHE_DIR/target"
-  cargo build --release --manifest-path "$ROOT/Cargo.toml" --target-dir "$TARGET_DIR" --bin swampbox >&2
-  install -Dm755 "$TARGET_DIR/release/swampbox" "$BIN.tmp"
+  BUILD_DIR="$CACHE_DIR/c-build"
+  JOBS="$(nproc 2>/dev/null || echo 4)"
+  make -C "$ROOT/c" -j"$JOBS" BUILD_DIR="$BUILD_DIR" release >&2
+  install -Dm755 "$BUILD_DIR/release/swampbox" "$BIN.tmp"
   mv -f "$BIN.tmp" "$BIN"
   printf '%s' "$WANT_REV" > "$STAMP"
 fi

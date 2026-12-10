@@ -12,55 +12,46 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   release-linux-x86_64:
     name: Build & Publish Linux x86_64 Binary
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify tag matches package versions
+      - name: Verify tag matches manifest version
         run: |
           TAG="${GITHUB_REF_NAME}"
           TAG_VER="${TAG#v}"
-          CARGO_VER="$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
           MANIFEST_VER="$(awk -F'"' '/"version":/ {print $4; exit}' manifest.json)"
-          if [ "$TAG_VER" != "$CARGO_VER" ] || [ "$TAG_VER" != "$MANIFEST_VER" ]; then
-            echo "Version mismatch: tag=$TAG Cargo.toml=$CARGO_VER manifest.json=$MANIFEST_VER" >&2
+          if [ "$TAG_VER" != "$MANIFEST_VER" ]; then
+            echo "Version mismatch: tag=$TAG manifest.json=$MANIFEST_VER" >&2
             exit 1
           fi
           echo "Verified release version: $TAG_VER"
 
-      - name: Install native audio dev libraries
+      - name: Install C11 toolchain & PipeWire headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libpipewire-0.3-dev libopus-dev libsystemd-dev
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libpipewire-0.3-dev
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Run C11 ASan/UBSan/LSan tests
+        run: make -C c -j"$(nproc)" test
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Run Rust tests
-        run: cargo test --locked
-
-      - name: Build release binary
-        run: cargo build --release --locked --bin swampbox
+      - name: Build C11 release binary
+        run: make -C c -j"$(nproc)" release
 
       - name: Smoke-test binary and package release assets
         run: |
-          ./target/release/swampbox --version
+          ./c/build/release/swampbox --version
           mkdir -p dist
           ASSET="swampbox-linux-x86_64.tar.gz"
-          tar -C target/release -czf "dist/$ASSET" swampbox
+          tar -C c/build/release -czf "dist/$ASSET" swampbox
           (cd dist && sha256sum "$ASSET" > SHA256SUMS)
-          LC_ALL=C find crates Cargo.toml Cargo.lock -type f -print0 \
+          LC_ALL=C find c/Makefile c/src c/vendor -type f -print0 \
             | LC_ALL=C sort -z \
             | xargs -0 sha256sum \
             | sha256sum \

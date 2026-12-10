@@ -2647,7 +2647,7 @@ static bool handle_offline_pin(sb_engine_t *eng, const sb_json_t *args,
 
     if (has_vid) {
         sb_track_t track;
-        sb_track_init(&track);
+        memset(&track, 0, sizeof(track));
         const sb_json_t *tv = args ? sb_json_obj_get(args, "track") : NULL;
         if (!tv || !sb_track_from_json(tv, &track)) {
             bool found = false;

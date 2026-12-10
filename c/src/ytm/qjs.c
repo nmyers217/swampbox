@@ -39,12 +39,19 @@ sb_qjs_t *sb_qjs_new(size_t max_stack, size_t memory_limit, char *err_buf, size_
     JS_SetMaxStackSize(rt, max_stack);
     JS_SetMemoryLimit(rt, memory_limit);
 
-    JSContext *ctx = JS_NewContext(rt);
+    JSContext *ctx = JS_NewContextRaw(rt);
     if (!ctx) {
         JS_FreeRuntime(rt);
-        set_err(err_buf, err_cap, "JS_NewContext failed");
+        set_err(err_buf, err_cap, "JS_NewContextRaw failed");
         return NULL;
     }
+    JS_AddIntrinsicBaseObjects(ctx);
+    JS_AddIntrinsicDate(ctx);
+    JS_AddIntrinsicEval(ctx);
+    JS_AddIntrinsicRegExp(ctx);
+    JS_AddIntrinsicJSON(ctx);
+    JS_AddIntrinsicMapSet(ctx);
+    JS_AddIntrinsicTypedArrays(ctx);
 
     sb_qjs_t *q = calloc(1, sizeof(*q));
     if (!q) {

@@ -12,42 +12,32 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   check:
-    name: Format, Clippy, Rust & JS Tests
+    name: C11 Build, ASan/UBSan/LSan & JS Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native audio dev libraries
+      - name: Install C11 toolchain & PipeWire headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libpipewire-0.3-dev libopus-dev libsystemd-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libpipewire-0.3-dev
 
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Build C11 release binary & run ASan/UBSan/LSan test suite
+        run: make -C c -j"$(nproc)" test release
 
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Run Rust tests
-        run: cargo test --locked
+      - name: Smoke-test release binary
+        run: |
+          ./c/build/release/swampbox --version
+          ls -lh ./c/build/release/swampbox
+          ldd ./c/build/release/swampbox
 
       - name: Run JS model & i18n tests
         run: node --test lib/tests/*.test.mjs

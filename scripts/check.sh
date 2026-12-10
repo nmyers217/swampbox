@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$PATH"
 
 cd "$ROOT"
-echo "==> cargo fmt --all -- --check"
-cargo fmt --all -- --check
+JOBS="$(nproc 2>/dev/null || echo 4)"
 
-echo "==> cargo clippy --all-targets -- -D warnings"
-cargo clippy --all-targets -- -D warnings
-
-echo "==> cargo test"
-cargo test
+echo "==> C11 release build + ASan/UBSan/LSan test suite"
+make -C "$ROOT/c" -j"$JOBS" test release
 
 echo "==> node --test (model)"
 node --test lib/tests/*.test.mjs

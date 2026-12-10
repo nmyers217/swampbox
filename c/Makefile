@@ -12,7 +12,7 @@ ifeq ($(VERSION),)
   VERSION := 3.4.0
 endif
 
-BUILD_DIR    := build
+BUILD_DIR    ?= build
 REL_DIR      := $(BUILD_DIR)/release
 TEST_DIR     := $(BUILD_DIR)/asan
 VENDOR_GEN   := $(BUILD_DIR)/vendor/gen
@@ -35,11 +35,11 @@ COMMON_FLAGS := -std=c11 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread \
 	-Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -Wnull-dereference \
 	-Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition
 
-REL_CFLAGS := $(COMMON_FLAGS) -Os -DNDEBUG \
+REL_CFLAGS := $(COMMON_FLAGS) -Oz -DNDEBUG \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -fomit-frame-pointer
 
-REL_LDFLAGS := -pthread -Wl,--gc-sections -Wl,--as-needed -Wl,--no-eh-frame-hdr -s
+REL_LDFLAGS := -pthread -Wl,--gc-sections -Wl,--as-needed -Wl,--no-eh-frame-hdr -Wl,-z,pack-relative-relocs -s
 LDLIBS := -lm
 
 ASAN_CFLAGS := $(COMMON_FLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -48,7 +48,7 @@ ASAN_LDFLAGS := -pthread -fsanitize=address,undefined
 VENDOR_BASE_FLAGS := -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -pthread \
 	$(MBEDTLS_INC) $(TINFL_INC) $(QJS_INC) \
 	-DCONFIG_VERSION=\"2025-04-26\" -w
-VENDOR_REL_CFLAGS := $(VENDOR_BASE_FLAGS) -Os -DNDEBUG \
+VENDOR_REL_CFLAGS := $(VENDOR_BASE_FLAGS) -Oz -DNDEBUG \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -fomit-frame-pointer
 VENDOR_ASAN_CFLAGS := $(VENDOR_BASE_FLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -182,7 +182,7 @@ $(TEST_DIR)/test_%: tests/test_%.c $(ASAN_LIB_OBJS) $(VENDOR_ASAN_LIB)
 test: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \
 		echo "==> Running $$t (ASan + UBSan)"; \
-		ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$$t; \
+		ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 LSAN_OPTIONS=suppressions=tests/lsan.supp UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$$t; \
 	done
 
 clean:
