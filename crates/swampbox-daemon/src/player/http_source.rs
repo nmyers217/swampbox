@@ -32,8 +32,7 @@ impl CancelToken {
 
     async fn cancelled(&self) {
         loop {
-            let notified = self.0.1.notified();
-            tokio::pin!(notified);
+            let mut notified = std::pin::pin!(self.0.1.notified());
             notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
@@ -172,13 +171,12 @@ impl HttpRangeSource {
                     Ok((resp.body, total))
                 };
 
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
+                match crate::select2(cancel.cancelled(), fetch_fut).await {
+                    crate::Either::Left(()) => {
                         self.client.wakeup();
                         Err(cancelled_io_err())
                     }
-                    out = fetch_fut => out,
+                    crate::Either::Right(out) => out,
                 }
             });
 
@@ -202,11 +200,11 @@ impl HttpRangeSource {
                     if attempt < 2 {
                         let backoff = Duration::from_millis(120 * u64::from(attempt + 1));
                         let aborted = self.rt.block_on(async {
-                            tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => true,
-                                () = tokio::time::sleep(backoff) => false,
-                            }
+                            matches!(
+                                crate::select2(cancel.cancelled(), tokio::time::sleep(backoff))
+                                    .await,
+                                crate::Either::Left(())
+                            )
                         });
                         if aborted {
                             return Err(cancelled_io_err());

@@ -207,8 +207,8 @@ impl MprisHandle {
             while unsafe { swampbox_mpris_process(async_fd.get_ref().raw) } > 0 {}
 
             'mpris: loop {
-                tokio::select! {
-                    ready = async_fd.readable() => {
+                match crate::select2(async_fd.readable(), state_rx.recv()).await {
+                    crate::Either::Left(ready) => {
                         let Ok(mut guard) = ready else { break };
                         loop {
                             match unsafe { swampbox_mpris_process(async_fd.get_ref().raw) } {
@@ -219,7 +219,7 @@ impl MprisHandle {
                         }
                         guard.clear_ready();
                     }
-                    maybe_state = state_rx.recv() => {
+                    crate::Either::Right(maybe_state) => {
                         let Some(next) = maybe_state else { break };
                         apply_state(async_fd.get_ref().raw, &next);
                         debug!(

@@ -567,15 +567,15 @@ impl HttpRequest {
             return Err(HttpError::limit_exceeded());
         }
 
-        let mut file = tokio::fs::File::create(&path)
-            .await
-            .map_err(|e| HttpError::new(format!("create part file: {e}")))?;
+        let mut file = std::io::BufWriter::new(
+            std::fs::File::create(&path)
+                .map_err(|e| HttpError::new(format!("create part file: {e}")))?,
+        );
 
         let framing = response_framing(status, &headers);
         let (written, reusable) =
             read_body_to_file(&mut conn, framing, max_bytes, &cancel_fn, &mut file).await?;
-        file.flush()
-            .await
+        std::io::Write::flush(&mut file)
             .map_err(|e| HttpError::new(format!("flush part file: {e}")))?;
         drop(file);
 
@@ -912,15 +912,16 @@ async fn read_body_memory(
     }
 }
 
-async fn read_body_to_file<F>(
+async fn read_body_to_file<F, W>(
     conn: &mut Conn,
     framing: BodyFraming,
     max_bytes: u64,
     cancel_fn: &F,
-    file: &mut tokio::fs::File,
+    file: &mut W,
 ) -> Result<(u64, bool), HttpError>
 where
     F: Fn() -> bool,
+    W: std::io::Write,
 {
     let mut written: u64 = 0;
     let mut scratch = vec![0u8; 16 * 1024];
@@ -944,7 +945,6 @@ where
                     return Err(HttpError::limit_exceeded());
                 }
                 file.write_all(&scratch[..n])
-                    .await
                     .map_err(|e| HttpError::new(format!("write part file: {e}")))?;
                 written = written.saturating_add(n as u64);
                 remaining -= n as u64;
@@ -981,7 +981,6 @@ where
                         return Err(HttpError::limit_exceeded());
                     }
                     file.write_all(&scratch[..n])
-                        .await
                         .map_err(|e| HttpError::new(format!("write part file: {e}")))?;
                     written = written.saturating_add(n as u64);
                     chunk_rem -= n;
@@ -1009,7 +1008,6 @@ where
                     return Err(HttpError::limit_exceeded());
                 }
                 file.write_all(&scratch[..n])
-                    .await
                     .map_err(|e| HttpError::new(format!("write part file: {e}")))?;
                 written = written.saturating_add(n as u64);
             }
@@ -1275,39 +1273,40 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn loopback_keepalive_chunked_gzip_redirect_and_limits() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
+    #[test]
+    fn loopback_keepalive_chunked_gzip_redirect_and_limits() {
+        crate::test_util::block_on(async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let conns = Arc::new(AtomicUsize::new(0));
-        let server_conns = conns.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let conns = Arc::new(AtomicUsize::new(0));
+            let server_conns = conns.clone();
 
-        let server = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                server_conns.fetch_add(1, Ordering::Relaxed);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut sock);
-                    loop {
-                        let mut req_line = String::new();
-                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
-                            break;
-                        }
-                        let path = req_line
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("/")
-                            .to_string();
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    server_conns.fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(&mut sock);
                         loop {
-                            let mut h = String::new();
-                            let n = reader.read_line(&mut h).await.unwrap_or(0);
-                            if n == 0 || h == "\r\n" || h == "\n" {
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                                 break;
                             }
-                        }
-                        let out: Vec<u8> = match path.as_str() {
+                            let path = req_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("/")
+                                .to_string();
+                            loop {
+                                let mut h = String::new();
+                                let n = reader.read_line(&mut h).await.unwrap_or(0);
+                                if n == 0 || h == "\r\n" || h == "\n" {
+                                    break;
+                                }
+                            }
+                            let out: Vec<u8> = match path.as_str() {
                             "/ok" => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
                             "/chunked-gz" => {
                                 let gz = crate::zlib::gzip_compress(b"compressed swampbox payload");
@@ -1329,296 +1328,303 @@ mod tests {
                             }
                             _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
                         };
-                        if reader.get_mut().write_all(&out).await.is_err() {
-                            break;
+                            if reader.get_mut().write_all(&out).await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                });
-            }
+                    });
+                }
+            });
+
+            let client = HttpClient::new();
+            let base = format!("http://{addr}");
+
+            // 1. Plain Content-Length GET (populates keep-alive pool).
+            let r1 = client.get(format!("{base}/ok")).send().await.unwrap();
+            assert_eq!(r1.status, 200);
+            assert_eq!(r1.text().unwrap(), "hello");
+
+            // 2. Chunked + gzip GET (reuses the same pooled TCP connection!).
+            let r2 = client
+                .get(format!("{base}/chunked-gz"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r2.status, 200);
+            assert_eq!(r2.text().unwrap(), "compressed swampbox payload");
+            assert_eq!(conns.load(Ordering::Relaxed), 1);
+
+            // 3. Enforce max_bytes on decompressed gzip output.
+            let err = client
+                .get(format!("{base}/chunked-gz"))
+                .max_bytes(8)
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.limit_exceeded);
+
+            // 4. Follow 302 redirect.
+            let r3 = client.get(format!("{base}/redir")).send().await.unwrap();
+            assert_eq!(r3.status, 200);
+            assert_eq!(r3.text().unwrap(), "hello");
+
+            server.abort();
         });
-
-        let client = HttpClient::new();
-        let base = format!("http://{addr}");
-
-        // 1. Plain Content-Length GET (populates keep-alive pool).
-        let r1 = client.get(format!("{base}/ok")).send().await.unwrap();
-        assert_eq!(r1.status, 200);
-        assert_eq!(r1.text().unwrap(), "hello");
-
-        // 2. Chunked + gzip GET (reuses the same pooled TCP connection!).
-        let r2 = client
-            .get(format!("{base}/chunked-gz"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r2.status, 200);
-        assert_eq!(r2.text().unwrap(), "compressed swampbox payload");
-        assert_eq!(conns.load(Ordering::Relaxed), 1);
-
-        // 3. Enforce max_bytes on decompressed gzip output.
-        let err = client
-            .get(format!("{base}/chunked-gz"))
-            .max_bytes(8)
-            .send()
-            .await
-            .unwrap_err();
-        assert!(err.limit_exceeded);
-
-        // 4. Follow 302 redirect.
-        let r3 = client.get(format!("{base}/redir")).send().await.unwrap();
-        assert_eq!(r3.status, 200);
-        assert_eq!(r3.text().unwrap(), "hello");
-
-        server.abort();
     }
 
-    #[tokio::test]
-    async fn loopback_download_stale_pool_post_continue_timeout_and_cross_host_redirect() {
-        use crate::test_util::TempDir;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
+    #[test]
+    fn loopback_download_stale_pool_post_continue_timeout_and_cross_host_redirect() {
+        crate::test_util::block_on(async {
+            use crate::test_util::TempDir;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use tokio::net::TcpListener;
 
-        // Server A: handles POST JSON, 100 Continue, stale keep-alive close, download (CL/chunked/EOF),
-        // slow timeout, and redirect to Server B (different host string: 127.0.0.1 vs localhost).
-        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr_a = listener_a.local_addr().unwrap();
-        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr_b = listener_b.local_addr().unwrap();
+            // Server A: handles POST JSON, 100 Continue, stale keep-alive close, download (CL/chunked/EOF),
+            // slow timeout, and redirect to Server B (different host string: 127.0.0.1 vs localhost).
+            let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = listener_a.local_addr().unwrap();
+            let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = listener_b.local_addr().unwrap();
 
-        let b_saw_auth = Arc::new(AtomicBool::new(false));
-        let b_saw_cookie = Arc::new(AtomicBool::new(false));
-        let b_auth_flag = Arc::clone(&b_saw_auth);
-        let b_cookie_flag = Arc::clone(&b_saw_cookie);
+            let b_saw_auth = Arc::new(AtomicBool::new(false));
+            let b_saw_cookie = Arc::new(AtomicBool::new(false));
+            let b_auth_flag = Arc::clone(&b_saw_auth);
+            let b_cookie_flag = Arc::clone(&b_saw_cookie);
 
-        let server_b = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener_b.accept().await {
-                let auth_f = Arc::clone(&b_auth_flag);
-                let cookie_f = Arc::clone(&b_cookie_flag);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut sock);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    loop {
-                        line.clear();
-                        let n = reader.read_line(&mut line).await.unwrap_or(0);
-                        if n == 0 || line == "\r\n" || line == "\n" {
-                            break;
+            let server_b = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener_b.accept().await {
+                    let auth_f = Arc::clone(&b_auth_flag);
+                    let cookie_f = Arc::clone(&b_cookie_flag);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(&mut sock);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
                         }
-                        let lower = line.to_ascii_lowercase();
-                        if lower.starts_with("authorization:") {
-                            auth_f.store(true, Ordering::Relaxed);
+                        loop {
+                            line.clear();
+                            let n = reader.read_line(&mut line).await.unwrap_or(0);
+                            if n == 0 || line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            let lower = line.to_ascii_lowercase();
+                            if lower.starts_with("authorization:") {
+                                auth_f.store(true, Ordering::Relaxed);
+                            }
+                            if lower.starts_with("cookie:") {
+                                cookie_f.store(true, Ordering::Relaxed);
+                            }
                         }
-                        if lower.starts_with("cookie:") {
-                            cookie_f.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    let _ = reader
+                        let _ = reader
                         .get_mut()
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nland")
                         .await;
-                });
-            }
-        });
+                    });
+                }
+            });
 
-        let stale_hits = Arc::new(AtomicUsize::new(0));
-        let stale_hits_srv = Arc::clone(&stale_hits);
-        let server_a = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener_a.accept().await {
-                let hits = Arc::clone(&stale_hits_srv);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut sock);
-                    loop {
-                        let mut req_line = String::new();
-                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
-                            break;
-                        }
-                        let mut parts = req_line.split_whitespace();
-                        let _method = parts.next().unwrap_or("");
-                        let path = parts.next().unwrap_or("/").to_string();
-                        let mut content_len = 0usize;
+            let stale_hits = Arc::new(AtomicUsize::new(0));
+            let stale_hits_srv = Arc::clone(&stale_hits);
+            let server_a = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener_a.accept().await {
+                    let hits = Arc::clone(&stale_hits_srv);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(&mut sock);
                         loop {
-                            let mut h = String::new();
-                            let n = reader.read_line(&mut h).await.unwrap_or(0);
-                            if n == 0 || h == "\r\n" || h == "\n" {
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                                 break;
                             }
-                            if let Some((k, v)) = h.split_once(':')
-                                && k.trim().eq_ignore_ascii_case("content-length")
-                            {
-                                content_len = v.trim().parse().unwrap_or(0);
+                            let mut parts = req_line.split_whitespace();
+                            let _method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("/").to_string();
+                            let mut content_len = 0usize;
+                            loop {
+                                let mut h = String::new();
+                                let n = reader.read_line(&mut h).await.unwrap_or(0);
+                                if n == 0 || h == "\r\n" || h == "\n" {
+                                    break;
+                                }
+                                if let Some((k, v)) = h.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
                             }
-                        }
-                        let mut body = vec![0u8; content_len];
-                        if content_len > 0 && reader.read_exact(&mut body).await.is_err() {
-                            break;
-                        }
-                        match path.as_str() {
-                            "/echo" => {
-                                let resp = format!(
-                                    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                                    body.len()
-                                );
-                                let _ = reader.get_mut().write_all(resp.as_bytes()).await;
-                                let _ = reader.get_mut().write_all(&body).await;
+                            let mut body = vec![0u8; content_len];
+                            if content_len > 0 && reader.read_exact(&mut body).await.is_err() {
+                                break;
                             }
-                            "/stale" => {
-                                let n = hits.fetch_add(1, Ordering::Relaxed);
-                                // Claim keep-alive on 1st call, then abruptly close TCP so 2nd call hits stale socket!
-                                let _ = reader
-                                    .get_mut()
-                                    .write_all(
-                                        format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}")
+                            match path.as_str() {
+                                "/echo" => {
+                                    let resp = format!(
+                                        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                                    let _ = reader.get_mut().write_all(&body).await;
+                                }
+                                "/stale" => {
+                                    let n = hits.fetch_add(1, Ordering::Relaxed);
+                                    // Claim keep-alive on 1st call, then abruptly close TCP so 2nd call hits stale socket!
+                                    let _ = reader
+                                        .get_mut()
+                                        .write_all(
+                                            format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}"
+                                            )
                                             .as_bytes(),
-                                    )
-                                    .await;
-                                break;
-                            }
-                            "/dl-cl" => {
-                                let payload = vec![b'A'; 40_000];
-                                let head = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                                    payload.len()
-                                );
-                                let _ = reader.get_mut().write_all(head.as_bytes()).await;
-                                let _ = reader.get_mut().write_all(&payload).await;
-                            }
-                            "/dl-chunked" => {
-                                let _ = reader
+                                        )
+                                        .await;
+                                    break;
+                                }
+                                "/dl-cl" => {
+                                    let payload = vec![b'A'; 40_000];
+                                    let head = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    let _ = reader.get_mut().write_all(head.as_bytes()).await;
+                                    let _ = reader.get_mut().write_all(&payload).await;
+                                }
+                                "/dl-chunked" => {
+                                    let _ = reader
                                     .get_mut()
                                     .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
                                     .await;
-                            }
-                            "/dl-eof" => {
-                                let _ = reader
+                                }
+                                "/dl-eof" => {
+                                    let _ = reader
                                     .get_mut()
                                     .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil-eof-body")
                                     .await;
-                                break;
-                            }
-                            "/slow" => {
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                                let _ = reader
-                                    .get_mut()
-                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                                    .await;
-                            }
-                            "/cross-redir" => {
-                                let resp = format!(
-                                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/landing\r\nContent-Length: 0\r\n\r\n",
-                                    addr_b.port()
-                                );
-                                let _ = reader.get_mut().write_all(resp.as_bytes()).await;
-                            }
-                            _ => {
-                                let _ = reader
-                                    .get_mut()
-                                    .write_all(
-                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
-                                    )
-                                    .await;
+                                    break;
+                                }
+                                "/slow" => {
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    let _ = reader
+                                        .get_mut()
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                                        )
+                                        .await;
+                                }
+                                "/cross-redir" => {
+                                    let resp = format!(
+                                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/landing\r\nContent-Length: 0\r\n\r\n",
+                                        addr_b.port()
+                                    );
+                                    let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                                }
+                                _ => {
+                                    let _ = reader
+                                        .get_mut()
+                                        .write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                                        )
+                                        .await;
+                                }
                             }
                         }
-                    }
-                });
-            }
+                    });
+                }
+            });
+
+            let client = HttpClient::new();
+            let base = format!("http://{addr_a}");
+
+            // 1. POST JSON + 100 Continue interim status handling
+            let r = client
+                .post(format!("{base}/echo"))
+                .header("Content-Type", "application/json")
+                .json(&serde_json::json!({"ok": true, "n": 42}))
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status, 200);
+            let parsed: serde_json::Value = r.json().unwrap();
+            assert_eq!(parsed["n"], 42);
+
+            // 2. Stale keep-alive retry (server closes connection after claiming keep-alive)
+            let r1 = client.get(format!("{base}/stale")).send().await.unwrap();
+            assert_eq!(r1.text().unwrap(), "0");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let r2 = client.get(format!("{base}/stale")).send().await.unwrap();
+            assert_eq!(r2.text().unwrap(), "1");
+
+            // 3. download_to_file: Content-Length, Chunked, UntilEof, max_bytes, and cancel
+            let tmp = TempDir::new();
+            let p_cl = tmp.path().join("cl.bin");
+            let out_cl = client
+                .get(format!("{base}/dl-cl"))
+                .download_to_file(p_cl.clone(), 100_000, || false)
+                .await
+                .unwrap();
+            assert_eq!(out_cl.status, 200);
+            assert_eq!(out_cl.written, 40_000);
+            assert_eq!(std::fs::read(&p_cl).unwrap().len(), 40_000);
+
+            // Exceeds max_bytes
+            let err_lim = client
+                .get(format!("{base}/dl-cl"))
+                .download_to_file(tmp.path().join("too_big.bin"), 1024, || false)
+                .await
+                .unwrap_err();
+            assert!(err_lim.limit_exceeded);
+
+            // Cancelled before start
+            let err_cancel = client
+                .get(format!("{base}/dl-cl"))
+                .download_to_file(tmp.path().join("cancel.bin"), 100_000, || true)
+                .await
+                .unwrap_err();
+            assert!(err_cancel.cancelled);
+
+            // Chunked download
+            let path_chunked = tmp.path().join("ch.bin");
+            let res_chunked = client
+                .get(format!("{base}/dl-chunked"))
+                .download_to_file(path_chunked.clone(), 1024, || false)
+                .await
+                .unwrap();
+            assert_eq!(res_chunked.written, 11);
+            assert_eq!(std::fs::read(&path_chunked).unwrap(), b"hello world");
+
+            // UntilEof download
+            let p_eof = tmp.path().join("eof.bin");
+            let out_eof = client
+                .get(format!("{base}/dl-eof"))
+                .download_to_file(p_eof.clone(), 1024, || false)
+                .await
+                .unwrap();
+            assert_eq!(out_eof.written, 14);
+            assert_eq!(std::fs::read(&p_eof).unwrap(), b"until-eof-body");
+
+            // 4. Timeout
+            let err_to = client
+                .get(format!("{base}/slow"))
+                .timeout(Duration::from_millis(80))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err_to.is_timeout());
+
+            // 5. Cross-host redirect MUST strip Cookie & Authorization
+            let r_cross = client
+                .get(format!("{base}/cross-redir"))
+                .header("Cookie", "SID=secret")
+                .header("Authorization", "SAPISIDHASH secret")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_cross.status, 200);
+            assert_eq!(r_cross.text().unwrap(), "land");
+            assert!(!b_saw_auth.load(Ordering::Relaxed));
+            assert!(!b_saw_cookie.load(Ordering::Relaxed));
+
+            server_a.abort();
+            server_b.abort();
         });
-
-        let client = HttpClient::new();
-        let base = format!("http://{addr_a}");
-
-        // 1. POST JSON + 100 Continue interim status handling
-        let r = client
-            .post(format!("{base}/echo"))
-            .header("Content-Type", "application/json")
-            .json(&serde_json::json!({"ok": true, "n": 42}))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status, 200);
-        let parsed: serde_json::Value = r.json().unwrap();
-        assert_eq!(parsed["n"], 42);
-
-        // 2. Stale keep-alive retry (server closes connection after claiming keep-alive)
-        let r1 = client.get(format!("{base}/stale")).send().await.unwrap();
-        assert_eq!(r1.text().unwrap(), "0");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let r2 = client.get(format!("{base}/stale")).send().await.unwrap();
-        assert_eq!(r2.text().unwrap(), "1");
-
-        // 3. download_to_file: Content-Length, Chunked, UntilEof, max_bytes, and cancel
-        let tmp = TempDir::new();
-        let p_cl = tmp.path().join("cl.bin");
-        let out_cl = client
-            .get(format!("{base}/dl-cl"))
-            .download_to_file(p_cl.clone(), 100_000, || false)
-            .await
-            .unwrap();
-        assert_eq!(out_cl.status, 200);
-        assert_eq!(out_cl.written, 40_000);
-        assert_eq!(std::fs::read(&p_cl).unwrap().len(), 40_000);
-
-        // Exceeds max_bytes
-        let err_lim = client
-            .get(format!("{base}/dl-cl"))
-            .download_to_file(tmp.path().join("too_big.bin"), 1024, || false)
-            .await
-            .unwrap_err();
-        assert!(err_lim.limit_exceeded);
-
-        // Cancelled before start
-        let err_cancel = client
-            .get(format!("{base}/dl-cl"))
-            .download_to_file(tmp.path().join("cancel.bin"), 100_000, || true)
-            .await
-            .unwrap_err();
-        assert!(err_cancel.cancelled);
-
-        // Chunked download
-        let path_chunked = tmp.path().join("ch.bin");
-        let res_chunked = client
-            .get(format!("{base}/dl-chunked"))
-            .download_to_file(path_chunked.clone(), 1024, || false)
-            .await
-            .unwrap();
-        assert_eq!(res_chunked.written, 11);
-        assert_eq!(std::fs::read(&path_chunked).unwrap(), b"hello world");
-
-        // UntilEof download
-        let p_eof = tmp.path().join("eof.bin");
-        let out_eof = client
-            .get(format!("{base}/dl-eof"))
-            .download_to_file(p_eof.clone(), 1024, || false)
-            .await
-            .unwrap();
-        assert_eq!(out_eof.written, 14);
-        assert_eq!(std::fs::read(&p_eof).unwrap(), b"until-eof-body");
-
-        // 4. Timeout
-        let err_to = client
-            .get(format!("{base}/slow"))
-            .timeout(Duration::from_millis(80))
-            .send()
-            .await
-            .unwrap_err();
-        assert!(err_to.is_timeout());
-
-        // 5. Cross-host redirect MUST strip Cookie & Authorization
-        let r_cross = client
-            .get(format!("{base}/cross-redir"))
-            .header("Cookie", "SID=secret")
-            .header("Authorization", "SAPISIDHASH secret")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r_cross.status, 200);
-        assert_eq!(r_cross.text().unwrap(), "land");
-        assert!(!b_saw_auth.load(Ordering::Relaxed));
-        assert!(!b_saw_cookie.load(Ordering::Relaxed));
-
-        server_a.abort();
-        server_b.abort();
     }
 }

@@ -46,7 +46,7 @@ impl ArtCache {
         max_concurrency: usize,
         client: HttpClient,
     ) -> Result<(Self, tokio::task::JoinHandle<()>)> {
-        tokio::fs::create_dir_all(&dir).await?;
+        std::fs::create_dir_all(&dir)?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base_url = format!("http://{}", listener.local_addr()?);
@@ -142,7 +142,7 @@ impl ArtCache {
         let key = sha1_hex(normalized.as_bytes());
         let path = self.inner.dir.join(&key);
 
-        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        if path.is_file() {
             return Ok(path);
         }
 
@@ -162,7 +162,7 @@ impl ArtCache {
                 Ok(tx) => break tx,
                 Err(mut rx) => {
                     let _ = rx.wait_for(|&done| done).await;
-                    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                    if path.is_file() {
                         return Ok(path);
                     }
                 }
@@ -214,15 +214,20 @@ impl ArtCache {
 
     /// Clear all cached artwork files.
     pub async fn clear(&self) -> Result<u64> {
-        let mut removed = 0_u64;
-        let mut entries = tokio::fs::read_dir(&self.inner.dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            if entry.file_type().await.is_ok_and(|t| t.is_file())
-                && tokio::fs::remove_file(entry.path()).await.is_ok()
-            {
-                removed += 1;
+        let dir = self.inner.dir.clone();
+        let removed = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+            let mut count = 0_u64;
+            for entry in std::fs::read_dir(&dir)?.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_file())
+                    && std::fs::remove_file(entry.path()).is_ok()
+                {
+                    count += 1;
+                }
             }
-        }
+            Ok(count)
+        })
+        .await
+        .map_err(|e| SwampboxError::new(ErrorCode::ArtFailed, format!("art clear join: {e}")))??;
         Ok(removed)
     }
 
@@ -254,8 +259,14 @@ impl ArtCache {
         }
 
         let tmp = path.with_extension("tmp");
-        tokio::fs::write(&tmp, &resp.body).await?;
-        tokio::fs::rename(&tmp, path).await?;
+        let dst = path.to_path_buf();
+        let bytes = resp.body;
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            std::fs::write(&tmp, &bytes)?;
+            std::fs::rename(&tmp, &dst)
+        })
+        .await
+        .map_err(|e| err(format!("write join: {e}")))??;
         Ok(())
     }
 }
@@ -366,8 +377,12 @@ async fn handle_http_connection(mut stream: TcpStream, cache: ArtCache) -> std::
         } else if let Some(raw_query) = target.strip_prefix("/art?u=") {
             if let Some(decoded_url) = percent_decode_utf8(raw_query) {
                 match cache.fetch_to_disk(&decoded_url).await {
-                    Ok(path) => match tokio::fs::read(&path).await {
-                        Ok(bytes) => {
+                    Ok(path) => match tokio::task::spawn_blocking(move || std::fs::read(&path))
+                        .await
+                        .ok()
+                        .and_then(std::result::Result::ok)
+                    {
+                        Some(bytes) => {
                             let ctype = sniff_content_type(&bytes);
                             let header = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: {conn_hdr}\r\n\r\n",
@@ -380,7 +395,7 @@ async fn handle_http_connection(mut stream: TcpStream, cache: ArtCache) -> std::
                             }
                             socket.flush().await?;
                         }
-                        Err(_) => {
+                        None => {
                             write_http_error(reader.get_mut(), 500, "Read Error", conn_hdr).await?;
                         }
                     },
@@ -431,44 +446,44 @@ mod tests {
         assert!(validate_art_url("file:///etc/passwd").is_err());
     }
 
-    #[tokio::test]
-    async fn rewrites_allowed_thumbs_and_serves_cached_art() {
-        let tmp = TempDir::new();
-        let client = HttpClient::new();
-        let (cache, handle) =
-            ArtCache::start(tmp.path().to_path_buf(), 1024 * 1024, 2, client.clone())
-                .await
-                .unwrap();
+    #[test]
+    fn rewrites_allowed_thumbs_and_serves_cached_art() {
+        crate::test_util::block_on(async {
+            let tmp = TempDir::new();
+            let client = HttpClient::new();
+            let (cache, handle) =
+                ArtCache::start(tmp.path().to_path_buf(), 1024 * 1024, 2, client.clone())
+                    .await
+                    .unwrap();
 
-        let remote = "https://lh3.googleusercontent.com/test-cover=w240-h240";
-        let key = sha1_hex(remote.as_bytes());
-        let fake_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        tokio::fs::write(tmp.path().join(&key), fake_png)
-            .await
-            .unwrap();
+            let remote = "https://lh3.googleusercontent.com/test-cover=w240-h240";
+            let key = sha1_hex(remote.as_bytes());
+            let fake_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            std::fs::write(tmp.path().join(&key), fake_png).unwrap();
 
-        let mut payload = json!({
-            "title": "Demo",
-            "thumb": remote,
-            "nested": [{ "avatar": remote, "other": "https://evil.example.com/x.png" }]
+            let mut payload = json!({
+                "title": "Demo",
+                "thumb": remote,
+                "nested": [{ "avatar": remote, "other": "https://evil.example.com/x.png" }]
+            });
+            cache.rewrite_json(&mut payload);
+
+            let proxied = payload["thumb"].as_str().unwrap();
+            assert!(proxied.starts_with(cache.base_url()));
+            assert_eq!(
+                payload["nested"][0]["other"],
+                "https://evil.example.com/x.png"
+            );
+
+            let resp = client.get(proxied).send().await.unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.header("content-type"), Some("image/png"));
+            assert_eq!(resp.body.as_slice(), &fake_png);
+
+            let disk_path = cache.fetch_to_disk(proxied).await.unwrap();
+            assert_eq!(disk_path, tmp.path().join(&key));
+
+            handle.abort();
         });
-        cache.rewrite_json(&mut payload);
-
-        let proxied = payload["thumb"].as_str().unwrap();
-        assert!(proxied.starts_with(cache.base_url()));
-        assert_eq!(
-            payload["nested"][0]["other"],
-            "https://evil.example.com/x.png"
-        );
-
-        let resp = client.get(proxied).send().await.unwrap();
-        assert_eq!(resp.status, 200);
-        assert_eq!(resp.header("content-type"), Some("image/png"));
-        assert_eq!(resp.body.as_slice(), &fake_png);
-
-        let disk_path = cache.fetch_to_disk(proxied).await.unwrap();
-        assert_eq!(disk_path, tmp.path().join(&key));
-
-        handle.abort();
     }
 }

@@ -1,18 +1,21 @@
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
-use tokio::process::Command;
 
 async fn run_pactl(args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("/usr/bin/pactl")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("pactl failed: {e}")))?;
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new("/usr/bin/pactl")
+            .args(&owned)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+    })
+    .await
+    .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("pactl join: {e}")))?
+    .map_err(|e| SwampboxError::new(ErrorCode::AudioFailed, format!("pactl failed: {e}")))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

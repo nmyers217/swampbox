@@ -794,81 +794,87 @@ mod tests {
         assert_eq!(out_n3.as_deref(), Some("solved_n_cached"));
     }
 
-    #[tokio::test]
-    async fn ejs_solver_dispatches_to_quickjs_worker_thread() {
-        let tmp = crate::test_util::TempDir::new();
-        let pre_path = tmp.path().join("mock.pre.js");
-        fs::write(
-            &pre_path,
-            "_result.n = (v) => 'n:' + v; _result.sig = (v) => 's:' + v;",
-        )
-        .unwrap();
-        let solver = EjsSolver::new(tmp.path());
-        let meta = PlayerMeta {
-            js_hash: "mockhash".to_string(),
-            sts: 20000,
-            preprocessed_path: pre_path,
-        };
-        let (n, sig) = solver
-            .solve(&meta, Some("hello"), Some("world"))
-            .await
+    #[test]
+    fn ejs_solver_dispatches_to_quickjs_worker_thread() {
+        crate::test_util::block_on(async {
+            let tmp = crate::test_util::TempDir::new();
+            let pre_path = tmp.path().join("mock.pre.js");
+            fs::write(
+                &pre_path,
+                "_result.n = (v) => 'n:' + v; _result.sig = (v) => 's:' + v;",
+            )
             .unwrap();
-        assert_eq!(n.as_deref(), Some("n:hello"));
-        assert_eq!(sig.as_deref(), Some("s:world"));
+            let solver = EjsSolver::new(tmp.path());
+            let meta = PlayerMeta {
+                js_hash: "mockhash".to_string(),
+                sts: 20000,
+                preprocessed_path: pre_path,
+            };
+            let (n, sig) = solver
+                .solve(&meta, Some("hello"), Some("world"))
+                .await
+                .unwrap();
+            assert_eq!(n.as_deref(), Some("n:hello"));
+            assert_eq!(sig.as_deref(), Some("s:world"));
+        });
     }
 
-    #[tokio::test]
-    async fn disk_latest_meta_roundtrips_and_invalidates() {
-        let tmp = crate::test_util::TempDir::new();
-        let solver = EjsSolver::new(tmp.path());
-        fs::create_dir_all(&solver.cache_dir).unwrap();
-        let pre_path = solver.cache_dir.join("abc12345.pre.js");
-        fs::write(&pre_path, "// preprocessed").unwrap();
+    #[test]
+    fn disk_latest_meta_roundtrips_and_invalidates() {
+        crate::test_util::block_on(async {
+            let tmp = crate::test_util::TempDir::new();
+            let solver = EjsSolver::new(tmp.path());
+            fs::create_dir_all(&solver.cache_dir).unwrap();
+            let pre_path = solver.cache_dir.join("abc12345.pre.js");
+            fs::write(&pre_path, "// preprocessed").unwrap();
 
-        let meta = PlayerMeta {
-            js_hash: "abc12345".into(),
-            sts: 20500,
-            preprocessed_path: pre_path.clone(),
-        };
-        solver.save_disk_latest(&meta);
+            let meta = PlayerMeta {
+                js_hash: "abc12345".into(),
+                sts: 20500,
+                preprocessed_path: pre_path.clone(),
+            };
+            solver.save_disk_latest(&meta);
 
-        // Fresh solver instance (simulating daemon restart) reuses disk metadata without HTTP.
-        let restarted = EjsSolver::new(tmp.path());
-        let loaded = restarted.load_disk_latest().expect("disk meta should load");
-        assert_eq!(loaded.js_hash, "abc12345");
-        assert_eq!(loaded.sts, 20500);
-        assert_eq!(loaded.preprocessed_path, pre_path);
+            // Fresh solver instance (simulating daemon restart) reuses disk metadata without HTTP.
+            let restarted = EjsSolver::new(tmp.path());
+            let loaded = restarted.load_disk_latest().expect("disk meta should load");
+            assert_eq!(loaded.js_hash, "abc12345");
+            assert_eq!(loaded.sts, 20500);
+            assert_eq!(loaded.preprocessed_path, pre_path);
 
-        restarted.invalidate().await;
-        assert!(restarted.load_disk_latest().is_none());
+            restarted.invalidate().await;
+            assert!(restarted.load_disk_latest().is_none());
+        });
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore = "hits live YouTube Music to verify real base.js preprocess and n-challenge solve"]
-    async fn live_youtube_base_js_preprocess_and_solve() {
-        let tmp = crate::test_util::TempDir::new();
-        let solver = EjsSolver::new(tmp.path());
-        let http = HttpClient::new();
+    fn live_youtube_base_js_preprocess_and_solve() {
+        crate::test_util::block_on(async {
+            let tmp = crate::test_util::TempDir::new();
+            let solver = EjsSolver::new(tmp.path());
+            let http = HttpClient::new();
 
-        let t0 = Instant::now();
-        let meta = solver
-            .ensure_player(&http, "")
-            .await
-            .expect("live ensure_player + QuickJS preprocess should succeed");
-        let pre_ms = t0.elapsed().as_millis();
+            let t0 = Instant::now();
+            let meta = solver
+                .ensure_player(&http, "")
+                .await
+                .expect("live ensure_player + QuickJS preprocess should succeed");
+            let pre_ms = t0.elapsed().as_millis();
 
-        let t1 = Instant::now();
-        let (solved_n, _) = solver
-            .solve(&meta, Some("test_n_challenge_12345"), None)
-            .await
-            .expect("live QuickJS n-challenge solve should succeed");
-        let solve_ms = t1.elapsed().as_millis();
+            let t1 = Instant::now();
+            let (solved_n, _) = solver
+                .solve(&meta, Some("test_n_challenge_12345"), None)
+                .await
+                .expect("live QuickJS n-challenge solve should succeed");
+            let solve_ms = t1.elapsed().as_millis();
 
-        let out = solved_n.expect("solved n should be Some");
-        assert!(!out.is_empty() && out != "test_n_challenge_12345");
-        eprintln!(
-            "LIVE OK: hash={} sts={} preprocess={}ms solve={}ms out={out}",
-            meta.js_hash, meta.sts, pre_ms, solve_ms
-        );
+            let out = solved_n.expect("solved n should be Some");
+            assert!(!out.is_empty() && out != "test_n_challenge_12345");
+            eprintln!(
+                "LIVE OK: hash={} sts={} preprocess={}ms solve={}ms out={out}",
+                meta.js_hash, meta.sts, pre_ms, solve_ms
+            );
+        });
     }
 }

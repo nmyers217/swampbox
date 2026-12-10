@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::http::{HttpClient, HttpRequest, HttpResponse};
 use log::{debug, info, warn};
@@ -12,8 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swampbox_core::error::{ErrorCode, Result, SwampboxError};
 use swampbox_core::{now_ms, sha1_hex, write_json_0600};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{RwLock, oneshot};
 
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
@@ -260,7 +261,7 @@ pub async fn run_oauth_like_login(
         .spawn()
         .map_err(|e| SwampboxError::new(ErrorCode::Internal, format!("login popup: {e}")))?;
 
-    let popup_pid = child.id().unwrap_or(0);
+    let popup_pid = child.id();
     let deadline = tokio::time::Instant::now() + max_wait;
     let mut auto_detected = false;
     let mut cancelled = false;
@@ -286,14 +287,18 @@ pub async fn run_oauth_like_login(
             break;
         }
 
-        tokio::select! {
-            _ = &mut cancel_rx => {
-                info!("sign-in cancelled by user");
-                cancelled = true;
-                terminate_child(&mut child).await;
-                break;
-            }
-            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        if matches!(
+            crate::select2(
+                &mut cancel_rx,
+                tokio::time::sleep(Duration::from_millis(400))
+            )
+            .await,
+            crate::Either::Left(_)
+        ) {
+            info!("sign-in cancelled by user");
+            cancelled = true;
+            terminate_child(&mut child).await;
+            break;
         }
     }
 
@@ -323,17 +328,18 @@ pub async fn run_oauth_like_login(
 }
 
 #[allow(unsafe_code)]
-async fn terminate_child(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+async fn terminate_child(child: &mut Child) {
+    let pid = child.id();
+    unsafe { libc::kill(pid.cast_signed(), libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if tokio::time::timeout(Duration::from_secs(3), child.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[allow(unsafe_code)]
@@ -375,16 +381,19 @@ async fn extract_cookies_headless(browser_path: &Path, profile_dir: &Path) -> Re
     })?;
     drop((to_chrome_r, from_chrome_w));
 
-    let res = cdp_send_one(
-        tokio::fs::File::from_std(fs::File::from(from_chrome_r)),
-        tokio::fs::File::from_std(fs::File::from(to_chrome_w)),
-        "Storage.getCookies",
-        Duration::from_secs(8),
-    )
-    .await;
+    let res = tokio::task::spawn_blocking(move || {
+        cdp_send_one_sync(
+            fs::File::from(from_chrome_r),
+            fs::File::from(to_chrome_w),
+            "Storage.getCookies",
+            Duration::from_secs(8),
+        )
+    })
+    .await
+    .map_err(|e| SwampboxError::new(ErrorCode::CdpError, format!("cdp join: {e}")))?;
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = child.kill();
+    let _ = child.wait();
 
     let val = res?;
     let mut cookies = Vec::new();
@@ -412,53 +421,80 @@ async fn extract_cookies_headless(browser_path: &Path, profile_dir: &Path) -> Re
     })
 }
 
-async fn cdp_send_one(
-    reader: tokio::fs::File,
-    mut writer: tokio::fs::File,
+#[allow(unsafe_code)]
+fn cdp_send_one_sync(
+    reader: fs::File,
+    mut writer: fs::File,
     method: &str,
     limit: Duration,
 ) -> Result<Value> {
     let mut frame = serde_json::to_vec(&json!({ "id": 1, "method": method, "params": {} }))?;
     frame.push(0);
-    writer.write_all(&frame).await?;
-    writer.flush().await?;
+    writer.write_all(&frame)?;
+    writer.flush()?;
 
+    let raw_fd = reader.as_raw_fd();
     let mut buf_reader = BufReader::new(reader);
     let mut buf = Vec::with_capacity(8192);
-    tokio::time::timeout(limit, async {
-        loop {
-            buf.clear();
-            if buf_reader.read_until(0, &mut buf).await? == 0 {
-                return Err(SwampboxError::new(ErrorCode::CdpError, "CDP pipe closed"));
-            }
-            if buf.last() == Some(&0) {
-                buf.pop();
-            }
-            let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
-                continue;
+    let deadline = Instant::now() + limit;
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(SwampboxError::new(
+                ErrorCode::Timeout,
+                format!("CDP timeout on {method}"),
+            ));
+        };
+        if buf_reader.buffer().is_empty() {
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLIN,
+                revents: 0,
             };
-            if msg.get("id").and_then(Value::as_u64) != Some(1) {
-                continue;
+            let ms = i32::try_from(rem.as_millis()).unwrap_or(i32::MAX);
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+            if rc == 0 {
+                return Err(SwampboxError::new(
+                    ErrorCode::Timeout,
+                    format!("CDP timeout on {method}"),
+                ));
             }
-            if let Some(err) = msg.get("error") {
-                let message = err["message"].as_str().unwrap_or("cdp error");
-                return Err(SwampboxError::new(ErrorCode::CdpError, message));
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err.into());
             }
-            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
         }
-    })
-    .await
-    .map_err(|_| SwampboxError::new(ErrorCode::Timeout, format!("CDP timeout on {method}")))?
+
+        buf.clear();
+        if buf_reader.read_until(0, &mut buf)? == 0 {
+            return Err(SwampboxError::new(ErrorCode::CdpError, "CDP pipe closed"));
+        }
+        if buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
+            continue;
+        };
+        if msg.get("id").and_then(Value::as_u64) != Some(1) {
+            continue;
+        }
+        if let Some(err) = msg.get("error") {
+            let message = err["message"].as_str().unwrap_or("cdp error");
+            return Err(SwampboxError::new(ErrorCode::CdpError, message));
+        }
+        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+    }
 }
 
 async fn popup_landed_on_ytm(popup_pid: u32) -> bool {
     if popup_pid == 0 {
         return false;
     }
-    let Ok(out) = Command::new("hyprctl")
-        .args(["clients", "-j"])
-        .output()
-        .await
+    let Ok(Ok(out)) =
+        tokio::task::spawn_blocking(|| Command::new("hyprctl").args(["clients", "-j"]).output())
+            .await
     else {
         return false;
     };

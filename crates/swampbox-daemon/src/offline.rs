@@ -735,15 +735,15 @@ impl OfflineStore {
 
         let written = match dl {
             Ok(out) if !(200..300).contains(&out.status) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                let _ = fs::remove_file(&part_path);
                 return Err(format!("HTTP {}", out.status));
             }
             Ok(out) if out.written == 0 => {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                let _ = fs::remove_file(&part_path);
                 return Err("empty audio stream".to_string());
             }
             Ok(out) if out.content_length.is_some_and(|cl| out.written < cl) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                let _ = fs::remove_file(&part_path);
                 return Err(format!(
                     "truncated download ({}/{} bytes)",
                     out.written,
@@ -751,14 +751,14 @@ impl OfflineStore {
                 ));
             }
             Ok(out) => {
-                if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                if let Err(e) = fs::rename(&part_path, &final_path) {
+                    let _ = fs::remove_file(&part_path);
                     return Err(format!("rename offline file: {e}"));
                 }
                 out.written
             }
             Err(e) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                let _ = fs::remove_file(&part_path);
                 return Err(if e.limit_exceeded {
                     "Offline storage limit reached".to_string()
                 } else if e.cancelled {
@@ -878,73 +878,79 @@ mod tests {
         path
     }
 
-    #[tokio::test]
-    async fn refcounted_unpin_and_gc_preserves_shared_tracks() {
-        let tmp = crate::test_util::TempDir::new();
-        let (store, handle) = test_store(tmp.path()).await;
+    #[test]
+    fn refcounted_unpin_and_gc_preserves_shared_tracks() {
+        crate::test_util::block_on(async {
+            let tmp = crate::test_util::TempDir::new();
+            let (store, handle) = test_store(tmp.path()).await;
 
-        let p1 = seed_cached_track(&store, "vid_shared1", true);
-        let p2 = seed_cached_track(&store, "vid_onlycol", false);
+            let p1 = seed_cached_track(&store, "vid_shared1", true);
+            let p2 = seed_cached_track(&store, "vid_onlycol", false);
 
-        {
-            let mut guard = store.inner.state.lock().await;
-            guard.index.collections.insert(
-                "liked".to_string(),
-                PinnedCollection {
-                    id: "liked".to_string(),
-                    kind: "liked".to_string(),
-                    title: "Liked Songs".to_string(),
-                    subtitle: String::new(),
-                    thumb: String::new(),
-                    playlist_id: "LM".to_string(),
-                    track_ids: vec!["vid_shared1".to_string(), "vid_onlycol".to_string()],
-                    pinned_at_ms: now_ms(),
-                },
-            );
-            store.save_index(&guard.index);
-        }
+            {
+                let mut guard = store.inner.state.lock().await;
+                guard.index.collections.insert(
+                    "liked".to_string(),
+                    PinnedCollection {
+                        id: "liked".to_string(),
+                        kind: "liked".to_string(),
+                        title: "Liked Songs".to_string(),
+                        subtitle: String::new(),
+                        thumb: String::new(),
+                        playlist_id: "LM".to_string(),
+                        track_ids: vec!["vid_shared1".to_string(), "vid_onlycol".to_string()],
+                        pinned_at_ms: now_ms(),
+                    },
+                );
+                store.save_index(&guard.index);
+            }
 
-        store.unpin_collection("liked").await.unwrap();
-        assert!(p1.is_file());
-        assert!(!p2.is_file());
-        assert!(store.get_playable("vid_shared1").await.is_some());
-        assert!(store.get_playable("vid_onlycol").await.is_none());
+            store.unpin_collection("liked").await.unwrap();
+            assert!(p1.is_file());
+            assert!(!p2.is_file());
+            assert!(store.get_playable("vid_shared1").await.is_some());
+            assert!(store.get_playable("vid_onlycol").await.is_none());
 
-        store.unpin_track("vid_shared1").await.unwrap();
-        assert!(!p1.is_file());
-        assert!(store.get_playable("vid_shared1").await.is_none());
-        handle.abort();
+            store.unpin_track("vid_shared1").await.unwrap();
+            assert!(!p1.is_file());
+            assert!(store.get_playable("vid_shared1").await.is_none());
+            handle.abort();
+        });
     }
 
-    #[tokio::test]
-    async fn get_playable_returns_file_url_and_prunes_missing() {
-        let tmp = crate::test_util::TempDir::new();
-        let (store, handle) = test_store(tmp.path()).await;
+    #[test]
+    fn get_playable_returns_file_url_and_prunes_missing() {
+        crate::test_util::block_on(async {
+            let tmp = crate::test_util::TempDir::new();
+            let (store, handle) = test_store(tmp.path()).await;
 
-        let path = seed_cached_track(&store, "vid_local01", true);
-        let resolved = store.get_playable("vid_local01").await.expect("cached");
-        assert!(resolved.url.starts_with("file://"));
-        assert_eq!(resolved.itag, 251);
-        assert_eq!(resolved.loudness_db, Some(-1.2));
+            let path = seed_cached_track(&store, "vid_local01", true);
+            let resolved = store.get_playable("vid_local01").await.expect("cached");
+            assert!(resolved.url.starts_with("file://"));
+            assert_eq!(resolved.itag, 251);
+            assert_eq!(resolved.loudness_db, Some(-1.2));
 
-        fs::remove_file(&path).unwrap();
-        assert!(store.get_playable("vid_local01").await.is_none());
-        assert!(!store.is_cached("vid_local01").await);
-        handle.abort();
+            fs::remove_file(&path).unwrap();
+            assert!(store.get_playable("vid_local01").await.is_none());
+            assert!(!store.is_cached("vid_local01").await);
+            handle.abort();
+        });
     }
 
-    #[tokio::test]
-    async fn clear_all_wipes_files_and_index() {
-        let tmp = crate::test_util::TempDir::new();
-        let (store, handle) = test_store(tmp.path()).await;
+    #[test]
+    fn clear_all_wipes_files_and_index() {
+        crate::test_util::block_on(async {
+            let tmp = crate::test_util::TempDir::new();
+            let (store, handle) = test_store(tmp.path()).await;
 
-        let path = seed_cached_track(&store, "vid_clear01", true);
-        assert!(path.is_file());
+            let path = seed_cached_track(&store, "vid_clear01", true);
+            assert!(path.is_file());
 
-        let snap = store.clear_all().await.unwrap();
-        assert!(!path.is_file());
-        assert_eq!(snap["trackCount"], 0);
-        assert_eq!(snap["totalBytes"], 0);
-        handle.abort();
+            let snap = store.clear_all().await.unwrap();
+            assert!(!path.is_file());
+            assert_eq!(snap["trackCount"], 0);
+            assert_eq!(snap["totalBytes"], 0);
+            handle.abort();
+        });
     }
 }

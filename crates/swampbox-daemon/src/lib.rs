@@ -17,6 +17,34 @@ mod zlib;
 
 pub use server::run_daemon;
 
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::task::Poll;
+
+pub(crate) enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+/// Poll two futures concurrently, biased toward `a` so cancellations/signals win immediately.
+pub(crate) async fn select2<A, B>(
+    a: impl Future<Output = A>,
+    b: impl Future<Output = B>,
+) -> Either<A, B> {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    poll_fn(|cx| {
+        if let Poll::Ready(v) = a.as_mut().poll(cx) {
+            return Poll::Ready(Either::Left(v));
+        }
+        if let Poll::Ready(v) = b.as_mut().poll(cx) {
+            return Poll::Ready(Either::Right(v));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 #[cfg(target_env = "gnu")]
 #[allow(unsafe_code)]
 unsafe extern "C" {
@@ -34,10 +62,19 @@ pub(crate) fn trim_heap() {
 
 #[cfg(test)]
 pub(crate) mod test_util {
+    use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    pub fn block_on<F: Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime")
+            .block_on(fut)
+    }
 
     pub struct TempDir(PathBuf);
 

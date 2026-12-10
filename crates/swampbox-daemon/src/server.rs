@@ -56,38 +56,32 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
         paths.socket_path.display()
     );
 
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let sig_fd = create_term_signalfd()?;
 
     loop {
-        tokio::select! {
-            accept_res = listener.accept() => {
-                match accept_res {
-                    Ok((stream, _)) => {
-                        let eng = engine.clone();
-                        let rx = events_tx.subscribe();
-                        let sd = Arc::clone(&shutdown);
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_client(stream, eng, rx, sd).await {
-                                debug!("client disconnected: {e}");
-                            }
-                        });
-                    }
-                    Err(e) => warn!("unix accept error: {e}"),
-                }
-            }
-            () = shutdown.notified() => {
+        let stop = crate::select2(shutdown.notified(), sig_fd.readable());
+        match crate::select2(stop, listener.accept()).await {
+            crate::Either::Left(crate::Either::Left(())) => {
                 info!("bridge.quit requested — shutting down");
                 break;
             }
-            _ = sigterm.recv() => {
-                info!("received SIGTERM — shutting down");
+            crate::Either::Left(crate::Either::Right(_)) => {
+                info!("received termination signal — shutting down");
                 break;
             }
-            _ = sigint.recv() => {
-                info!("received SIGINT — shutting down");
-                break;
-            }
+            crate::Either::Right(accept_res) => match accept_res {
+                Ok((stream, _)) => {
+                    let eng = engine.clone();
+                    let rx = events_tx.subscribe();
+                    let sd = Arc::clone(&shutdown);
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_client(stream, eng, rx, sd).await {
+                            debug!("client disconnected: {e}");
+                        }
+                    });
+                }
+                Err(e) => warn!("unix accept error: {e}"),
+            },
         }
     }
 
@@ -97,6 +91,28 @@ pub async fn run_daemon(paths: Paths, tuning: DaemonTuning) -> Result<()> {
     let _ = engine.stop().await;
     let _ = std::fs::remove_file(&paths.socket_path);
     Ok(())
+}
+
+#[allow(unsafe_code)]
+fn create_term_signalfd() -> std::io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    use std::os::fd::FromRawFd;
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut mask);
+        libc::sigaddset(&raw mut mask, libc::SIGTERM);
+        libc::sigaddset(&raw mut mask, libc::SIGINT);
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, std::ptr::null_mut()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fd = libc::signalfd(-1, &raw const mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(tokio::io::unix::AsyncFd::register_with_interest(
+            std::os::fd::OwnedFd::from_raw_fd(fd),
+            tokio::io::Interest::READABLE,
+        )?)
+    }
 }
 
 async fn send_json(tx: &mpsc::Sender<String>, val: &Value) {
