@@ -16,13 +16,15 @@ Text {
   font.family: Style.fontFamily
   elide: Text.ElideRight
 
+  readonly property var _styleFont: Style.font
   font.pixelSize: {
+    const f = _styleFont
     switch (role) {
-      case "hero": return Math.max(15, Style.font.title + 2)
-      case "heading": return Math.max(14, Style.font.title + 1)
-      case "title": return Math.max(13, Style.font.body + 1)
-      case "caption": return Math.max(11, Style.font.body - 1)
-      default: return Math.max(12, Style.font.body)
+      case "hero": return Math.max(15, f.title + 2)
+      case "heading": return Math.max(14, f.title + 1)
+      case "title": return Math.max(13, f.body + 1)
+      case "caption": return Math.max(11, f.body - 1)
+      default: return Math.max(12, f.body)
     }
   }
 

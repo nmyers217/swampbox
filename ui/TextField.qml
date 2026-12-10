@@ -64,8 +64,9 @@ Rectangle {
       color: SwampTheme.Palette.text
       selectionColor: SwampTheme.Palette.accent
       selectedTextColor: SwampTheme.Palette.accentText
+      readonly property var _styleFont: Style.font
       font.family: Style.fontFamily
-      font.pixelSize: Math.max(12, Style.font.body)
+      font.pixelSize: Math.max(12, _styleFont.body)
       renderType: Text.NativeRendering
       font.hintingPreference: Font.PreferVerticalHinting
       selectByMouse: true

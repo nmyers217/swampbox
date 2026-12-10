@@ -1,6 +1,7 @@
 #include "audio/decode.h"
 #include "audio/demux.h"
 #include "audio/dsp.h"
+#include "audio/player.h"
 #include "audio/pw.h"
 #include "audio/ring.h"
 #include "audio/source.h"
@@ -654,6 +655,249 @@ static void test_pw_mock_socket_reconnect(void) {
     fprintf(stderr, "  [hardening] direct pipewire-pulse v16 stream/cork/flush/disconnect: OK\n");
 }
 
+/* ---------- 8. End-to-end sb_player_t mid-crossfade seek/skip + live pulse reconnect ---------- */
+
+static void h_ebml_elem(sb_buf_t *b, uint32_t id, const void *payload, size_t plen) {
+    if (id > 0x00FFFFFFU) { uint8_t x[4] = { (uint8_t)(id>>24),(uint8_t)(id>>16),(uint8_t)(id>>8),(uint8_t)id }; sb_buf_append(b, x, 4); }
+    else if (id > 0xFFFFU) { uint8_t x[3] = { (uint8_t)(id>>16),(uint8_t)(id>>8),(uint8_t)id }; sb_buf_append(b, x, 3); }
+    else if (id > 0xFFU) { uint8_t x[2] = { (uint8_t)(id>>8),(uint8_t)id }; sb_buf_append(b, x, 2); }
+    else { uint8_t x = (uint8_t)id; sb_buf_append(b, &x, 1); }
+
+    if (plen < 0x7FU) { uint8_t s = (uint8_t)(0x80U | plen); sb_buf_append(b, &s, 1); }
+    else if (plen < 0x3FFFU) { uint8_t s[2] = { (uint8_t)(0x40U | (plen >> 8)), (uint8_t)(plen & 0xFFU) }; sb_buf_append(b, s, 2); }
+    else { uint8_t s[4] = { (uint8_t)(0x10U | (plen >> 24)), (uint8_t)((plen >> 16) & 0xFFU), (uint8_t)((plen >> 8) & 0xFFU), (uint8_t)(plen & 0xFFU) }; sb_buf_append(b, s, 4); }
+    if (plen > 0) sb_buf_append(b, payload, plen);
+}
+
+static void h_ebml_uint(sb_buf_t *b, uint32_t id, uint64_t val) {
+    uint8_t raw[8];
+    for (int i = 0; i < 8; i++) raw[i] = (uint8_t)(val >> (56 - i * 8));
+    int start = 0;
+    while (start < 7 && raw[start] == 0) start++;
+    h_ebml_elem(b, id, raw + start, (size_t)(8 - start));
+}
+
+static void write_synthetic_opus_webm(const char *path, int num_clusters_1s) {
+    sb_buf_t ebml, info, tracks, te, audio, seg, file;
+    sb_buf_init(&ebml); sb_buf_init(&info); sb_buf_init(&tracks);
+    sb_buf_init(&te); sb_buf_init(&audio); sb_buf_init(&seg); sb_buf_init(&file);
+
+    sb_buf_t dt; sb_buf_init(&dt);
+    h_ebml_elem(&dt, 0x4282, "webm", 4);
+    h_ebml_elem(&ebml, 0x1A45DFA3U, dt.data, dt.len);
+    sb_buf_free(&dt);
+
+    h_ebml_uint(&info, 0x2AD7B1U, 1000000ULL);
+    double dur = (double)(num_clusters_1s * 1000);
+    uint64_t dur_u = 0; memcpy(&dur_u, &dur, 8);
+    uint8_t dur_be[8]; for (int i = 0; i < 8; i++) dur_be[i] = (uint8_t)(dur_u >> (56 - i * 8));
+    h_ebml_elem(&info, 0x4489U, dur_be, 8);
+
+    uint8_t oh[19] = { 'O','p','u','s','H','e','a','d', 1, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0 };
+    double sr = 48000.0; uint64_t sr_u = 0; memcpy(&sr_u, &sr, 8);
+    uint8_t sr_be[8]; for (int i = 0; i < 8; i++) sr_be[i] = (uint8_t)(sr_u >> (56 - i * 8));
+    h_ebml_elem(&audio, 0xB5U, sr_be, 8);
+    h_ebml_uint(&te, 0xD7U, 1);
+    h_ebml_uint(&te, 0x83U, 2);
+    h_ebml_elem(&te, 0x86U, "A_OPUS", 6);
+    h_ebml_elem(&te, 0x63A2U, oh, sizeof(oh));
+    h_ebml_elem(&te, 0xE1U, audio.data, audio.len);
+    h_ebml_elem(&tracks, 0xAEU, te.data, te.len);
+
+    h_ebml_elem(&seg, 0x1549A966U, info.data, info.len);
+    h_ebml_elem(&seg, 0x1654AE6BU, tracks.data, tracks.len);
+
+    /* Each 1s cluster holds 50 x 20ms valid Opus DTX/silence packets (0xF8 0xFF 0xFE) */
+    for (int sec = 0; sec < num_clusters_1s; sec++) {
+        sb_buf_t cl; sb_buf_init(&cl);
+        h_ebml_uint(&cl, 0xE7U, (uint64_t)(sec * 1000));
+        for (int f = 0; f < 50; f++) {
+            int16_t rel = (int16_t)(f * 20);
+            uint8_t blk[7] = {
+                0x81, (uint8_t)((rel >> 8) & 0xFF), (uint8_t)(rel & 0xFF), 0x80,
+                0xF8, 0xFF, 0xFE
+            };
+            h_ebml_elem(&cl, 0xA3U, blk, sizeof(blk));
+        }
+        h_ebml_elem(&seg, 0x1F43B675U, cl.data, cl.len);
+        sb_buf_free(&cl);
+    }
+
+    sb_buf_append(&file, ebml.data, ebml.len);
+    h_ebml_elem(&file, 0x18538067U, seg.data, seg.len);
+
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(file.data, 1, file.len, fp) == file.len);
+    fclose(fp);
+
+    sb_buf_free(&ebml); sb_buf_free(&info); sb_buf_free(&tracks);
+    sb_buf_free(&te); sb_buf_free(&audio); sb_buf_free(&seg); sb_buf_free(&file);
+}
+
+typedef struct {
+    int lfd;
+    atomic_bool stop;
+    atomic_bool drop_client;
+    atomic_int connect_count;
+    atomic_uint_fast64_t audio_bytes;
+    pthread_t th;
+} multi_pulse_t;
+
+static void *multi_pulse_fn(void *arg) {
+    multi_pulse_t *mp = (multi_pulse_t *)arg;
+    uint8_t hdr[20], pl[16384];
+    while (!atomic_load(&mp->stop)) {
+        struct timeval atv = { .tv_sec = 0, .tv_usec = 30000 };
+        setsockopt(mp->lfd, SOL_SOCKET, SO_RCVTIMEO, &atv, sizeof(atv));
+        int cfd = accept(mp->lfd, NULL, NULL);
+        if (cfd < 0) continue;
+        atomic_fetch_add(&mp->connect_count, 1);
+
+        for (;;) {
+            if (atomic_load(&mp->stop)) break;
+            if (atomic_exchange(&mp->drop_client, false)) break;
+            struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 };
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            ssize_t n = recv(cfd, hdr, 20, MSG_WAITALL);
+            if (n <= 0) {
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+                break;
+            }
+            uint32_t len = m_get_be32(hdr);
+            uint32_t chan = m_get_be32(hdr + 4);
+            if (len > sizeof(pl)) break;
+            if (len > 0 && m_read_all(cfd, pl, len) != 0) break;
+
+            if (chan == 0xFFFFFFFFU && len >= 10 && pl[0] == 'L' && pl[5] == 'L') {
+                uint32_t cmd = m_get_be32(pl + 1);
+                uint32_t tag = m_get_be32(pl + 6);
+                uint8_t rep[64];
+                size_t rlen = 0;
+                if (cmd == 8) {
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, 2); rlen += 4;
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, tag); rlen += 4;
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, 16); rlen += 4;
+                    (void)m_send_pkt(cfd, 0xFFFFFFFFU, rep, (uint32_t)rlen);
+                } else if (cmd == 9) {
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, 2); rlen += 4;
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, tag); rlen += 4;
+                    (void)m_send_pkt(cfd, 0xFFFFFFFFU, rep, (uint32_t)rlen);
+                } else if (cmd == 3) {
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, 2); rlen += 4;
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, tag); rlen += 4;
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, 0); rlen += 4;
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, 7); rlen += 4;
+                    rep[rlen++] = 'L'; m_put_be32(rep + rlen, 32768); rlen += 4;
+                    (void)m_send_pkt(cfd, 0xFFFFFFFFU, rep, (uint32_t)rlen);
+                } else if (cmd == 25 /* FLUSH */) {
+                    uint8_t req[20];
+                    size_t qlen = 0;
+                    req[qlen++] = 'L'; m_put_be32(req + qlen, 61); qlen += 4;
+                    req[qlen++] = 'L'; m_put_be32(req + qlen, 0xFFFFFFFFU); qlen += 4;
+                    req[qlen++] = 'L'; m_put_be32(req + qlen, 0); qlen += 4;
+                    req[qlen++] = 'L'; m_put_be32(req + qlen, 16384); qlen += 4;
+                    (void)m_send_pkt(cfd, 0xFFFFFFFFU, req, (uint32_t)qlen);
+                }
+            } else if (chan == 0) {
+                atomic_fetch_add(&mp->audio_bytes, len);
+                uint8_t req[20];
+                size_t qlen = 0;
+                req[qlen++] = 'L'; m_put_be32(req + qlen, 61); qlen += 4;
+                req[qlen++] = 'L'; m_put_be32(req + qlen, 0xFFFFFFFFU); qlen += 4;
+                req[qlen++] = 'L'; m_put_be32(req + qlen, 0); qlen += 4;
+                req[qlen++] = 'L'; m_put_be32(req + qlen, len); qlen += 4;
+                (void)m_send_pkt(cfd, 0xFFFFFFFFU, req, (uint32_t)qlen);
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_player_crossfade_and_reconnect(void) {
+    char spath[96], fa[96], fb[96], url_a[128], url_b[128];
+    snprintf(spath, sizeof(spath), "/tmp/sb_mpulse_%d.sock", (int)getpid());
+    snprintf(fa, sizeof(fa), "/tmp/sb_xf_a_%d.webm", (int)getpid());
+    snprintf(fb, sizeof(fb), "/tmp/sb_xf_b_%d.webm", (int)getpid());
+    snprintf(url_a, sizeof(url_a), "file://%s", fa);
+    snprintf(url_b, sizeof(url_b), "file://%s", fb);
+    unlink(spath);
+    write_synthetic_opus_webm(fa, 6);
+    write_synthetic_opus_webm(fb, 6);
+
+    multi_pulse_t mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(mp.lfd >= 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", spath);
+    assert(bind(mp.lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(mp.lfd, 8) == 0);
+    atomic_init(&mp.stop, false);
+    atomic_init(&mp.drop_client, false);
+    atomic_init(&mp.connect_count, 0);
+    atomic_init(&mp.audio_bytes, 0);
+    assert(pthread_create(&mp.th, NULL, multi_pulse_fn, &mp) == 0);
+
+    const char *old_ps = getenv("PULSE_SERVER");
+    char saved_ps[256] = {0};
+    if (old_ps) snprintf(saved_ps, sizeof(saved_ps), "%s", old_ps);
+    char env_val[160];
+    snprintf(env_val, sizeof(env_val), "unix:%s", spath);
+    setenv("PULSE_SERVER", env_val, 1);
+
+    sb_http_t *http = sb_http_new();
+    sb_err_t err;
+    sb_err_clear(&err);
+    sb_player_t *p = sb_player_spawn(http, NULL, NULL, &err);
+    assert(p != NULL);
+
+    /* 1. Mid-crossfade seek */
+    assert(sb_player_set_crossfade(p, 2));
+    assert(sb_player_load_url(p, "trackA", url_a, "Test/1.0", false, 3.8, true, -5.0));
+    assert(sb_player_prefetch_next(p, "trackB", url_b, "Test/1.0", true, -2.0));
+    usleep(250000);
+    assert(sb_player_seek(p, 1.0));
+    usleep(120000);
+
+    /* 2. Mid-crossfade skip (load new track while crossfade is active) */
+    assert(sb_player_load_url(p, "trackA2", url_a, "Test/1.0", false, 3.9, false, 0.0));
+    assert(sb_player_prefetch_next(p, "trackB2", url_b, "Test/1.0", false, 0.0));
+    usleep(200000);
+    assert(sb_player_load_url(p, "trackC", url_b, "Test/1.0", false, 0.0, false, 0.0));
+    for (int i = 0; i < 60 && atomic_load(&mp.audio_bytes) < 32768; i++) usleep(10000);
+    assert(atomic_load(&mp.connect_count) >= 1);
+    assert(atomic_load(&mp.audio_bytes) >= 32768);
+
+    /* 3. Live pipewire-pulse disconnect -> player.c transparently reconnects & resumes */
+    int before_conn = atomic_load(&mp.connect_count);
+    atomic_store(&mp.drop_client, true);
+    for (int i = 0; i < 100 && atomic_load(&mp.connect_count) <= before_conn; i++) usleep(15000);
+    assert(atomic_load(&mp.connect_count) > before_conn);
+    uint64_t bytes_after_reconn = atomic_load(&mp.audio_bytes);
+    for (int i = 0; i < 60 && atomic_load(&mp.audio_bytes) <= bytes_after_reconn; i++) usleep(10000);
+    assert(atomic_load(&mp.audio_bytes) > bytes_after_reconn);
+
+    /* Drain events & shut down cleanly */
+    sb_player_event_t ev;
+    while (sb_player_pop_event(p, &ev)) {}
+    sb_player_shutdown(p);
+    sb_http_free(http);
+
+    atomic_store(&mp.stop, true);
+    pthread_join(mp.th, NULL);
+    close(mp.lfd);
+    unlink(spath);
+    unlink(fa);
+    unlink(fb);
+    if (saved_ps[0]) setenv("PULSE_SERVER", saved_ps, 1);
+    else unsetenv("PULSE_SERVER");
+    fprintf(stderr, "  [hardening] player mid-crossfade seek/skip + live pulse reconnect: OK\n");
+}
+
 int main(void) {
     sb_log_init();
     test_glint_aac_fuzz();
@@ -663,6 +907,7 @@ int main(void) {
     test_resampler_and_crossfade_stress();
     test_ring_concurrent_soak();
     test_pw_mock_socket_reconnect();
-    printf("test_hardening: ALL PASSED (fuzz + hostile HTTP + SPSC soak + pulse disconnect)\n");
+    test_player_crossfade_and_reconnect();
+    printf("test_hardening: ALL PASSED (fuzz + hostile HTTP + SPSC soak + crossfade + live pulse reconnect)\n");
     return 0;
 }

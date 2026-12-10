@@ -7,12 +7,13 @@ import qs.Commons as Commons
 QtObject {
   id: palette
 
+  readonly property var _popups: Commons.Color.popups
   property color accent: Commons.Color.accent
-  readonly property color text: Commons.Color.popups.text
+  readonly property color text: _popups.text
   readonly property bool light: (text.r + text.g + text.b) / 3 < 0.5
-  readonly property color card: Util.alpha(Commons.Color.popups.background, 1)
+  readonly property color card: Util.alpha(_popups.background, 1)
   readonly property color accentSoft: Util.alpha(accent, 0.16)
-  readonly property color accentText: Util.alpha(Commons.Color.popups.background, 1)
+  readonly property color accentText: Util.alpha(_popups.background, 1)
   readonly property color fill: Util.alpha(text, 0.07)
   readonly property color fillHover: Util.alpha(text, 0.12)
   readonly property color fillPressed: Util.alpha(text, 0.17)

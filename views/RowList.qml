@@ -112,6 +112,7 @@ Item {
   }
 
   component ArtCard: Item {
+    id: artCard
     required property var modelData
     property real artRadius: 10
     property color idleColor: "transparent"
@@ -122,10 +123,10 @@ Item {
     Rectangle {
       anchors.fill: parent
       radius: 10
-      color: parent.focused
+      color: artCard.focused
         ? SwampTheme.Palette.selected
-        : (cardMouse.containsMouse ? SwampTheme.Palette.fillHover : parent.idleColor)
-      border.width: parent.focused ? 1 : 0
+        : (cardMouse.containsMouse ? SwampTheme.Palette.fillHover : artCard.idleColor)
+      border.width: artCard.focused ? 1 : 0
       border.color: SwampTheme.Palette.accent
       Behavior on color { ColorAnimation { duration: Style.duration(110) } }
     }
@@ -138,7 +139,7 @@ Item {
       UI.RoundedArt {
         width: parent.width
         height: parent.width
-        radius: parent.parent.artRadius
+        radius: artCard.artRadius
         circle: modelData.kind === "artist"
         source: modelData.thumb || ""
         glyph: modelData.kind === "artist" ? "artist" : "note"
@@ -178,7 +179,8 @@ Item {
   Component {
     id: headerComp
     Item {
-      readonly property var row: (parent && parent.modelData) ? parent.modelData : ({})
+      readonly property var _ldr: parent
+      readonly property var row: (_ldr && _ldr.modelData) ? _ldr.modelData : ({})
       UI.CrispText {
         anchors.left: parent.left
         anchors.leftMargin: 6
@@ -203,13 +205,14 @@ Item {
     id: shelfComp
     ListView {
       id: shelfList
-      readonly property int rowIdx: parent ? parent.index : -1
+      readonly property var _ldr: parent
+      readonly property int rowIdx: _ldr ? _ldr.index : -1
       topMargin: 4
       bottomMargin: 6
       orientation: ListView.Horizontal
       spacing: 12
       clip: true
-      model: (parent && parent.modelData && parent.modelData.items) ? parent.modelData.items : []
+      model: (_ldr && _ldr.modelData && _ldr.modelData.items) ? _ldr.modelData.items : []
       Connections {
         target: root
         function onColCursorChanged() {
@@ -233,14 +236,15 @@ Item {
     id: gridComp
     Flow {
       id: gridFlow
-      readonly property int rowIdx: parent ? parent.index : -1
+      readonly property var _ldr: parent
+      readonly property int rowIdx: _ldr ? _ldr.index : -1
       readonly property int cols: root.gridCols
       readonly property real cellW: Math.floor((width - spacing * (cols - 1)) / cols)
       topPadding: 4
       spacing: 10
       Repeater {
-        model: (gridFlow.parent && gridFlow.parent.modelData && gridFlow.parent.modelData.items)
-          ? gridFlow.parent.modelData.items : []
+        model: (gridFlow._ldr && gridFlow._ldr.modelData && gridFlow._ldr.modelData.items)
+          ? gridFlow._ldr.modelData.items : []
         delegate: ArtCard {
           required property int index
           width: gridFlow.cellW
@@ -257,8 +261,9 @@ Item {
     id: itemComp
     Rectangle {
       id: itemRow
-      readonly property int rowIdx: parent ? parent.index : -1
-      readonly property var row: (parent && parent.modelData) ? parent.modelData : ({})
+      readonly property var _ldr: parent
+      readonly property int rowIdx: _ldr ? _ldr.index : -1
+      readonly property var row: (_ldr && _ldr.modelData) ? _ldr.modelData : ({})
       readonly property var it: row.item || ({})
       readonly property bool isFocused: root.cursor === rowIdx
       readonly property bool isHintTarget: true
@@ -432,13 +437,14 @@ Item {
     delegate: Loader {
       required property int index
       required property var modelData
+      readonly property var _item: item
 
       width: listView.width
       height: {
         if (!modelData) return 0
         if (modelData.header) return 34
         if (modelData.shelf) return 174
-        if (modelData.grid) return item ? (item.implicitHeight + 12) : 120
+        if (modelData.grid) return _item ? (_item.implicitHeight + 12) : 120
         return 54
       }
       sourceComponent: {

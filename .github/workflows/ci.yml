@@ -30,14 +30,20 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build C11 release binary & run ASan/UBSan/LSan test suite
-        run: make -C c -j"$(nproc)" test release
+      - name: Build static musl release binary & run ASan/UBSan/LSan + static musl test suites
+        run: make -C c -j"$(nproc)" test release test-rel
 
-      - name: Smoke-test release binary
+      - name: Smoke-test static musl release binary
         run: |
           ./c/build/release/swampbox --version
           ls -lh ./c/build/release/swampbox
-          ldd ./c/build/release/swampbox || true
+          if (ldd ./c/build/release/swampbox 2>&1 || true) | grep -q 'not a dynamic executable\|statically linked'; then
+            echo "Verified: true static binary (0 shared libs)"
+          else
+            echo "ERROR: release binary is dynamically linked!" >&2
+            ldd ./c/build/release/swampbox
+            exit 1
+          fi
 
       - name: Run JS model & i18n tests
         run: node --test lib/tests/*.test.mjs

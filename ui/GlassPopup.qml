@@ -115,10 +115,11 @@ Item {
   readonly property var anchorWindow: anchorItem ? anchorItem.QsWindow.window : null
   readonly property real screenW: win.screen ? win.screen.width : 1920
   readonly property real screenH: win.screen ? win.screen.height : 1080
+  readonly property var _bar: root.bar
   readonly property real barThickness: {
-    if (!bar) return 0
-    if (typeof bar.barSizeFor === "function" && win.screen) return bar.barSizeFor(win.screen.name)
-    return bar.barSize || 0
+    if (!_bar) return 0
+    if (typeof _bar.barSizeFor === "function" && win.screen) return _bar.barSizeFor(win.screen.name)
+    return _bar.barSize || 0
   }
 
   function close() {
@@ -137,13 +138,13 @@ Item {
       paletteToast.hide()
       focusPrimeTimer.stop()
       focusPrimed = false
-      if (bar && typeof bar.releasePopout === "function" && bar.activePopout === coordinatorKey) {
-        bar.releasePopout(coordinatorKey)
+      if (_bar && typeof _bar.releasePopout === "function" && _bar.activePopout === coordinatorKey) {
+        _bar.releasePopout(coordinatorKey)
       }
       return
     }
-    if (!bar) return
-    if (typeof bar.requestPopout === "function") bar.requestPopout(coordinatorKey)
+    if (!_bar) return
+    if (typeof _bar.requestPopout === "function") _bar.requestPopout(coordinatorKey)
     primeKeyboardFocus()
   }
 
@@ -163,7 +164,7 @@ Item {
   readonly property real resolvedH: Math.min(cardHeight, Math.max(180, screenH - barThickness - margin * 2))
 
   readonly property real cardX: {
-    const pos = bar ? bar.position : "top"
+    const pos = _bar ? _bar.position : "top"
     if (pos === "left") return barThickness + margin
     if (pos === "right") return screenW - barThickness - margin - resolvedW
     const ideal = anchorCenter.x - resolvedW / 2
@@ -171,7 +172,7 @@ Item {
   }
 
   readonly property real cardY: {
-    const pos = bar ? bar.position : "top"
+    const pos = _bar ? _bar.position : "top"
     if (pos === "bottom") return Math.round(screenH - barThickness - margin - resolvedH)
     if (pos === "left" || pos === "right") {
       const ideal = anchorCenter.y - resolvedH / 2

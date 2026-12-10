@@ -45,6 +45,7 @@ Item {
   function settingStr(key, fallback) { return svc ? svc.settingStr(key, fallback) : fallback }
 
   component Card: Rectangle {
+    id: cardRoot
     default property alias content: cardCol.data
     property real pad: 8
     property real spacing: 3
@@ -54,7 +55,7 @@ Item {
     color: SwampTheme.Palette.fill
     border.width: 1
     border.color: SwampTheme.Palette.hairline
-    Column { id: cardCol; anchors.fill: parent; anchors.margins: parent.pad; spacing: parent.spacing }
+    Column { id: cardCol; anchors.fill: parent; anchors.margins: cardRoot.pad; spacing: cardRoot.spacing }
   }
 
   component ConfirmButton: UI.HitButton {
@@ -121,6 +122,7 @@ Item {
   }
 
   component ChoiceGroup: Column {
+    id: choiceGrp
     property string heading: ""
     property string settingKey: ""
     property string fallback: ""
@@ -128,21 +130,20 @@ Item {
     width: parent.width
     spacing: 4
 
-    UI.CrispText { text: parent.heading; role: "body"; font.weight: Font.Bold }
+    UI.CrispText { text: choiceGrp.heading; role: "body"; font.weight: Font.Bold }
 
     Flow {
       width: parent.width
       spacing: 6
 
       Repeater {
-        model: parent.parent.options
+        model: choiceGrp.options
         delegate: UI.HitButton {
           required property var modelData
-          readonly property var grp: parent.parent
           label: modelData.l
-          active: root.settingStr(grp.settingKey, grp.fallback) === modelData.k
+          active: root.settingStr(choiceGrp.settingKey, choiceGrp.fallback) === modelData.k
           solid: active
-          onClicked: if (root.svc) root.svc.saveSetting(grp.settingKey, modelData.k)
+          onClicked: if (root.svc) root.svc.saveSetting(choiceGrp.settingKey, modelData.k)
         }
       }
     }

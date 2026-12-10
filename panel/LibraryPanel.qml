@@ -22,8 +22,9 @@ UI.GlassPopup {
   property string _pendingDetailId: ""
 
   function focusHomeSearch() {
-    if (homeLoader.item && typeof homeLoader.item.focusSearch === "function") {
-      homeLoader.item.focusSearch()
+    const v = homeLoader.view
+    if (v && typeof v.focusSearch === "function") {
+      v.focusSearch()
     } else {
       _pendingFocusSearch = true
     }
@@ -31,14 +32,16 @@ UI.GlassPopup {
 
   function setSettingsSection(sub) {
     if (!sub) return
-    if (settingsLoader.item) settingsLoader.item.section = sub
+    const v = settingsLoader.view
+    if (v) v.section = sub
     else _pendingSettingsSection = sub
   }
 
   function loadLibrarySection(sub) {
     if (!sub) return
-    if (libraryViewLoader.item && typeof libraryViewLoader.item.loadSection === "function") {
-      libraryViewLoader.item.loadSection(sub, false)
+    const v = libraryViewLoader.view
+    if (v && typeof v.loadSection === "function") {
+      v.loadSection(sub, false)
     } else {
       _pendingLibrarySection = sub
     }
@@ -46,8 +49,9 @@ UI.GlassPopup {
 
   function openDetailItem(browseId) {
     if (!browseId) return
-    if (detailLoader.item && typeof detailLoader.item.open === "function") {
-      detailLoader.item.open(browseId)
+    const v = detailLoader.view
+    if (v && typeof v.open === "function") {
+      v.open(browseId)
     } else {
       _pendingDetailId = browseId
     }
@@ -189,8 +193,8 @@ UI.GlassPopup {
         root.popDetail()
         event.accepted = true
       } else if (ctrl && (k === Qt.Key_Up || k === Qt.Key_Down)) {
-        if (root.tab === "queue" && !root.showingDetail && queueLoader.item) {
-          if (queueLoader.item.moveSelectedInQueue(k === Qt.Key_Down ? 1 : -1)) event.accepted = true
+        if (root.tab === "queue" && !root.showingDetail && queueLoader.view) {
+          if (queueLoader.view.moveSelectedInQueue(k === Qt.Key_Down ? 1 : -1)) event.accepted = true
         }
       } else if (k === Qt.Key_Down || k === Qt.Key_J || k === Qt.Key_Up || k === Qt.Key_K) {
         const delta = (k === Qt.Key_Down || k === Qt.Key_J) ? 1 : -1
@@ -209,7 +213,7 @@ UI.GlassPopup {
       } else if (k === Qt.Key_Return || k === Qt.Key_Enter) {
         if (v && typeof v.activateCurrent === "function") { v.activateCurrent(); event.accepted = true }
       } else if (k === Qt.Key_Delete) {
-        if (root.tab === "queue" && !root.showingDetail && queueLoader.item && queueLoader.item.removeSelectedFromQueue()) {
+        if (root.tab === "queue" && !root.showingDetail && queueLoader.view && queueLoader.view.removeSelectedFromQueue()) {
           event.accepted = true
         }
       } else if (k === Qt.Key_Space && root.svc) {
@@ -297,11 +301,12 @@ UI.GlassPopup {
             onSaveToPlaylistItem: function(it) { saveDialog.openFor(it) }
             onReturnFocusRequested: keyRoot.forceActiveFocus()
           }
+          readonly property var view: item
           onLoaded: {
             visited = true
-            if (root._pendingFocusSearch && item && typeof item.focusSearch === "function") {
+            if (root._pendingFocusSearch && view && typeof view.focusSearch === "function") {
               root._pendingFocusSearch = false
-              Qt.callLater(function() { if (homeLoader.item) homeLoader.item.focusSearch() })
+              Qt.callLater(function() { if (homeLoader.view) homeLoader.view.focusSearch() })
             }
           }
         }
@@ -314,6 +319,7 @@ UI.GlassPopup {
           onIsCurrentChanged: if (isCurrent) visited = true
           active: visited || isCurrent
           visible: !root.showingDetail && root.tab === "library"
+          readonly property var view: item
           sourceComponent: Views.LibraryView {
             svc: root.svc
             section: root._pendingLibrarySection || "playlists"
@@ -323,10 +329,10 @@ UI.GlassPopup {
           }
           onLoaded: {
             visited = true
-            if (root._pendingLibrarySection && item && typeof item.loadSection === "function") {
+            if (root._pendingLibrarySection && view && typeof view.loadSection === "function") {
               const sec = root._pendingLibrarySection
               root._pendingLibrarySection = ""
-              item.loadSection(sec, false)
+              view.loadSection(sec, false)
             }
           }
         }
@@ -335,6 +341,7 @@ UI.GlassPopup {
           id: queueLoader
           anchors.fill: parent
           property bool visited: false
+          readonly property var view: item
           readonly property bool isCurrent: root.open && !root.showingDetail && root.tab === "queue"
           onIsCurrentChanged: if (isCurrent) visited = true
           active: visited || isCurrent
@@ -387,13 +394,14 @@ UI.GlassPopup {
           onIsCurrentChanged: if (isCurrent) visited = true
           active: visited || isCurrent
           visible: !root.showingDetail && root.tab === "settings"
+          readonly property var view: item
           sourceComponent: Views.SettingsView {
             svc: root.svc
           }
           onLoaded: {
             visited = true
-            if (root._pendingSettingsSection && item) {
-              item.section = root._pendingSettingsSection
+            if (root._pendingSettingsSection && view) {
+              view.section = root._pendingSettingsSection
               root._pendingSettingsSection = ""
             }
           }
@@ -406,6 +414,7 @@ UI.GlassPopup {
           onVisibleChanged: if (visible) visited = true
           active: visited || root.showingDetail
           visible: root.showingDetail
+          readonly property var view: item
           sourceComponent: Views.DetailView {
             svc: root.svc
             onBackRequested: root.popDetail()
@@ -415,10 +424,10 @@ UI.GlassPopup {
           }
           onLoaded: {
             visited = true
-            if (root._pendingDetailId && item && typeof item.open === "function") {
+            if (root._pendingDetailId && view && typeof view.open === "function") {
               const id = root._pendingDetailId
               root._pendingDetailId = ""
-              item.open(id)
+              view.open(id)
             }
           }
         }

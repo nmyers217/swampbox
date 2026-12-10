@@ -11,17 +11,12 @@ make -C "$ROOT/c" -j"$JOBS" test release
 echo "==> node --test (model)"
 node --test lib/tests/*.test.mjs
 
-echo "==> qmllint (syntax, local imports, & property checks)"
+echo "==> qmllint (syntax, local imports, & strict missing-property checks)"
 TMP_I="$(mktemp -d)"
 trap 'rm -rf "$TMP_I"' EXIT
 ln -s /usr/share/omarchy/shell "$TMP_I/qs"
 QML_FILES=$(find "$ROOT" -maxdepth 3 -name "*.qml" | sort)
-/usr/lib/qt6/bin/qmllint -I "$TMP_I" -I "$ROOT" --unqualified disable --missing-property disable --unresolved-type disable $QML_FILES
-BAD_PROPS=$(/usr/lib/qt6/bin/qmllint -I "$TMP_I" -I "$ROOT" --unqualified disable --unresolved-type disable $QML_FILES 2>&1 | grep "Could not find property" || true)
-if [ -n "$BAD_PROPS" ]; then
-  echo "$BAD_PROPS" >&2
-  exit 1
-fi
+/usr/lib/qt6/bin/qmllint -I "$TMP_I" -I "$ROOT" --unqualified disable --unresolved-type disable --missing-property error $QML_FILES
 
 echo "==> omarchy plugin validate"
 omarchy plugin validate "$ROOT"

@@ -15,7 +15,8 @@ BarWidget {
   id: root
   moduleName: "ogremagi.swampbox"
 
-  readonly property var svc: bar && bar.shell ? bar.shell.serviceFor("ogremagi.swampbox") : null
+  readonly property var _bar: root.bar
+  readonly property var svc: _bar && _bar.shell ? _bar.shell.serviceFor("ogremagi.swampbox") : null
 
   property var savedSettings: null
   readonly property var effectiveSettings: savedSettings === null ? root.settings : savedSettings
@@ -36,16 +37,17 @@ BarWidget {
   }
 
   function pushSettings() {
-    if (!svc || !bar) return
-    svc.shell = bar.shell
+    if (!svc || !_bar) return
+    svc.shell = _bar.shell
     if (effectiveSettings && Object.keys(effectiveSettings).length > 0) {
       svc.adoptSettings(effectiveSettings)
     }
   }
 
   property var _registeredSvc: null
-  readonly property string screenName: (QsWindow.window && QsWindow.window.screen)
-    ? String(QsWindow.window.screen.name)
+  readonly property var _qsWin: QsWindow.window
+  readonly property string screenName: (_qsWin && _qsWin.screen)
+    ? String(_qsWin.screen.name)
     : ""
 
   function syncBarRegistration() {
@@ -119,7 +121,7 @@ BarWidget {
   implicitWidth: visible ? Math.max(barSize, pillRow.implicitWidth + 12) : 0
   implicitHeight: barSize
 
-  readonly property color barFg: root.bar ? root.bar.barForeground : Commons.Color.foreground
+  readonly property color barFg: _bar ? _bar.barForeground : Commons.Color.foreground
 
   Rectangle {
     anchors.centerIn: parent
@@ -371,10 +373,11 @@ BarWidget {
     id: miniLoader
     active: root.openSurface === "mini" || root._miniWarm
     source: Qt.resolvedUrl("player/MiniPlayer.qml")
+    readonly property var view: item
     onLoaded: {
-      root.bindPopup(item, "mini")
-      if (item) {
-        item.openLibraryRequested.connect(function(tab, sub, browseId) { root.openLibrary(tab, sub || "", browseId || "") })
+      root.bindPopup(view, "mini")
+      if (view) {
+        view.openLibraryRequested.connect(function(tab, sub, browseId) { root.openLibrary(tab, sub || "", browseId || "") })
       }
     }
   }
@@ -383,14 +386,15 @@ BarWidget {
     id: libraryLoader
     active: root.openSurface === "library" || root._libraryWarm
     source: Qt.resolvedUrl("panel/LibraryPanel.qml")
+    readonly property var view: item
     onLoaded: {
-      if (item) {
-        item.initialTab = Qt.binding(function() { return root.requestedTab })
-        item.initialSettingsSection = Qt.binding(function() { return root.requestedSettingsSection })
-        item.initialBrowseId = Qt.binding(function() { return root.requestedBrowseId })
-        item.backToMiniRequested.connect(function() { root.openMini() })
+      if (view) {
+        view.initialTab = Qt.binding(function() { return root.requestedTab })
+        view.initialSettingsSection = Qt.binding(function() { return root.requestedSettingsSection })
+        view.initialBrowseId = Qt.binding(function() { return root.requestedBrowseId })
+        view.backToMiniRequested.connect(function() { root.openMini() })
       }
-      root.bindPopup(item, "library")
+      root.bindPopup(view, "library")
     }
   }
 }
