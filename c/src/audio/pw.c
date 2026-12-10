@@ -377,11 +377,15 @@ sb_pw_out_t *sb_pw_open(uint32_t sample_rate, const sb_dsp_params_t *initial_dsp
     }
 
     /* 2. SET_CLIENT_NAME */
+    char pid_str[32];
+    snprintf(pid_str, sizeof(pid_str), "%lu", (unsigned long)getpid());
     t.len = 0;
     tb_tag_u32(&t, PA_CMD_SET_CLIENT_NAME);
     tb_tag_u32(&t, 2);
     tb_proplist_begin(&t);
     tb_proplist_kv(&t, "application.name", "Swampbox");
+    tb_proplist_kv(&t, "application.process.id", pid_str);
+    tb_proplist_kv(&t, "application.process.binary", "swampbox");
     tb_proplist_kv(&t, "media.role", "music");
     tb_proplist_end(&t);
     if (send_pkt(fd, 0xFFFFFFFFU, t.buf, (uint32_t)t.len) != 0 ||
