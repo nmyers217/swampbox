@@ -38,15 +38,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential musl-tools
 
-      - name: Run C11 ASan/UBSan/LSan tests
-        run: make -C c -j"$(nproc)" test
+      - name: Build static musl release binary & run ASan/UBSan/LSan + static musl test suites
+        run: make -C c -j"$(nproc)" test release test-rel
 
-      - name: Build C11 release binary
-        run: make -C c -j"$(nproc)" release
-
-      - name: Smoke-test binary and package release assets
+      - name: Smoke-test static binary and package release assets
         run: |
           ./c/build/release/swampbox --version
+          if (ldd ./c/build/release/swampbox 2>&1 || true) | grep -q 'not a dynamic executable\|statically linked'; then
+            echo "Verified: true static binary (0 shared libs)"
+          else
+            echo "ERROR: release binary is dynamically linked!" >&2
+            ldd ./c/build/release/swampbox
+            exit 1
+          fi
           mkdir -p dist
           ASSET="swampbox-linux-x86_64.tar.gz"
           tar -C c/build/release -czf "dist/$ASSET" swampbox

@@ -13,7 +13,7 @@ IS_MUSL  := $(findstring musl,$(REL_CC))
 
 VERSION := $(shell awk -F'"' '/"version":/ {print $$4; exit}' ../manifest.json)
 ifeq ($(VERSION),)
-  VERSION := 3.4.0
+  VERSION := 4.0.0
 endif
 
 BUILD_DIR    ?= build

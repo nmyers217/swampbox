@@ -63,7 +63,7 @@ sample_live() {
     'BEGIN { printf "%.2f %.2f %.2f %.2f %.2f %s %s %s %s\n", (sp*pb)/1048576, r/1024, p/1024, d/1024, a/1024, t, f, so, z }'
 }
 
-PID=$(pgrep -f "swampbox daemon" | head -n 1 || true)
+PID=$(pgrep -x swampbox | head -n 1 || true)
 if [ -n "$PID" ]; then
   read -r BTOP_MIB RSS_MIB PSS_MIB DIRTY_MIB ANON_MIB THREADS FDS MAPPED_SO ZOMBIES < <(sample_live "$PID")
   printf "Live:   PID %s · btop RSS %s MiB (smaps %s MiB RSS · %s MiB PSS · %s MiB Dirty · %s MiB Anon) · %s threads · %s FDs · %s mapped .so · %s zombies\n" \

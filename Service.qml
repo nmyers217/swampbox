@@ -9,7 +9,7 @@ import "lib" as Lib
 import "ui" as UI
 
 // Singleton shell service for ogremagi.swampbox.
-// Talks JSON-lines over Unix socket to the detached native Rust `swampbox daemon`,
+// Talks JSON-lines over Unix socket to the detached static C11 `swampbox daemon`,
 // owns reactive PipeWire output discovery, sleep timer, desktop notifications,
 // album-art color extraction, frosted-glass blur, and conflict-safe Hyprland hotkeys.
 Item {

@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "ogremagi.swampbox",
   "name": "Swampbox",
-  "version": "3.4.0",
+  "version": "4.0.0",
   "author": "ogremagi",
-  "description": "YouTube Music in the Omarchy bar — lightweight native Rust audio engine, PipeWire output, 10-band EQ, HiDPI mini-player, and keyboard library panel",
+  "description": "YouTube Music in the Omarchy bar — zero-dependency static C11 audio engine (<2 MB RAM), direct PipeWire output, 10-band EQ, live visualizer, offline cache, and keyboard library panel",
   "kinds": ["bar-widget", "service"],
   "entryPoints": {
     "barWidget": "BarWidget.qml",
@@ -81,7 +81,7 @@
       {
         "key": "eqLoudness",
         "type": "bool",
-        "label": "Even out loudness",
+        "label": "Dynamic range compressor",
         "defaultValue": false
       },
       {
@@ -105,7 +105,7 @@
       {
         "key": "startPaused",
         "type": "bool",
-        "label": "Resume paused on startup",
+        "label": "Keep paused on startup",
         "defaultValue": false
       },
       {
@@ -162,6 +162,12 @@
         "type": "bool",
         "label": "Use desktop blur for frosted glass",
         "defaultValue": true
+      },
+      {
+        "key": "offlineMaxMb",
+        "type": "number",
+        "label": "Offline audio cache limit (MB, 0 = unlimited)",
+        "defaultValue": 2048
       }
     ]
   }

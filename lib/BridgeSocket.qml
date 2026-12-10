@@ -1,7 +1,7 @@
 import QtQuick
 import Quickshell.Io
 
-// Reconnecting Unix domain socket client for the Rust swampbox daemon.
+// Reconnecting Unix domain socket client for the static C11 swampbox daemon.
 // Instantiates a fresh Quickshell Socket on each reconnect attempt so failed
 // attempts never permanently wedge the connection.
 Item {

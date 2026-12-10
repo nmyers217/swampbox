@@ -654,7 +654,7 @@ Item {
             UI.CrispText { text: SwampTheme.Strings.t("settings.engine.diagnostics"); role: "caption"; font.weight: Font.Bold }
             UI.CrispText {
               width: parent.width
-              text: "Daemon: Native Rust v" + Model.CODE_VERSION + " · Status: " + (root.svc ? root.svc.engine.status : "disconnected")
+              text: "Daemon: Native C11 v" + Model.CODE_VERSION + " · Status: " + (root.svc ? root.svc.engine.status : "disconnected")
               role: "caption"
             }
             UI.CrispText {
