@@ -230,7 +230,7 @@ Rectangle {
             function() { s.applyEqPreset(key); toast(t) }, act ? stAct : "", act)
       }
       addToggle(catEq, "eqEnabled", false, SwampTheme.Strings.t("settings.sound.eqEnabled"), "more", "eq equalizer toggle enable disable")
-      addToggle(catEq, "eqLoudness", false, SwampTheme.Strings.t("settings.sound.eqLoudness"), "more", "eq loudness compressor dynamics")
+      addToggle(catEq, "eqLoudness", false, SwampTheme.Strings.t("settings.sound.eqLoudness"), "more", "eq compressor dynamics loudness")
     }
 
     // ---- PipeWire Outputs ----

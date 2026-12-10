@@ -45,7 +45,7 @@
   "transport.dislike": "Dislike",
 
   "drawer.preamp": "Preamp %1 dB",
-  "drawer.loudness": "Loudness",
+  "drawer.loudness": "Compressor",
   "drawer.sleepOff": "Off",
   "drawer.sleepAfterTrack": "After track",
   "drawer.audioOutput": "Audio Output (Swampbox stream)",
@@ -199,7 +199,7 @@
   "settings.sound.crossfade": "Track crossfade",
   "settings.sound.crossfadeOff": "Off",
   "settings.sound.eqEnabled": "10-Band Equalizer enabled",
-  "settings.sound.eqLoudness": "Even out loudness (compressor)",
+  "settings.sound.eqLoudness": "Dynamic range compressor",
   "settings.sound.startVolume": "Startup volume",
   "settings.sound.startVolumeLast": "Last",
   "settings.sound.eqPreset": "Equalizer preset",
