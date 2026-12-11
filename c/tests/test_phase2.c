@@ -1,3 +1,4 @@
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include "core/buf.h"
 #include "core/config.h"
 #include "core/json.h"
@@ -5,6 +6,8 @@
 #include "net/art.h"
 #include "net/dns.h"
 #include "net/http.h"
+#include "net/tls.h"
+#include "psa/crypto.h"
 #include "ytm/auth.h"
 #include "ytm/innertube.h"
 
@@ -419,11 +422,28 @@ static void test_art_proxy(void) {
     (void)sb_remove_tree(tmp_dir);
 }
 
+static void test_tls_psa_slot_capacity(void) {
+    /* Each live TLS 1.3 connection holds 4 PSA key slots; ensure headroom for
+     * concurrent HTTP pool + art proxy + player + InnerTube connections. */
+    _Static_assert(MBEDTLS_PSA_KEY_SLOT_COUNT >= 256,
+                   "MBEDTLS_PSA_KEY_SLOT_COUNT must be >= 256 for concurrent TLS 1.3");
+    sb_tls_ctx_t *tls = sb_tls_ctx_new();
+    assert(tls != NULL);
+    char err[128] = {0};
+    assert(sb_tls_ctx_ensure_init(tls, err, sizeof(err)));
+    mbedtls_psa_stats_t stats;
+    mbedtls_psa_get_stats(&stats);
+    assert(stats.empty_slots >= 256);
+    assert(stats.volatile_slots == 0);
+    sb_tls_ctx_free(tls);
+}
+
 int main(void) {
     test_dns_local();
     test_url_and_gzip();
     test_http_and_innertube();
     test_art_proxy();
+    test_tls_psa_slot_capacity();
     printf("test_phase2: ALL PASSED\n");
     return 0;
 }

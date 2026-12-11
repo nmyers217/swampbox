@@ -75,4 +75,10 @@
 #define MBEDTLS_SSL_IN_CONTENT_LEN 16384
 #define MBEDTLS_SSL_OUT_CONTENT_LEN 4096
 
+/* Each live TLS 1.3 connection holds 4 PSA key slots (plus transient slots
+ * during handshake/X.509 verify). The mbedTLS default (32) exhausts at ~7
+ * concurrent connections (HTTP pool + art proxy + player + InnerTube), causing
+ * -0x7f00/-0x6e00/-0x2700 failures and mbedTLS 3.6.3 transform slot leaks. */
+#define MBEDTLS_PSA_KEY_SLOT_COUNT 256
+
 #endif /* SB_MBEDTLS_CONFIG_H */
