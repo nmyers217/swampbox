@@ -11,7 +11,7 @@
 #endif
 
 #ifndef SB_VERSION
-#define SB_VERSION "4.0.0"
+#define SB_VERSION "4.0.1"
 #endif
 
 #define SB_PATH_MAX 1024

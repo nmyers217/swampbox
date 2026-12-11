@@ -9,6 +9,12 @@ A few things Swampbox tries to stick to:
 3. **Zero bloat, zero excuses.** Don't hide behind shared-library sprawl, idle thread pools, or flattering synthetic benchmarks. Measure the actual `btop` number while music is playing, evict short-lived JS work the second it's done, and delete every layer that doesn't earn its RAM.
 4. **Local-first and private.** Strict `0600` local session and socket permissions, a loopback-only allowlisted artwork proxy, zero telemetry, and a clean one-command uninstall.
 
+## v4.0.1: TLS 1.3 PSA Key-Slot Exhaustion Hotfix
+
+- **Fixed playlist playback & artwork failures after concurrent HTTPS bursts (`-0x7f00`, `-0x6e00`, `-0x2700`):** Raised `MBEDTLS_PSA_KEY_SLOT_COUNT` from mbedTLS's default `32` to `256` (`c/vendor/mbedtls_config/sb_mbedtls_config.h`). Each live TLS 1.3 connection holds 4 PSA key slots (plus transient handshake/X.509 slots), so opening a playlist with concurrent artwork fetches alongside pooled keep-alive and audio connections could saturate all 32 slots and trigger mbedTLS 3.6.3's transform-allocation slot leak over long daemon uptime.
+- **Zero footprint regression:** Static `musl` binary stays at `1.26 MB` (`0` shared libraries) and `~1.5 MiB` live `btop` RSS.
+- **Regression test:** Added `test_tls_psa_slot_capacity` in `c/tests/test_phase2.c` verifying ≥256 PSA key slots are available.
+
 ## v4.0.0: The Zero-Dependency Static C11 Rewrite
 
 > 🚀 **Under 2 MB of RAM in `btop` — _while actively playing music_. Zero shared libraries (not even `libc`). Zero crates. One 1.25 MB static Linux binary. 100% of the music.**
